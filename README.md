@@ -182,3 +182,7 @@ polyglobe-standalone/
         ├── api.ts          # 5 个端点封装
         └── theme.css       # 玻璃拟态 + 深/浅色 + 响应式
 ```
+
+## License
+
+© 2026 1627482837z-creator · MIT License，见 [LICENSE](LICENSE)。
