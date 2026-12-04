@@ -41,6 +41,29 @@ const LANGS: { code: string; name: string }[] = [
   { code: "uk", name: "Українська" },
 ];
 
+// ---------- 语言 → 该语言国家的频道 ----------
+// 选翻译语言时，页面同步切换到该语言国家的头条（详情卡）。
+// 一对多时取最具代表性的一个：en→美国，pt→巴西（无葡萄牙频道），ar→沙特。
+const LANG_TO_CHANNEL: Record<string, string> = {
+  "zh-Hans": "cn",
+  en: "us",
+  ja: "jp",
+  ko: "kr",
+  es: "es",
+  fr: "fr",
+  de: "de",
+  it: "it",
+  pt: "br",
+  ru: "ru",
+  ar: "sa",
+  tr: "tr",
+  th: "th",
+  vi: "vn",
+  id: "id",
+  pl: "pl",
+  uk: "ua",
+};
+
 type Prefs = {
   layers: GlobeLayers;
   rotationSpeed: number;
@@ -231,6 +254,19 @@ export default function App() {
     setDetailId(null);
     setDetailNewUrls(new Set());
   }, []);
+
+  // ---------- 切换翻译语言：同步切到该语言国家的头条 ----------
+  const handleLanguageChange = useCallback(
+    (lang: string) => {
+      updatePrefs({ targetLang: lang });
+      if (lang === "orig") return;
+      const channelId = LANG_TO_CHANNEL[lang];
+      if (!channelId) return;
+      if (!channels.some((c) => c.id === channelId)) return;
+      void openDetail(channelId);
+    },
+    [channels, openDetail, updatePrefs],
+  );
 
   // Esc 关闭详情卡
   useEffect(() => {
@@ -424,9 +460,9 @@ export default function App() {
           <select
             className="control"
             value={targetLang}
-            onChange={(e) => updatePrefs({ targetLang: e.target.value })}
+            onChange={(e) => handleLanguageChange(e.target.value)}
             aria-label="翻译语言"
-            title="翻译标题语言"
+            title="翻译标题语言，同时切换到该语言国家的头条"
           >
             {LANGS.map((l) => (
               <option key={l.code} value={l.code}>
