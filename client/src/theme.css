@@ -75,6 +75,7 @@ button { font-family: var(--font); }
 
 /* ---------- 顶栏 ---------- */
 .topbar {
+  position: relative; z-index: 60; /* 高于详情卡遮罩（50）：卡片开着时顶栏的语言下拉框仍可点 */
   display: flex; align-items: center; gap: 12px;
   margin: 10px 12px 0; padding: 10px 14px;
   border-radius: var(--radius);

@@ -67,6 +67,20 @@ function myMemoryLang(code: string): string {
   return code === "zh-Hans" ? "zh-CN" : code;
 }
 
+/** MyMemory 报错文案：出现在 translatedText 里时必须当作失败，不能展示或缓存。 */
+const TRANSLATION_ERROR_TEXT =
+  /MYMEMORY WARNING|PLEASE SELECT TWO DISTINCT LANGUAGES|QUERY LENGTH LIMIT EXCEEDED/i;
+
+function isTranslationErrorText(text: string): boolean {
+  return TRANSLATION_ERROR_TEXT.test(text);
+}
+
+/** 比较两种语言是否相同（zh / zh-Hans / zh-CN 视为同一种）。 */
+function sameLang(a: string, b: string): boolean {
+  const norm = (c: string) => (c === "zh-Hans" || c === "zh" ? "zh-CN" : c);
+  return norm(a) === norm(b);
+}
+
 async function translateViaMyMemory(
   title: string,
   sourceLang: string,
@@ -90,8 +104,11 @@ async function translateViaMyMemory(
   };
   const text = json.responseData?.translatedText?.trim();
   if (!text) return null;
-  // MyMemory 超限时会在 translatedText 里返回 WARNING 文本，必须识别为失败
-  if (/MYMEMORY WARNING/i.test(text)) return null;
+  if (json.responseStatus && json.responseStatus !== 200) return null;
+  // MyMemory 会把错误文案放在 translatedText 里返回，必须识别为失败，
+  // 否则错误文案会被当成译文展示甚至写入缓存（曾出现标题变成
+  // "PLEASE SELECT TWO DISTINCT LANGUAGES" 的脏数据）。
+  if (isTranslationErrorText(text)) return null;
   if (json.quotaFinished) return null;
   return text;
 }
@@ -190,6 +207,20 @@ export async function translateTitles(
   const missed: (TranslateItem & { key: string })[] = [];
   for (const item of items) {
     const key = itemKey(item.channelId, item.url);
+    // 源语言与目标语言相同（如日语新闻译成日语）时不调接口：直接返回原文，
+    // 既省额度，也避免 MyMemory 对同语言返回错误文案。
+    if (sameLang(item.sourceLang ?? "en", targetLang)) {
+      results.push({
+        channelId: item.channelId,
+        url: item.url,
+        key,
+        title: item.title,
+        translated: item.title,
+        fromCache: false,
+        ok: true,
+      });
+      continue;
+    }
     const rows = await db
       .select()
       .from(translations)
@@ -200,6 +231,19 @@ export async function translateTitles(
         ),
       );
     if (rows[0]) {
+      // 旧缓存里可能存有 MyMemory 错误文案脏数据：删掉并当作未命中重新翻译
+      if (isTranslationErrorText(rows[0].translatedText)) {
+        await db
+          .delete(translations)
+          .where(
+            and(
+              eq(translations.itemKey, key),
+              eq(translations.lang, targetLang),
+            ),
+          );
+        missed.push({ ...item, key });
+        continue;
+      }
       results.push({
         channelId: item.channelId,
         url: item.url,
