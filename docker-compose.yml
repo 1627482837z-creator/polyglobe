@@ -1,0 +1,26 @@
+services:
+  polyglobe:
+    build: .
+    container_name: polyglobe-standalone
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      DATABASE_PATH: /app/data/app.db
+      REFRESH_INTERVAL: "0 * * * *"
+      # 翻译：默认走 MyMemory 免费接口；要走 LLM 时取消下面两行注释并填 key
+      # TRANSLATION_PROVIDER: llm
+      # TRANSLATION_API_KEY: "sk-..."
+    volumes:
+      # SQLite 数据持久化（快照 + TLE + 翻译缓存）
+      - polyglobe-data:/app/data
+    healthcheck:
+      test: ["CMD", "bun", "-e", "const r = await fetch('http://127.0.0.1:3000/api/health'); process.exit(r.ok ? 0 : 1)"]
+      interval: 30s
+      timeout: 5s
+      start-period: 20s
+      retries: 3
+
+volumes:
+  polyglobe-data:

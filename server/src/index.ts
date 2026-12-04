@@ -1,0 +1,177 @@
+import cron from "node-cron";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { getGlobeData, markChannelRead, refreshNews, hasAnySnapshot } from "./news";
+import { describeProxy, resolveProxyConfig } from "./rss";
+import { getIssPosition, refreshTleCache } from "./tle";
+import { SUPPORTED_LANGS, UnsupportedLanguageError, translateTitles } from "./translate";
+import { dbFileExists, runMigrations } from "./db";
+
+const PORT = Number(process.env.PORT ?? 3000);
+const REFRESH_INTERVAL =
+  process.env.REFRESH_INTERVAL ?? "0 * * * *"; // 默认每小时整点
+const CLIENT_DIST = join(process.cwd(), "client", "dist");
+const CLIENT_DEV_URL = process.env.CLIENT_DEV_URL; // 开发模式：代理到 Vite
+
+runMigrations();
+
+const MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".map": "application/json",
+};
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
+async function serveStatic(pathname: string): Promise<Response | null> {
+  const rel = pathname === "/" ? "index.html" : pathname.replace(/^\//, "");
+  if (rel.includes("..")) return null;
+  const file = Bun.file(join(CLIENT_DIST, rel));
+  if (await file.exists()) {
+    const ext = rel.slice(rel.lastIndexOf("."));
+    return new Response(file, {
+      headers: { "Content-Type": MIME[ext] ?? "application/octet-stream" },
+    });
+  }
+  // SPA 回退：未知路径返回 index.html（前端路由用）
+  const index = Bun.file(join(CLIENT_DIST, "index.html"));
+  if (await index.exists()) {
+    return new Response(index, {
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    });
+  }
+  return null;
+}
+
+async function proxyToVite(req: Request): Promise<Response> {
+  const url = new URL(req.url);
+  const target = `${CLIENT_DEV_URL}${url.pathname}${url.search}`;
+  const res = await fetch(target, {
+    method: req.method,
+    headers: req.headers,
+    body:
+      req.method === "GET" || req.method === "HEAD"
+        ? undefined
+        : await req.arrayBuffer(),
+  });
+  return new Response(res.body, { status: res.status, headers: res.headers });
+}
+
+const server = Bun.serve({
+  port: PORT,
+  // 新闻刷新 / TLE 拉取 / 翻译批量都可能超过 10 秒：默认 idleTimeout=10 会掐断请求
+  idleTimeout: 120,
+  async fetch(req) {
+    const url = new URL(req.url);
+    const { pathname } = url;
+    try {
+      // ---- REST API（1:1 对应原项目 5 个动作）----
+      if (pathname === "/api/globe-data" && req.method === "GET") {
+        const data = await getGlobeData(url.searchParams.get("since") ?? undefined);
+        return json(data);
+      }
+      if (pathname === "/api/refresh-news" && req.method === "POST") {
+        const result = await refreshNews();
+        return json(result);
+      }
+      if (pathname === "/api/mark-channel-read" && req.method === "POST") {
+        const body = (await req.json().catch(() => ({}))) as { channelId?: string };
+        if (!body.channelId) return json({ error: "缺少 channelId" }, 400);
+        const ok = await markChannelRead(body.channelId);
+        return ok
+          ? json({ ok: true, channelId: body.channelId })
+          : json({ error: `未知频道 ${body.channelId}` }, 404);
+      }
+      if (pathname === "/api/translate-titles" && req.method === "POST") {
+        const body = (await req.json().catch(() => ({}))) as {
+          items?: {
+            channelId: string;
+            url: string;
+            title: string;
+            sourceLang?: string;
+          }[];
+          targetLang?: string;
+        };
+        if (!body.targetLang) return json({ error: "缺少 targetLang" }, 400);
+        if (!Array.isArray(body.items) || body.items.length === 0)
+          return json({ error: "items 为空" }, 400);
+        if (body.items.length > 50)
+          return json({ error: "单次最多翻译 50 条标题" }, 400);
+        try {
+          const result = await translateTitles(body.items, body.targetLang);
+          return json(result);
+        } catch (err) {
+          if (err instanceof UnsupportedLanguageError) {
+            return json({ error: err.message, supported: SUPPORTED_LANGS }, 400);
+          }
+          throw err;
+        }
+      }
+      if (pathname === "/api/iss-position" && req.method === "GET") {
+        const pos = await getIssPosition();
+        return json(pos, pos.available ? 200 : 503);
+      }
+      if (pathname === "/api/health" && req.method === "GET") {
+        return json({ ok: true, db: dbFileExists(), time: new Date().toISOString() });
+      }
+
+      // ---- 静态前端 ----
+      if (CLIENT_DEV_URL) return await proxyToVite(req);
+      const file = await serveStatic(pathname);
+      if (file) return file;
+      return new Response("Not found", { status: 404 });
+    } catch (err) {
+      console.error("[server]", err);
+      return json({ error: (err as Error).message || "服务器内部错误" }, 500);
+    }
+  },
+});
+
+// ---- 定时任务：每小时刷新新闻（替代原项目 Muse 托管 cron）----
+if (cron.validate(REFRESH_INTERVAL)) {
+  cron.schedule(REFRESH_INTERVAL, async () => {
+    console.log(`[cron] hourly refresh start ${new Date().toISOString()}`);
+    const r = await refreshNews();
+    console.log(
+      `[cron] done updated=${r.updated.length} failed=${r.failed.map((f) => `${f.id}:${f.error}`).join("; ") || "none"}`,
+    );
+  });
+  console.log(`[cron] refresh schedule: ${REFRESH_INTERVAL}`);
+} else {
+  console.warn(`[cron] REFRESH_INTERVAL 无效 (${REFRESH_INTERVAL})，未启动定时刷新`);
+}
+
+// ---- 启动：库为空时立即拉一次新闻 + 拉一次 TLE（不阻塞启动）----
+(async () => {
+  if (!(await hasAnySnapshot())) {
+    console.log("[boot] snapshot 为空，立即拉取一次新闻…");
+    const r = await refreshNews();
+    console.log(
+      `[boot] first refresh updated=${r.updated.length} failed=${r.failed.map((f) => `${f.id}:${f.error}`).join("; ") || "none"}`,
+    );
+  }
+  refreshTleCache().then((ok) =>
+    console.log(`[boot] TLE cache ${ok ? "已更新" : "更新失败（之后按需重试）"}`),
+  );
+})();
+
+console.log(`[server] POLYGLOBE standalone listening on http://localhost:${PORT}`);
+console.log(
+  `[rss] RSS 代理：${describeProxy(await resolveProxyConfig())}（打开代理软件即可用；手动指定端口见 RSS_PROXY_URL）`,
+);
+if (!existsSync(join(CLIENT_DIST, "index.html"))) {
+  console.warn(
+    "[server] 未找到 client/dist/index.html：请先执行 bun run build 构建前端（开发模式请设 CLIENT_DEV_URL 并另起 vite）",
+  );
+}

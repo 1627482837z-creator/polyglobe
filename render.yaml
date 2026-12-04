@@ -1,0 +1,18 @@
+# Render Blueprint（免费版部署用）
+# 在 Render 里选 New → Blueprint，指向本仓库即可按此文件创建服务。
+services:
+  - type: web
+    name: polyglobe-standalone
+    runtime: docker
+    plan: free
+    region: oregon
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # 免费版无持久磁盘：SQLite 写在容器内，重启/重新部署后启动时自动重新拉取新闻
+      - key: DATABASE_PATH
+        value: /app/data/app.db
+      # 海外服务器直连 Google News，不走代理；留空即直连
+      - key: RSS_PROXY_URL
+        value: ""

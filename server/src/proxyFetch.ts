@@ -1,0 +1,419 @@
+/**
+ * RSS 拉取走本地代理（Clash Verge 等）的 CONNECT 隧道实现。
+ *
+ * 背景（2026-12-04，用户 Windows 实测）：Bun 的 fetch 不走 Windows 系统代理，
+ * 服务端直连 news.google.com 会一直挂起，直到 20 秒超时被 AbortController 掐断
+ *（`The operation was aborted.`），34 个频道全部失败、库里没有快照，页面显示 0 条。
+ * 而 Bun 1.4.4 的 fetch 也无视 HTTPS_PROXY / HTTP_PROXY 环境变量（云电脑实测：
+ * 指向无效代理的环境变量不改变 fetch 行为，仍直连成功），所以“设环境变量”这条路走不通，
+ * 必须在代码里显式走代理。
+ *
+ * 实现：对 https 目标先与本地 HTTP 代理建立 TCP 连接，发送 CONNECT 建隧道，
+ * 再在隧道上做 TLS 握手、发 HTTP/1.1 GET、解析响应（含 chunked 解码与 3xx 跟随）。
+ * 只依赖 node:net / node:tls，不依赖外部 curl 二进制，Docker 里也能用。
+ *
+ * 代理地址来源（按优先级）：
+ * 1. 环境变量 RSS_PROXY_URL（显式指定；设为空字符串 = 彻底关闭代理、只走直连）
+ * 2. 环境变量 HTTPS_PROXY / HTTP_PROXY（显式指定）
+ * 3. 自动识别：依次探测本机常见代理端口（见 CANDIDATE_PORTS），第一个能对
+ *    news.google.com:443 返回 CONNECT 200 的端口即采用；都探测不到则回退直连。
+ *    这样用户只要打开 Clash Verge（默认 7890，或改过端口也在候选里）就能跑，
+ *    不用再手动配端口。
+ */
+import net from "node:net";
+import tls from "node:tls";
+
+export type ProxyConfig = {
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+};
+
+/** 本机常见代理端口（按 Clash 系默认端口优先）。 */
+const CANDIDATE_PORTS = [
+  7890, // Clash / Clash Verge 默认混合端口
+  7891,
+  7892,
+  7893,
+  7897,
+  10809, // v2rayN 等
+  10808,
+  8080,
+  1080,
+  3128,
+  65533, // 用户 Clash 自定义端口（2026-12-04 加）
+];
+
+/** 探测目标：能 CONNECT 通 news.google.com 才算可用代理。 */
+const PROBE_HOST = "news.google.com";
+const PROBE_PORT = 443;
+
+function parseProxyUrl(raw: string): ProxyConfig | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    console.warn(`[rss] 代理地址无效（${trimmed}），本次不使用代理`);
+    return null;
+  }
+  if (u.protocol !== "http:") {
+    console.warn(
+      `[rss] 只支持 http:// 类型的代理地址（${trimmed}），本次不使用代理`,
+    );
+    return null;
+  }
+  return {
+    host: u.hostname,
+    port: Number(u.port) || 8080,
+    username: u.username ? decodeURIComponent(u.username) : undefined,
+    password: u.password ? decodeURIComponent(u.password) : undefined,
+  };
+}
+
+/**
+ * 显式配置：RSS_PROXY_URL / HTTPS_PROXY / HTTP_PROXY。
+ * 返回 undefined 表示三个变量都没设——走自动识别；返回 null 表示显式关闭代理。
+ */
+function getExplicitProxyConfig(): ProxyConfig | null | undefined {
+  if (process.env.RSS_PROXY_URL !== undefined) {
+    return parseProxyUrl(process.env.RSS_PROXY_URL);
+  }
+  if (process.env.HTTPS_PROXY !== undefined) {
+    return parseProxyUrl(process.env.HTTPS_PROXY);
+  }
+  if (process.env.HTTP_PROXY !== undefined) {
+    return parseProxyUrl(process.env.HTTP_PROXY);
+  }
+  return undefined;
+}
+
+/** 探测一个本机端口是不是能用的 HTTP 代理：TCP 能连上且 CONNECT 返回 200。 */
+async function probeHttpProxy(port: number): Promise<boolean> {
+  const sock = net.connect(port, "127.0.0.1");
+  try {
+    await withTimeout(
+      new Promise<void>((resolve, reject) => {
+        sock.once("connect", resolve);
+        sock.once("error", reject);
+      }),
+      800,
+      () => sock.destroy(),
+    );
+    sock.write(
+      `CONNECT ${PROBE_HOST}:${PROBE_PORT} HTTP/1.1\r\n` +
+        `Host: ${PROBE_HOST}:${PROBE_PORT}\r\n` +
+        `Proxy-Connection: close\r\n\r\n`,
+    );
+    const { head } = await readHead(sock, 3000);
+    return /^HTTP\/1\.[01] 200/.test(head);
+  } catch {
+    return false;
+  } finally {
+    sock.destroy();
+  }
+}
+
+/** 依次探测候选端口，返回第一个可用的代理；都不可用返回 null。 */
+async function detectProxy(): Promise<ProxyConfig | null> {
+  for (const port of CANDIDATE_PORTS) {
+    if (await probeHttpProxy(port)) {
+      console.log(`[rss] 自动识别到本地代理端口：${port}`);
+      return { host: "127.0.0.1", port };
+    }
+  }
+  console.log("[rss] 未识别到本地代理，将回退直连");
+  return null;
+}
+
+let cachedProxy: ProxyConfig | null | undefined;
+let detecting: Promise<ProxyConfig | null> | null = null;
+/** 本次代理配置的来源：explicit（环境变量指定）/ auto（自动识别）/ none（直连）。 */
+let proxyOrigin: "explicit" | "auto" | "none" = "none";
+
+/**
+ * 解析本次要用的代理配置（带缓存）。
+ * 显式环境变量优先；都没设则自动识别本机代理端口；识别不到回退直连（null）。
+ */
+export async function resolveProxyConfig(): Promise<ProxyConfig | null> {
+  if (cachedProxy !== undefined) return cachedProxy;
+  if (detecting) return detecting;
+  detecting = (async () => {
+    const explicit = getExplicitProxyConfig();
+    if (explicit !== undefined) {
+      proxyOrigin = explicit ? "explicit" : "none";
+      cachedProxy = explicit;
+      return explicit;
+    }
+    const found = await detectProxy();
+    proxyOrigin = found ? "auto" : "none";
+    cachedProxy = found;
+    return found;
+  })();
+  try {
+    return await detecting;
+  } finally {
+    detecting = null;
+  }
+}
+
+/** 代理隧道失败后调用：清空缓存，下次拉取重新识别（代理软件可能刚打开/刚换端口）。 */
+export function invalidateProxyCache(): void {
+  cachedProxy = undefined;
+}
+
+export function describeProxy(
+  proxy: ProxyConfig | null,
+  origin: "explicit" | "auto" | "none" = proxyOrigin,
+): string {
+  if (!proxy) return "未启用（直连）";
+  const how =
+    origin === "auto"
+      ? "自动识别"
+      : origin === "explicit"
+        ? "环境变量指定"
+        : "";
+  return `${proxy.host}:${proxy.port}${how ? `（${how}）` : ""}`;
+}
+
+/** 隧道本身没建立（代理连不上、拒绝 CONNECT、代理要求认证等）。调用方可回退直连。 */
+export class ProxyTunnelError extends Error {}
+
+/** 超时错误：与直连路径的 AbortController 保持同一文案，便于日志对照。 */
+function abortError(): Error {
+  return new Error("The operation was aborted");
+}
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  onTimeout: () => void,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      onTimeout();
+      reject(abortError());
+    }, ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+/** 从 socket 上读到连续两个 CRLF（HTTP 响应头结束），返回头文本与头后多余字节。 */
+function readHead(
+  sock: net.Socket,
+  timeoutMs: number,
+): Promise<{ head: string; leftover: Buffer }> {
+  return withTimeout(
+    new Promise<{ head: string; leftover: Buffer }>((resolve, reject) => {
+      let buf = Buffer.alloc(0);
+      const onData = (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        const idx = buf.indexOf("\r\n\r\n");
+        if (idx === -1) return;
+        sock.removeListener("data", onData);
+        resolve({
+          head: buf.subarray(0, idx).toString("latin1"),
+          leftover: Buffer.from(buf.subarray(idx + 4)),
+        });
+      };
+      sock.on("data", onData);
+      sock.once("error", reject);
+      sock.once("close", () => reject(new Error("代理连接在响应前关闭")));
+    }),
+    timeoutMs,
+    () => sock.destroy(),
+  );
+}
+
+/** 解析 HTTP 响应头：状态码、是否为 chunked、content-length、Location。 */
+function parseHeaders(head: string): {
+  status: number;
+  chunked: boolean;
+  contentLength: number | null;
+  location: string | null;
+} {
+  const lines = head.split("\r\n");
+  const status = Number(lines[0]?.match(/^HTTP\/1\.[01] (\d+)/)?.[1] ?? 0);
+  let chunked = false;
+  let contentLength: number | null = null;
+  let location: string | null = null;
+  for (const line of lines.slice(1)) {
+    const [k, ...rest] = line.split(":");
+    const v = rest.join(":").trim();
+    const key = k.trim().toLowerCase();
+    if (key === "transfer-encoding" && /chunked/i.test(v)) chunked = true;
+    if (key === "content-length") contentLength = Number(v) || null;
+    if (key === "location") location = v;
+  }
+  return { status, chunked, contentLength, location };
+}
+
+/** chunked 传输编码解码。 */
+function decodeChunked(body: Buffer): string {
+  let out = "";
+  let rest = body.toString("latin1");
+  let guard = 0;
+  for (;;) {
+    const eol = rest.indexOf("\r\n");
+    if (eol === -1) break;
+    const size = parseInt(rest.slice(0, eol).trim(), 16);
+    if (!size) break;
+    out += rest.slice(eol + 2, eol + 2 + size);
+    rest = rest.slice(eol + 2 + size + 2);
+    if (++guard > 100000) break;
+  }
+  return Buffer.from(out, "latin1").toString("utf8");
+}
+
+/**
+ * 经 HTTP 代理 CONNECT 隧道拉取一个 https URL 的全文。
+ * 隧道建不起来抛 ProxyTunnelError（调用方可回退直连）；
+ * 隧道已建但目标拉取失败直接抛错（直连大概率同样不通，不再浪费一次超时）。
+ * 3xx 最多跟随 3 次；总耗时受 timeoutMs 约束，超时抛 `The operation was aborted`。
+ */
+export async function fetchTextViaProxy(
+  targetUrl: string,
+  proxy: ProxyConfig,
+  timeoutMs: number,
+): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  const remaining = () => Math.max(1, deadline - Date.now());
+  let url = targetUrl;
+
+  for (let hop = 0; hop <= 3; hop++) {
+    const u = new URL(url);
+    if (u.protocol !== "https:") {
+      throw new Error(`代理拉取只支持 https 地址：${url}`);
+    }
+    const targetPort = Number(u.port) || 443;
+    const targetHost = u.hostname;
+
+    // ---- 1. 连代理 ----
+    const sock = net.connect(proxy.port, proxy.host);
+    try {
+      await withTimeout(
+        new Promise<void>((resolve, reject) => {
+          sock.once("connect", resolve);
+          sock.once("error", reject);
+        }),
+        Math.min(5000, remaining()),
+        () => sock.destroy(),
+      );
+    } catch (err) {
+      sock.destroy();
+      throw new ProxyTunnelError(
+        `连不上代理 ${proxy.host}:${proxy.port}（${(err as Error).message}）`,
+      );
+    }
+
+    // ---- 2. CONNECT 建隧道 ----
+    try {
+      const auth =
+        proxy.username !== undefined
+          ? `Proxy-Authorization: Basic ${Buffer.from(
+              `${proxy.username}:${proxy.password ?? ""}`,
+            ).toString("base64")}\r\n`
+          : "";
+      sock.write(
+        `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\n` +
+          `Host: ${targetHost}:${targetPort}\r\n` +
+          auth +
+          `Proxy-Connection: keep-alive\r\n\r\n`,
+      );
+      const { head, leftover } = await readHead(sock, remaining());
+      const status = Number(head.match(/^HTTP\/1\.[01] (\d+)/)?.[1] ?? 0);
+      if (status !== 200) {
+        throw new ProxyTunnelError(
+          `代理拒绝 CONNECT ${targetHost}:${targetPort}（HTTP ${status}）`,
+        );
+      }
+      if (leftover.length > 0) {
+        // 极少数代理会把隧道数据和 200 响应粘在一个包里，先推回 socket 再握手。
+        try {
+          sock.unshift(leftover);
+        } catch {
+          /* 忽略：该代理实现下不会出现粘包 */
+        }
+      }
+    } catch (err) {
+      sock.destroy();
+      if (err instanceof ProxyTunnelError) throw err;
+      throw new ProxyTunnelError(
+        `与代理 ${proxy.host}:${proxy.port} 建隧道失败（${(err as Error).message}）`,
+      );
+    }
+
+    // ---- 3. 隧道上 TLS 握手 ----
+    let secure: tls.TLSSocket;
+    try {
+      secure = tls.connect({
+        socket: sock,
+        // servername 不能是 IP 字面量（Bun 会直接抛错）；IP 目标不设 servername。
+        ...(net.isIP(targetHost) ? {} : { servername: targetHost }),
+        ALPNProtocols: ["http/1.1"],
+      });
+      await withTimeout(
+        new Promise<void>((resolve, reject) => {
+          secure.once("secureConnect", resolve);
+          secure.once("error", reject);
+        }),
+        remaining(),
+        () => secure.destroy(),
+      );
+    } catch (err) {
+      sock.destroy();
+      throw new Error(
+        `经代理到 ${targetHost} 的 TLS 握手失败（${(err as Error).message}）`,
+      );
+    }
+
+    // ---- 4. 发 GET、读完整响应 ----
+    try {
+      const path = `${u.pathname}${u.search}` || "/";
+      secure.write(
+        `GET ${path} HTTP/1.1\r\n` +
+          `Host: ${targetHost}\r\n` +
+          `User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36\r\n` +
+          `Accept: application/rss+xml, application/xml, text/xml, */*\r\n` +
+          `Connection: close\r\n\r\n`,
+      );
+      const raw = await withTimeout(
+        new Promise<Buffer>((resolve, reject) => {
+          const chunks: Buffer[] = [];
+          secure.on("data", (c: Buffer) => chunks.push(c));
+          secure.once("end", () => resolve(Buffer.concat(chunks)));
+          secure.once("error", reject);
+        }),
+        remaining(),
+        () => secure.destroy(),
+      );
+      const text = raw.toString("latin1");
+      const sep = text.indexOf("\r\n\r\n");
+      if (sep === -1) throw new Error("代理返回的响应没有完整响应头");
+      const { status, chunked, contentLength, location } = parseHeaders(
+        text.slice(0, sep),
+      );
+      if (status >= 300 && status < 400 && location && hop < 3) {
+        url = new URL(location, url).toString();
+        continue;
+      }
+      if (status < 200 || status >= 300) {
+        throw new Error(`HTTP ${status}`);
+      }
+      const bodyBuf = raw.subarray(sep + 4);
+      if (chunked) return decodeChunked(bodyBuf);
+      if (contentLength !== null) {
+        return bodyBuf.subarray(0, contentLength).toString("utf8");
+      }
+      return bodyBuf.toString("utf8");
+    } finally {
+      secure.destroy();
+    }
+  }
+  throw new Error("重定向次数过多");
+}

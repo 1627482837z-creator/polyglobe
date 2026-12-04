@@ -1,0 +1,705 @@
+import { useEffect, useRef } from "react";
+import * as THREE from "three";
+import { decodeLandMask, isLandCell, LAND_MASK_W, LAND_MASK_H } from "./landMask";
+
+export type GlobeChannel = {
+  id: string;
+  name: string;
+  lat: number;
+  lon: number;
+  hasNew: boolean;
+};
+
+export type GlobeLayers = {
+  markers: boolean;
+  labels: boolean;
+  arcs: boolean;
+  iss: boolean;
+  autoRotate: boolean;
+};
+
+export type GlobeProps = {
+  channels: GlobeChannel[];
+  selectedId: string | null;
+  /** 变化时地球转到该国家（{id, nonce}，nonce 用于重复定位同一国家） */
+  focus: { id: string; nonce: number } | null;
+  layers: GlobeLayers;
+  iss: { lat: number; lon: number } | null;
+  /** 自动旋转速度倍率，默认 1 */
+  rotationSpeed?: number;
+  /** 详情卡是否打开：打开时暂停自动旋转 */
+  detailOpen?: boolean;
+  onSelect: (id: string) => void;
+  /** 点中空白球面（非国家）时的回调 */
+  onEmptyClick?: () => void;
+};
+
+const RADIUS = 2;
+const MAX_PITCH = 1.15; // ±66°，与原项目一致
+const MIN_DIST = 3.4;
+const MAX_DIST = 12;
+
+// 窄屏时拉远相机，保证球面圆盘在宽度上放得下：
+// 可见宽度 = 2·tan(21°)·z·aspect ≥ 4.3（圆盘直径 4 + 余量），宽屏时保持 6 不变
+function fitDistance(aspect: number): number {
+  if (aspect >= 1) return 6;
+  return Math.max(6, Math.min(MAX_DIST, 5.6 / aspect));
+}
+
+function latLonToVec3(lat: number, lon: number, r: number): THREE.Vector3 {
+  const phi = THREE.MathUtils.degToRad(lat);
+  const theta = THREE.MathUtils.degToRad(lon);
+  return new THREE.Vector3(
+    r * Math.cos(phi) * Math.sin(theta),
+    r * Math.sin(phi),
+    r * Math.cos(phi) * Math.cos(theta),
+  );
+}
+
+function makeGlowTexture(color: string): THREE.CanvasTexture {
+  const c = document.createElement("canvas");
+  c.width = c.height = 64;
+  const ctx = c.getContext("2d")!;
+  const g = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  g.addColorStop(0, color);
+  g.addColorStop(0.35, color);
+  g.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+}
+
+function makeLabelTexture(text: string, highlight: boolean): THREE.CanvasTexture {
+  const font = "600 44px system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif";
+  const measure = document.createElement("canvas").getContext("2d")!;
+  measure.font = font;
+  const w = Math.ceil(measure.measureText(text).width) + 28;
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = 64;
+  const ctx = c.getContext("2d")!;
+  ctx.font = font;
+  ctx.textBaseline = "middle";
+  // 描边保证在亮/暗背景上都可读
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = "rgba(2,6,23,0.85)";
+  ctx.strokeText(text, 14, 34);
+  ctx.fillStyle = highlight ? "#f0abfc" : "#e2e8f0";
+  ctx.fillText(text, 14, 34);
+  const tex = new THREE.CanvasTexture(c);
+  tex.anisotropy = 4;
+  return tex;
+}
+
+function makeGlobeTexture(): THREE.CanvasTexture {
+  const c = document.createElement("canvas");
+  c.width = 1024;
+  c.height = 512;
+  const ctx = c.getContext("2d")!;
+  const grad = ctx.createLinearGradient(0, 0, 0, 512);
+  grad.addColorStop(0, "#0b1e3a");
+  grad.addColorStop(0.5, "#0a2a52");
+  grad.addColorStop(1, "#0b1e3a");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 1024, 512);
+  // 细微噪点
+  for (let i = 0; i < 2600; i++) {
+    ctx.fillStyle = `rgba(147,197,253,${Math.random() * 0.08})`;
+    ctx.fillRect(Math.random() * 1024, Math.random() * 512, 1.5, 1.5);
+  }
+  // 陆地：内嵌掩码（等距圆柱）。
+  // 注意 three.js 球面 UV 与经度有 +90° 偏移：标记在经度 L 处采样到的画布 x
+  // 是 ((L + 90) / 360) * 1024，陆地必须按同一偏移画，否则大陆与标记错位。
+  const mask = decodeLandMask();
+  const cw = 1024 / LAND_MASK_W;
+  const chh = 512 / LAND_MASK_H;
+  const landX = (lon: number) => (((lon + 90) % 360) + 360) % 360 / 360 * 1024;
+  for (let y = 0; y < LAND_MASK_H; y++) {
+    for (let x = 0; x < LAND_MASK_W; x++) {
+      if (!isLandCell(mask, x, y)) continue;
+      const cx = landX(-179.5 + x);
+      const cy = (y / LAND_MASK_H) * 512;
+      ctx.fillStyle = "rgba(64, 134, 190, 0.55)";
+      ctx.fillRect(cx - 1, cy - 1, cw + 2, chh + 2);
+    }
+  }
+  // 海岸线提亮：与水域相邻的陆地格
+  for (let y = 0; y < LAND_MASK_H; y++) {
+    for (let x = 0; x < LAND_MASK_W; x++) {
+      if (!isLandCell(mask, x, y)) continue;
+      const isCoast = [
+        [1, 0], [-1, 0], [0, 1], [0, -1],
+      ].some(([dx, dy]) => {
+        const nx = (x + dx + LAND_MASK_W) % LAND_MASK_W;
+        const ny = y + dy;
+        return ny < 0 || ny >= LAND_MASK_H || !isLandCell(mask, nx, ny);
+      });
+      if (!isCoast) continue;
+      const cx = landX(-179.5 + x);
+      const cy = (y / LAND_MASK_H) * 512;
+      ctx.fillStyle = "rgba(147, 197, 253, 0.65)";
+      ctx.fillRect(cx, cy, cw, chh);
+    }
+  }
+  // 经纬网格
+  ctx.strokeStyle = "rgba(125,211,252,0.28)";
+  ctx.lineWidth = 1;
+  for (let lon = -180; lon <= 180; lon += 15) {
+    const x = ((lon + 180) / 360) * 1024;
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, 512);
+    ctx.stroke();
+  }
+  for (let lat = -75; lat <= 75; lat += 15) {
+    const y = ((90 - lat) / 180) * 512;
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(1024, y);
+    ctx.stroke();
+  }
+  // 赤道加粗
+  ctx.strokeStyle = "rgba(125,211,252,0.45)";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(0, 256);
+  ctx.lineTo(1024, 256);
+  ctx.stroke();
+  return new THREE.CanvasTexture(c);
+}
+
+export default function Globe({ channels, selectedId, focus, layers, iss, rotationSpeed = 1, detailOpen = false, onSelect, onEmptyClick }: GlobeProps) {
+  const mountRef = useRef<HTMLDivElement>(null);
+  const stateRef = useRef<{
+    renderer: THREE.WebGLRenderer;
+    scene: THREE.Scene;
+    camera: THREE.PerspectiveCamera;
+    group: THREE.Group;
+    markerGroup: THREE.Group;
+    labelGroup: THREE.Group;
+    arcGroup: THREE.Group;
+    issGroup: THREE.Group;
+    targetRot: { x: number; y: number } | null;
+    dragging: boolean;
+    lastPointer: { x: number; y: number };
+    moved: number;
+    pointers: Map<number, { x: number; y: number }>;
+    pinchDist: number | null;
+    lastInteract: number;
+    /** 在此时间戳之前不自动旋转：聚焦完成 / 详情卡关闭后保持 20 秒不动 */
+    holdUntil: number;
+    prevDetailOpen: boolean;
+    raf: number;
+  } | null>(null);
+  const propsRef = useRef({ channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, onSelect, onEmptyClick });
+  propsRef.current = { channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, onSelect, onEmptyClick };
+
+  // ---- 初始化场景（只一次）----
+  useEffect(() => {
+    const mount = mountRef.current;
+    if (!mount) return;
+    const width = mount.clientWidth || 800;
+    const height = mount.clientHeight || 600;
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(width, height);
+    mount.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 100);
+    camera.position.set(0, 0, fitDistance(width / height));
+
+    const group = new THREE.Group();
+    scene.add(group);
+
+    scene.add(new THREE.AmbientLight(0xffffff, 0.75));
+    const dir = new THREE.DirectionalLight(0xffffff, 1.4);
+    dir.position.set(5, 3, 5);
+    scene.add(dir);
+
+    // 地球本体
+    const globe = new THREE.Mesh(
+      new THREE.SphereGeometry(RADIUS, 72, 48),
+      new THREE.MeshPhongMaterial({
+        map: makeGlobeTexture(),
+        shininess: 18,
+        specular: new THREE.Color(0x1e3a5f),
+      }),
+    );
+    group.add(globe);
+
+    // 大气光晕
+    const halo = new THREE.Mesh(
+      new THREE.SphereGeometry(RADIUS * 1.14, 48, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.08,
+        side: THREE.BackSide,
+      }),
+    );
+    group.add(halo);
+
+    // 星空背景
+    const starGeo = new THREE.BufferGeometry();
+    const starPos: number[] = [];
+    for (let i = 0; i < 900; i++) {
+      const v = new THREE.Vector3(
+        Math.random() * 2 - 1,
+        Math.random() * 2 - 1,
+        Math.random() * 2 - 1,
+      )
+        .normalize()
+        .multiplyScalar(18 + Math.random() * 22);
+      starPos.push(v.x, v.y, v.z);
+    }
+    starGeo.setAttribute("position", new THREE.Float32BufferAttribute(starPos, 3));
+    scene.add(
+      new THREE.Points(
+        starGeo,
+        new THREE.PointsMaterial({ color: 0xcbd5e1, size: 0.06, transparent: true, opacity: 0.8 }),
+      ),
+    );
+
+    const markerGroup = new THREE.Group();
+    const labelGroup = new THREE.Group();
+    const arcGroup = new THREE.Group();
+    const issGroup = new THREE.Group();
+    group.add(markerGroup, labelGroup, arcGroup);
+    scene.add(issGroup); // ISS 标记不随地球自转（按真实经纬度定位在惯性空间近似）
+
+    const st = {
+      renderer,
+      scene,
+      camera,
+      group,
+      markerGroup,
+      labelGroup,
+      arcGroup,
+      issGroup,
+      targetRot: null as { x: number; y: number } | null,
+      dragging: false,
+      lastPointer: { x: 0, y: 0 },
+      moved: 0,
+      pointers: new Map<number, { x: number; y: number }>(),
+      pinchDist: null as number | null,
+      lastInteract: 0,
+      // 打开时若已选中具体国家（localStorage 恢复），先保持 20 秒不动
+      holdUntil:
+        propsRef.current.selectedId !== null && propsRef.current.selectedId !== "global"
+          ? performance.now() + 20000
+          : 0,
+      prevDetailOpen: false,
+      raf: 0,
+    };
+    stateRef.current = st;
+
+    // ---- 交互：拖动 / 滚轮 / 捏合 / 点击 ----
+    const el = renderer.domElement;
+    el.style.touchAction = "none";
+    el.style.cursor = "grab";
+
+    const onPointerDown = (e: PointerEvent) => {
+      st.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (st.pointers.size === 1) {
+        st.dragging = true;
+        st.moved = 0;
+        st.lastPointer = { x: e.clientX, y: e.clientY };
+        st.targetRot = null;
+        el.style.cursor = "grabbing";
+      } else if (st.pointers.size === 2) {
+        const [a, b] = [...st.pointers.values()];
+        st.pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+        st.dragging = false;
+      }
+      st.lastInteract = performance.now();
+      el.setPointerCapture(e.pointerId);
+    };
+    const onPointerMove = (e: PointerEvent) => {
+      if (!st.pointers.has(e.pointerId)) return;
+      st.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (st.pointers.size === 2 && st.pinchDist) {
+        const [a, b] = [...st.pointers.values()];
+        const d = Math.hypot(a.x - b.x, a.y - b.y);
+        const ratio = st.pinchDist / d;
+        st.camera.position.z = THREE.MathUtils.clamp(
+          st.camera.position.z * ratio,
+          MIN_DIST,
+          MAX_DIST,
+        );
+        st.pinchDist = d;
+        st.lastInteract = performance.now();
+        return;
+      }
+      if (!st.dragging) return;
+      const dx = e.clientX - st.lastPointer.x;
+      const dy = e.clientY - st.lastPointer.y;
+      st.moved += Math.abs(dx) + Math.abs(dy);
+      // 地球跟随手指：右拖 → 经度右转，下拖 → 表面向下
+      st.group.rotation.y += dx * 0.005;
+      st.group.rotation.x = THREE.MathUtils.clamp(
+        st.group.rotation.x + dy * 0.005,
+        -MAX_PITCH,
+        MAX_PITCH,
+      );
+      st.lastPointer = { x: e.clientX, y: e.clientY };
+      st.lastInteract = performance.now();
+    };
+    // 屏幕空间点选：标记点与标签点都参与命中，取屏幕上最近的朝向相机的国家。
+    // 比射线检测标记精灵更稳：球边标记不再难点的中，且标签文字本身也可点。
+    const pickChannelAt = (clientX: number, clientY: number): string | null => {
+      const rect = el.getBoundingClientRect();
+      const p = propsRef.current;
+      let bestId: string | null = null;
+      let bestD = 36; // px 命中容差
+      for (const ch of p.channels) {
+        // 朝向：旋转后的位置 z > 0 才朝向相机，背面不可点
+        const dir = latLonToVec3(ch.lat, ch.lon, 1).applyEuler(st.group.rotation);
+        if (dir.z <= 0.03) continue;
+        for (const r of [RADIUS * 1.01, RADIUS * 1.12]) {
+          const v = latLonToVec3(ch.lat, ch.lon, r).applyEuler(st.group.rotation).project(st.camera);
+          const sx = rect.left + ((v.x + 1) / 2) * rect.width;
+          const sy = rect.top + ((1 - v.y) / 2) * rect.height;
+          const d = Math.hypot(clientX - sx, clientY - sy);
+          if (d < bestD) {
+            bestD = d;
+            bestId = ch.id;
+          }
+        }
+      }
+      return bestId;
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      st.pointers.delete(e.pointerId);
+      if (st.pointers.size < 2) st.pinchDist = null;
+      if (st.dragging && st.moved < 6) {
+        // 点击（非拖动）：点中则打开国家，点中空白球面则回到全球综合
+        const id = pickChannelAt(e.clientX, e.clientY);
+        if (id) {
+          propsRef.current.onSelect(id);
+        } else {
+          propsRef.current.onEmptyClick?.();
+        }
+      }
+      st.dragging = false;
+      el.style.cursor = "grab";
+      st.lastInteract = performance.now();
+    };
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      st.camera.position.z = THREE.MathUtils.clamp(
+        st.camera.position.z * (1 + Math.sign(e.deltaY) * 0.08),
+        MIN_DIST,
+        MAX_DIST,
+      );
+      st.lastInteract = performance.now();
+    };
+    el.addEventListener("pointerdown", onPointerDown);
+    el.addEventListener("pointermove", onPointerMove);
+    el.addEventListener("pointerup", onPointerUp);
+    el.addEventListener("pointercancel", onPointerUp);
+    el.addEventListener("wheel", onWheel, { passive: false });
+
+    const onResize = () => {
+      const w = mount.clientWidth || 800;
+      const h = mount.clientHeight || 600;
+      st.camera.aspect = w / h;
+      st.camera.updateProjectionMatrix();
+      st.renderer.setSize(w, h);
+      // 窄屏时保证圆盘宽度放得下（只拉远、不替用户拉近）
+      const fit = fitDistance(w / h);
+      if (st.camera.position.z < fit) st.camera.position.z = fit;
+    };
+    window.addEventListener("resize", onResize);
+
+    // ---- 动画循环 ----
+    const timer = new THREE.Timer();
+    // 标签去拥挤：每帧按朝向、球边距离、屏幕碰撞三重淡出。
+    // 朝向越正越清晰；锚点越靠近圆盘边缘越淡；与已保留标签重叠的变淡（选中除外）。
+    const updateLabelFacing = () => {
+      const rect = el.getBoundingClientRect();
+      const pxPerUnit =
+        rect.height / 2 / (Math.tan(THREE.MathUtils.degToRad(21)) * st.camera.position.z);
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const discR = RADIUS * pxPerUnit;
+      type Entry = {
+        s: THREE.Sprite;
+        channelId?: string;
+        facing: number;
+        sx: number;
+        sy: number;
+        baseW: number;
+        baseH: number;
+      };
+      const entries: Entry[] = [];
+      const collect = (group: THREE.Group, visible: boolean) => {
+        if (!visible) return;
+        for (const child of group.children) {
+          const s = child as THREE.Sprite;
+          const ud = s.userData as { channelId?: string; lat?: number; lon?: number; baseW?: number; baseH?: number };
+          if (ud.lat === undefined || ud.lon === undefined || ud.baseW === undefined || ud.baseH === undefined) continue;
+          const facing = latLonToVec3(ud.lat, ud.lon, 1).applyEuler(st.group.rotation).z;
+          const v = latLonToVec3(ud.lat, ud.lon, RADIUS * 1.12)
+            .applyEuler(st.group.rotation)
+            .project(st.camera);
+          entries.push({
+            s,
+            channelId: ud.channelId,
+            facing,
+            sx: rect.left + ((v.x + 1) / 2) * rect.width,
+            sy: rect.top + ((1 - v.y) / 2) * rect.height,
+            baseW: ud.baseW,
+            baseH: ud.baseH,
+          });
+        }
+      };
+      collect(st.labelGroup, st.labelGroup.visible);
+      collect(st.issGroup, st.issGroup.visible);
+      // 优先级：选中的先，其余按朝向降序
+      const selectedId = propsRef.current.selectedId;
+      entries.sort((a, b) => {
+        const aSel = a.channelId === selectedId ? 1 : 0;
+        const bSel = b.channelId === selectedId ? 1 : 0;
+        return bSel - aSel || b.facing - a.facing;
+      });
+      const kept: { x: number; y: number; w: number; h: number }[] = [];
+      for (const e of entries) {
+        // 朝向：0.1 以下不可见，0.7 以上全清晰
+        const t = THREE.MathUtils.clamp((e.facing - 0.1) / 0.6, 0, 1);
+        const smooth = t * t * (3 - 2 * t);
+        // 球边：锚点距圆盘边缘 70px 内渐淡，到边缘完全消失（避免标签半截在球边外）
+        const distC = Math.hypot(e.sx - cx, e.sy - cy);
+        const edge = THREE.MathUtils.clamp((discR - distC) / 70, 0, 1);
+        const edgeE = edge * edge * (3 - 2 * edge);
+        let opacity = smooth * edgeE;
+        // 碰撞：与已保留标签的屏幕矩形重叠则大幅变淡（选中除外）
+        const w = e.baseW * pxPerUnit;
+        const h = e.baseH * pxPerUnit;
+        const isSel = e.channelId !== undefined && e.channelId === selectedId;
+        const collides = kept.some(
+          (k) => Math.abs(e.sx - k.x) < (w + k.w) / 2 + 6 && Math.abs(e.sy - k.y) < (h + k.h) / 2 + 4,
+        );
+        if (collides && !isSel) opacity *= 0.15;
+        else kept.push({ x: e.sx, y: e.sy, w, h });
+        (e.s.material as THREE.SpriteMaterial).opacity = opacity;
+        e.s.visible = opacity > 0.02;
+        const k = 0.72 + 0.28 * Math.min(1, opacity);
+        e.s.scale.set(e.baseW * k, e.baseH * k, 1);
+      }
+    };
+    const animate = (time?: number) => {
+      st.raf = requestAnimationFrame(animate);
+      // THREE.Timer 必须每帧调 update() 才会推进内部时间；
+      // 之前只调 getDelta() 导致 dt 恒为 0，自动旋转与聚焦动画全都不动。
+      timer.update(time);
+      const dt = Math.min(timer.getDelta(), 0.05);
+      const p = propsRef.current;
+      const now = performance.now();
+      // 详情卡刚关闭：保持 20 秒不动再恢复
+      if (st.prevDetailOpen && !p.detailOpen) {
+        st.holdUntil = now + 20000;
+      }
+      st.prevDetailOpen = p.detailOpen;
+      // 聚焦动画：平滑转到目标国家
+      if (st.targetRot) {
+        const k = 1 - Math.pow(0.001, dt); // 约 1 秒到位
+        st.group.rotation.x += (st.targetRot.x - st.group.rotation.x) * k;
+        let dy = st.targetRot.y - st.group.rotation.y;
+        // 取最短经度路径
+        dy = ((dy + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+        st.group.rotation.y += dy * k;
+        if (Math.abs(st.targetRot.x - st.group.rotation.x) < 0.002 && Math.abs(dy) < 0.002) {
+          st.group.rotation.x = st.targetRot.x;
+          st.group.rotation.y = st.targetRot.y;
+          st.targetRot = null;
+          // 聚焦到具体国家后保持 20 秒不动（不要刚转过去就把国家转走）；
+          // 回到全球综合总览不设保持，空闲即恢复旋转
+          if (p.selectedId !== null && p.selectedId !== "global") {
+            st.holdUntil = now + 20000;
+          }
+        }
+      } else if (
+        // 自动旋转：开关开、未拖动、未聚焦动画、详情卡未打开、
+        // 空闲超 3 秒，且不在聚焦/关卡后的 20 秒保持期内
+        p.layers.autoRotate &&
+        !st.dragging &&
+        !p.detailOpen &&
+        now - st.lastInteract > 3000 &&
+        now > st.holdUntil
+      ) {
+        st.group.rotation.y += dt * 0.03 * (p.rotationSpeed ?? 1);
+      }
+      updateLabelFacing();
+      // 弧线微动
+      st.arcGroup.children.forEach((child, i) => {
+        const mat = (child as THREE.Line).material as THREE.LineBasicMaterial;
+        mat.opacity = 0.25 + 0.15 * Math.sin(performance.now() / 700 + i);
+      });
+      st.renderer.render(st.scene, st.camera);
+    };
+    animate();
+
+    return () => {
+      cancelAnimationFrame(st.raf);
+      window.removeEventListener("resize", onResize);
+      el.removeEventListener("pointerdown", onPointerDown);
+      el.removeEventListener("pointermove", onPointerMove);
+      el.removeEventListener("pointerup", onPointerUp);
+      el.removeEventListener("pointercancel", onPointerUp);
+      el.removeEventListener("wheel", onWheel);
+      renderer.dispose();
+      mount.removeChild(renderer.domElement);
+      stateRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ---- 标记 / 标签随频道数据重建 ----
+  useEffect(() => {
+    const st = stateRef.current;
+    if (!st) return;
+    const dotTex = makeGlowTexture("#7dd3fc");
+    const newTex = makeGlowTexture("#f0abfc");
+    const selTex = makeGlowTexture("#facc15");
+    // 清理旧的
+    for (const child of [...st.markerGroup.children, ...st.labelGroup.children]) {
+      const sprite = child as THREE.Sprite;
+      sprite.material.map?.dispose();
+      sprite.material.dispose();
+    }
+    st.markerGroup.clear();
+    st.labelGroup.clear();
+    for (const ch of channels) {
+      const pos = latLonToVec3(ch.lat, ch.lon, RADIUS * 1.01);
+      const isSel = ch.id === selectedId;
+      const marker = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: isSel ? selTex : ch.hasNew ? newTex : dotTex,
+          transparent: true,
+          depthTest: true,
+        }),
+      );
+      marker.position.copy(pos);
+      const s = isSel ? 0.22 : 0.15;
+      marker.scale.set(s, s, 1);
+      marker.userData = { channelId: ch.id };
+      st.markerGroup.add(marker);
+      // NEW 光晕
+      if (ch.hasNew && !isSel) {
+        const haloM = new THREE.Sprite(
+          new THREE.SpriteMaterial({ map: newTex, transparent: true, opacity: 0.5, depthTest: true }),
+        );
+        haloM.position.copy(pos);
+        haloM.scale.set(0.34, 0.34, 1);
+        haloM.userData = { channelId: ch.id };
+        st.markerGroup.add(haloM);
+      }
+      const labelTex = makeLabelTexture(ch.name, isSel);
+      // “全球综合”不是国家，位置（22°N, 60°E）正落在欧亚标签密集区：
+      // 不在球面上画它的标签，避免参与拥挤；标记保留可点，频道列表里仍可选。
+      if (ch.id !== "global") {
+        const label = new THREE.Sprite(
+          new THREE.SpriteMaterial({ map: labelTex, transparent: true, depthTest: true }),
+        );
+        const lp = latLonToVec3(ch.lat, ch.lon, RADIUS * 1.12);
+        label.position.copy(lp);
+        // 标签世界尺寸：高约 0.15（相对直径 4 的地球），宽按画布比例换算
+        const aspect = labelTex.image.width / 64;
+        const baseW = 0.15 * aspect;
+        const baseH = 0.15;
+        label.scale.set(baseW, baseH, 1);
+        // 逐帧朝向淡出用的数据
+        label.userData = { channelId: ch.id, lat: ch.lat, lon: ch.lon, baseW, baseH };
+        st.labelGroup.add(label);
+      } else {
+        labelTex.dispose();
+      }
+    }
+    st.markerGroup.visible = layers.markers;
+    st.labelGroup.visible = layers.labels;
+  }, [channels, selectedId, layers.markers, layers.labels]);
+
+  // ---- 弧线：选中国家连向其他国家 ----
+  useEffect(() => {
+    const st = stateRef.current;
+    if (!st) return;
+    for (const child of [...st.arcGroup.children]) {
+      const line = child as THREE.Line;
+      line.geometry.dispose();
+      (line.material as THREE.Material).dispose();
+    }
+    st.arcGroup.clear();
+    st.arcGroup.visible = layers.arcs;
+    if (!layers.arcs || !selectedId) return;
+    const from = channels.find((c) => c.id === selectedId);
+    if (!from) return;
+    const a = latLonToVec3(from.lat, from.lon, RADIUS * 1.01);
+    for (const ch of channels) {
+      if (ch.id === selectedId) continue;
+      const b = latLonToVec3(ch.lat, ch.lon, RADIUS * 1.01);
+      const mid = a.clone().add(b).multiplyScalar(0.5).normalize().multiplyScalar(RADIUS * 1.35);
+      const curve = new THREE.QuadraticBezierCurve3(a, mid, b);
+      const geo = new THREE.BufferGeometry().setFromPoints(curve.getPoints(40));
+      const line = new THREE.Line(
+        geo,
+        new THREE.LineBasicMaterial({ color: 0x67e8f9, transparent: true, opacity: 0.3 }),
+      );
+      st.arcGroup.add(line);
+    }
+  }, [channels, selectedId, layers.arcs]);
+
+  // ---- ISS 标记 ----
+  useEffect(() => {
+    const st = stateRef.current;
+    if (!st) return;
+    for (const child of [...st.issGroup.children]) {
+      const sprite = child as THREE.Sprite;
+      sprite.material.map?.dispose();
+      sprite.material.dispose();
+    }
+    st.issGroup.clear();
+    st.issGroup.visible = layers.iss;
+    if (!layers.iss || !iss) return;
+    const pos = latLonToVec3(iss.lat, iss.lon, RADIUS * 1.06);
+    const dot = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: makeGlowTexture("#fb923c"), transparent: true, depthTest: false }),
+    );
+    dot.position.copy(pos);
+    dot.scale.set(0.3, 0.3, 1);
+    // 朝向淡出用：ISS 在地球背面时连同标签一起藏起
+    dot.userData = { lat: iss.lat, lon: iss.lon, baseW: 0.3, baseH: 0.3 };
+    st.issGroup.add(dot);
+    const labelTex = makeLabelTexture("ISS", true);
+    const label = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: labelTex, transparent: true, depthTest: false }),
+    );
+    // 标签抬到 1.24，减少与日本/印尼一带国家标签的重叠
+    label.position.copy(latLonToVec3(iss.lat, iss.lon, RADIUS * 1.24));
+    const issAspect = labelTex.image.width / 64;
+    const issBaseW = 0.15 * issAspect;
+    const issBaseH = 0.15;
+    label.scale.set(issBaseW, issBaseH, 1);
+    label.userData = { lat: iss.lat, lon: iss.lon, baseW: issBaseW, baseH: issBaseH };
+    st.issGroup.add(label);
+  }, [iss, layers.iss]);
+
+  // ---- 聚焦请求：转到指定国家 ----
+  useEffect(() => {
+    const st = stateRef.current;
+    if (!st || !focus) return;
+    const ch = channels.find((c) => c.id === focus.id);
+    if (!ch) return;
+    const targetY = -THREE.MathUtils.degToRad(ch.lon);
+    const targetX = THREE.MathUtils.clamp(
+      THREE.MathUtils.degToRad(ch.lat),
+      -MAX_PITCH,
+      MAX_PITCH,
+    );
+    st.targetRot = { x: targetX, y: targetY };
+    st.lastInteract = performance.now();
+  }, [focus, channels]);
+
+  return <div ref={mountRef} className="globe-mount" aria-label="3D 地球" />;
+}

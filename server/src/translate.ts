@@ -1,0 +1,333 @@
+import { createHash } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import { db } from "./db";
+import { translations } from "./schema";
+
+/**
+ * 翻译提供方抽象。
+ * 默认：MyMemory 免费免 key（匿名额度约 5000 字符/天/IP，超限后诚实降级为原文）。
+ * 可选：TRANSLATION_API_KEY 设置后走 OpenAI 兼容 LLM 接口。
+ * 始终遵守原项目语义：批次 1:1 校验失败回原文、不缓存；不支持的语言诚实报错。
+ */
+
+/** 下拉框提供的 17 种目标语言（与原项目一致）。 */
+export const SUPPORTED_LANGS = [
+  { code: "en", name: "English" },
+  { code: "zh-Hans", name: "简体中文" },
+  { code: "ja", name: "日本語" },
+  { code: "ko", name: "한국어" },
+  { code: "es", name: "Español" },
+  { code: "fr", name: "Français" },
+  { code: "de", name: "Deutsch" },
+  { code: "it", name: "Italiano" },
+  { code: "pt", name: "Português" },
+  { code: "ru", name: "Русский" },
+  { code: "ar", name: "العربية" },
+  { code: "tr", name: "Türkçe" },
+  { code: "th", name: "ไทย" },
+  { code: "vi", name: "Tiếng Việt" },
+  { code: "id", name: "Bahasa Indonesia" },
+  { code: "pl", name: "Polski" },
+  { code: "uk", name: "Українська" },
+] as const;
+
+export type SupportedLang = (typeof SUPPORTED_LANGS)[number]["code"];
+
+/** 原项目已知不支持的语言：后端拒绝，诚实报错，不假装译了。 */
+export const UNSUPPORTED_LANGS: Record<string, string> = {
+  hi: "印地语（hi）暂不支持翻译",
+  fa: "波斯语（fa）暂不支持翻译",
+  ur: "乌尔都语（ur）暂不支持翻译",
+  mn: "蒙古语（mn）暂不支持翻译",
+  zh: "请使用 zh-Hans（简体中文），zh 不被接受",
+  "zh-CN": "请使用 zh-Hans（简体中文），zh-CN 不被接受",
+};
+
+export class UnsupportedLanguageError extends Error {
+  constructor(lang: string) {
+    super(
+      UNSUPPORTED_LANGS[lang] ??
+        `语言 ${lang} 不在支持列表中（支持 17 种：${SUPPORTED_LANGS.map((l) => l.code).join(", ")}）`,
+    );
+    this.name = "UnsupportedLanguageError";
+  }
+}
+
+export function isSupportedLang(lang: string): lang is SupportedLang {
+  return SUPPORTED_LANGS.some((l) => l.code === lang);
+}
+
+/** 标题的稳定缓存键：取 URL 的 SHA-256 前 24 位。 */
+export function itemKey(channelId: string, url: string): string {
+  return `${channelId}:${createHash("sha256").update(url).digest("hex").slice(0, 24)}`;
+}
+
+/** MyMemory 用的语言代码映射。 */
+function myMemoryLang(code: string): string {
+  return code === "zh-Hans" ? "zh-CN" : code;
+}
+
+async function translateViaMyMemory(
+  title: string,
+  sourceLang: string,
+  targetLang: string,
+): Promise<string | null> {
+  const params = new URLSearchParams({
+    q: title,
+    langpair: `${myMemoryLang(sourceLang)}|${myMemoryLang(targetLang)}`,
+  });
+  const email = process.env.TRANSLATION_EMAIL;
+  if (email) params.set("email", email);
+  const res = await fetch(
+    `https://api.mymemory.translated.net/get?${params}`,
+    { signal: AbortSignal.timeout(15_000) },
+  );
+  if (!res.ok) return null;
+  const json = (await res.json()) as {
+    responseData?: { translatedText?: string };
+    quotaFinished?: boolean;
+    responseStatus?: number;
+  };
+  const text = json.responseData?.translatedText?.trim();
+  if (!text) return null;
+  // MyMemory 超限时会在 translatedText 里返回 WARNING 文本，必须识别为失败
+  if (/MYMEMORY WARNING/i.test(text)) return null;
+  if (json.quotaFinished) return null;
+  return text;
+}
+
+async function translateBatchViaLlm(
+  titles: string[],
+  sourceLang: string,
+  targetLang: string,
+): Promise<string[] | null> {
+  const apiKey = process.env.TRANSLATION_API_KEY;
+  const base = (process.env.TRANSLATION_API_BASE ?? "https://api.openai.com/v1").replace(/\/$/, "");
+  const model = process.env.TRANSLATION_MODEL ?? "gpt-4o-mini";
+  if (!apiKey) return null;
+  const numbered = titles.map((t, i) => `${i + 1}. ${t}`).join("\n");
+  const res = await fetch(`${base}/chat/completions`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0,
+      messages: [
+        {
+          role: "system",
+          content:
+            "You are a news headline translator. Translate each headline from the source language to the target language. Return ONLY a JSON array of translated strings, in the same order and with exactly the same number of items as the input. Do not add explanations.",
+        },
+        {
+          role: "user",
+          content: `Source language: ${sourceLang}\nTarget language: ${targetLang}\nHeadlines:\n${numbered}`,
+        },
+      ],
+    }),
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!res.ok) return null;
+  const json = (await res.json()) as {
+    choices?: { message?: { content?: string } }[];
+  };
+  const content = json.choices?.[0]?.message?.content?.trim();
+  if (!content) return null;
+  try {
+    const parsed = JSON.parse(content) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    // 1:1 校验：数量必须一致，否则整批回原文、不缓存
+    if (parsed.length !== titles.length) return null;
+    if (parsed.some((x) => typeof x !== "string" || !x.trim())) return null;
+    return parsed as string[];
+  } catch {
+    return null;
+  }
+}
+
+export type TranslateItem = {
+  /** 频道 id（与 url 一起生成稳定缓存键） */
+  channelId: string;
+  url: string;
+  title: string;
+  sourceLang?: string;
+};
+
+export type TranslateResult = {
+  channelId: string;
+  url: string;
+  key: string;
+  title: string;
+  translated: string;
+  fromCache: boolean;
+  /** false = 提供方失败/超限，返回原文（诚实降级） */
+  ok: boolean;
+};
+
+function provider(): "llm" | "mymemory" | "none" {
+  const p = (process.env.TRANSLATION_PROVIDER ?? "auto").toLowerCase();
+  if (p === "llm") return process.env.TRANSLATION_API_KEY ? "llm" : "mymemory";
+  if (p === "mymemory") return "mymemory";
+  if (p === "none") return "none";
+  return process.env.TRANSLATION_API_KEY ? "llm" : "mymemory";
+}
+
+/**
+ * 批量翻译。流程：校验语言 → 查缓存 → 未命中走提供方 → 逐条校验 →
+ * 成功写缓存，失败回原文（ok=false，不缓存）。
+ */
+export async function translateTitles(
+  items: TranslateItem[],
+  targetLang: string,
+): Promise<{ results: TranslateResult[]; provider: string; warning?: string }> {
+  if (!isSupportedLang(targetLang)) {
+    throw new UnsupportedLanguageError(targetLang);
+  }
+  const now = Date.now();
+  const results: TranslateResult[] = [];
+  const missed: (TranslateItem & { key: string })[] = [];
+  for (const item of items) {
+    const key = itemKey(item.channelId, item.url);
+    const rows = await db
+      .select()
+      .from(translations)
+      .where(
+        and(
+          eq(translations.itemKey, key),
+          eq(translations.lang, targetLang),
+        ),
+      );
+    if (rows[0]) {
+      results.push({
+        channelId: item.channelId,
+        url: item.url,
+        key,
+        title: item.title,
+        translated: rows[0].translatedText,
+        fromCache: true,
+        ok: true,
+      });
+    } else {
+      missed.push({ ...item, key });
+    }
+  }
+
+  const prov = provider();
+  let warning: string | undefined;
+  if (missed.length > 0 && prov !== "none") {
+    if (prov === "llm") {
+      const batch = await translateBatchViaLlm(
+        missed.map((m) => m.title),
+        missed[0].sourceLang ?? "en",
+        targetLang,
+      );
+      if (batch) {
+        for (let i = 0; i < missed.length; i++) {
+          const item = missed[i];
+          results.push({
+            channelId: item.channelId,
+            url: item.url,
+            key: item.key,
+            title: item.title,
+            translated: batch[i],
+            fromCache: false,
+            ok: true,
+          });
+          await db
+            .insert(translations)
+            .values({
+              itemKey: item.key,
+              lang: targetLang,
+              translatedText: batch[i],
+              createdAt: now,
+            })
+            .onConflictDoNothing();
+        }
+      } else {
+        warning = "LLM 翻译接口调用失败，已返回原文";
+        for (const item of missed) {
+          results.push({
+            channelId: item.channelId,
+            url: item.url,
+            key: item.key,
+            title: item.title,
+            translated: item.title,
+            fromCache: false,
+            ok: false,
+          });
+        }
+      }
+    } else {
+      // MyMemory：逐条翻译（并发 4），失败的回原文
+      const queue = [...missed];
+      const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+        while (queue.length > 0) {
+          const item = queue.shift()!;
+          const translated = await translateViaMyMemory(
+            item.title,
+            item.sourceLang ?? "en",
+            targetLang,
+          ).catch(() => null);
+          if (translated) {
+            results.push({
+              channelId: item.channelId,
+              url: item.url,
+              key: item.key,
+              title: item.title,
+              translated,
+              fromCache: false,
+              ok: true,
+            });
+            await db
+              .insert(translations)
+              .values({
+                itemKey: item.key,
+                lang: targetLang,
+                translatedText: translated,
+                createdAt: now,
+              })
+              .onConflictDoNothing();
+          } else {
+            results.push({
+              channelId: item.channelId,
+              url: item.url,
+              key: item.key,
+              title: item.title,
+              translated: item.title,
+              fromCache: false,
+              ok: false,
+            });
+          }
+        }
+      });
+      await Promise.all(workers);
+      if (results.some((r) => !r.ok)) {
+        warning =
+          "免费翻译额度不足或服务不可用，部分标题已返回原文（可配置 TRANSLATION_API_KEY 走 LLM 翻译）";
+      }
+    }
+  } else if (missed.length > 0) {
+    for (const item of missed) {
+      results.push({
+        channelId: item.channelId,
+        url: item.url,
+        key: item.key,
+        title: item.title,
+        translated: item.title,
+        fromCache: false,
+        ok: false,
+      });
+    }
+  }
+
+  // 按输入顺序返回
+  const order = new Map(items.map((it, i) => [`${it.channelId}|${it.url}`, i]));
+  results.sort(
+    (a, b) =>
+      (order.get(`${a.channelId}|${a.url}`) ?? 0) -
+      (order.get(`${b.channelId}|${b.url}`) ?? 0),
+  );
+  return { results, provider: prov, warning };
+}
