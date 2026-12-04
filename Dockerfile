@@ -16,8 +16,8 @@ COPY --from=build /app/client/dist ./client/dist
 COPY server ./server
 COPY drizzle ./drizzle
 COPY .env.example ./
-# 数据卷：SQLite 数据库文件
-VOLUME ["/app/data"]
+# 注意：不要在这里写 VOLUME 指令——Railway 构建验证会拒绝（“Docker VOLUME 不受支持”）。
+# 数据持久化由平台的 Volume 挂载到 /app/data（Railway/Render 控制台里加）；本地 docker compose 已在 compose 文件里挂了命名卷。
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD bun -e "const p = process.env.PORT || 3000; const r = await fetch('http://127.0.0.1:' + p + '/api/health'); process.exit(r.ok ? 0 : 1)"
