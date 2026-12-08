@@ -13,6 +13,7 @@ import {
   type NewsItem,
 } from "./api";
 import Globe, { type GlobeLayers } from "./Globe";
+import { GlassButton, GlassCard } from "./components/liquid-glass/index";
 
 // ---------- localStorage 键名（必须与原项目一致）----------
 const LS_THEME = "pg-theme";
@@ -157,6 +158,12 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem(LS_THEME, theme);
+    // 主题切换后通知液态玻璃重测：引擎按最近的不透明背景色（回落到
+    // color-scheme）决定玻璃明暗，只改 data-theme 不会触发它重采样；
+    // glass-measure 是引擎留给宿主的公开钩子（见 glass-layer.tsx 注释）。
+    document.querySelectorAll("[data-glass-host]").forEach((el) => {
+      el.dispatchEvent(new Event("glass-measure"));
+    });
   }, [theme]);
 
   // ---------- 个人设置自动保存 ----------
@@ -438,8 +445,8 @@ export default function App() {
 
   return (
     <div className="app">
-      {/* ---------- 顶栏 ---------- */}
-      <header className="topbar glass">
+      {/* ---------- 顶栏（液态玻璃） ---------- */}
+      <GlassCard className="topbar rounded-[14px]" role="banner">
         <div className="brand">
           <button className="icon-btn mobile-only" onClick={() => setMobileLeftOpen((v) => !v)} aria-label="频道栏">
             ☰
@@ -470,27 +477,26 @@ export default function App() {
               </option>
             ))}
           </select>
-          <button className="btn" onClick={handleRefresh}>↻ 立即刷新</button>
-          <button
-            className="btn"
+          <GlassButton onClick={handleRefresh}>↻ 立即刷新</GlassButton>
+          <GlassButton
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
             aria-label="切换主题"
           >
             {theme === "dark" ? "☀ 浅色" : "🌙 深色"}
-          </button>
+          </GlassButton>
           <button className="icon-btn mobile-only" onClick={() => setMobileRightOpen((v) => !v)} aria-label="头条流">
             ☰
           </button>
         </div>
-      </header>
+      </GlassCard>
 
       {translateFailed && targetLang !== "orig" && (
         <div className="notice">翻译服务暂不可用（免费额度不足或接口失败），当前显示原文。可配置 TRANSLATION_API_KEY 走 LLM 翻译。</div>
       )}
 
       <div className="main">
-        {/* ---------- 左栏：图层 + 频道 ---------- */}
-        <aside className={`sidebar left glass ${prefs.leftCollapsed ? "collapsed" : ""} ${mobileLeftOpen ? "mobile-open" : ""}`}>
+        {/* ---------- 左栏：图层 + 频道（液态玻璃） ---------- */}
+        <GlassCard className={`sidebar left rounded-[14px] ${prefs.leftCollapsed ? "collapsed" : ""} ${mobileLeftOpen ? "mobile-open" : ""}`} role="complementary" aria-label="频道与图层">
           <div className="sidebar-head">
             <span>频道与图层</span>
             <button className="icon-btn" onClick={() => updatePrefs({ leftCollapsed: !prefs.leftCollapsed })} aria-label="收起侧栏">
@@ -610,7 +616,7 @@ export default function App() {
               </div>
             </>
           )}
-        </aside>
+        </GlassCard>
 
         {/* ---------- 舞台：3D 地球 ---------- */}
         <main className="stage">
@@ -641,8 +647,8 @@ export default function App() {
           </div>
         </main>
 
-        {/* ---------- 右栏：全球头条流 ---------- */}
-        <aside className={`sidebar right glass ${prefs.rightCollapsed ? "collapsed" : ""} ${mobileRightOpen ? "mobile-open" : ""}`}>
+        {/* ---------- 右栏：全球头条流（液态玻璃） ---------- */}
+        <GlassCard className={`sidebar right rounded-[14px] ${prefs.rightCollapsed ? "collapsed" : ""} ${mobileRightOpen ? "mobile-open" : ""}`} role="complementary" aria-label="全球头条流">
           <div className="sidebar-head">
             <span>全球头条流</span>
             <button className="icon-btn" onClick={() => updatePrefs({ rightCollapsed: !prefs.rightCollapsed })} aria-label="收起侧栏">
@@ -665,11 +671,11 @@ export default function App() {
               {!globalChannel && <div className="empty">暂无数据</div>}
             </div>
           )}
-        </aside>
+        </GlassCard>
       </div>
 
-      {/* ---------- 底部播报区 ---------- */}
-      <footer className="broadcast glass">
+      {/* ---------- 底部播报区（液态玻璃） ---------- */}
+      <GlassCard className="broadcast rounded-[14px]" role="contentinfo">
         <div className="broadcast-chips">
           {channels.map((c, i) => (
             <button
@@ -703,13 +709,14 @@ export default function App() {
             </>
           )}
         </div>
-      </footer>
+      </GlassCard>
 
-      {/* ---------- 详情卡 ---------- */}
+      {/* ---------- 详情卡（液态玻璃，live：地球在遮罩后仍在转动） ---------- */}
       {detailChannel && (
         <div className="modal-backdrop" onClick={closeDetail}>
-          <div
-            className="detail-card glass"
+          <GlassCard
+            live
+            className="detail-card rounded-[14px]"
             role="dialog"
             aria-label={`${detailChannel.name} 头条`}
             onClick={(e) => e.stopPropagation()}
@@ -743,7 +750,7 @@ export default function App() {
                 </li>
               ))}
             </ol>
-          </div>
+          </GlassCard>
         </div>
       )}
 

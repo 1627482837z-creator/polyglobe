@@ -1,6 +1,9 @@
 /* POLYGLOBE 3D · 情报图层 — 主题样式
    玻璃拟态克制使用：只用于顶层面板（顶栏、侧栏、播报区、详情卡），
-   文字密集区（列表、流、卡片内文）用实底，保证可读性。 */
+   文字密集区（列表、流、卡片内文）用实底，保证可读性。
+   注意：color-scheme 是液态玻璃判断明暗的依据——引擎取最近的不透明
+   背景色，而页面背景是渐变图（background-color 全透明），最终回落到
+   color-scheme；没有它，深色主题下玻璃会一直按浅色渲染。 */
 
 :root {
   --radius: 14px;
@@ -9,6 +12,7 @@
 }
 
 html[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #050816;
   --bg-grad-1: #0b1030;
   --bg-grad-2: #131b3d;
@@ -27,6 +31,7 @@ html[data-theme="dark"] {
 }
 
 html[data-theme="light"] {
+  color-scheme: light;
   --bg: #eef2f9;
   --bg-grad-1: #dbeafe;
   --bg-grad-2: #ede9fe;

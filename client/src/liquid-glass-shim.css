@@ -1,0 +1,109 @@
+/* Liquid Glass 组件的 Tailwind 工具类最小替代（纯 CSS，不引入 Tailwind）。
+   liquid-glass 组件内部用 Tailwind 工具类写样式；本项目没有 Tailwind，
+   这里只实现 GlassCard / GlassButton 实际用到的那些类。
+   暗色挂钩用 html[data-theme="dark"]（与项目 data-theme 主题切换一致），
+   而不是 Tailwind 默认的 prefers-color-scheme。
+   文件原样复制的组件（components/liquid-glass/*）绝不改动。 */
+
+/* ---------- 布局 ---------- */
+.absolute { position: absolute; }
+.inset-0 { inset: 0; }
+.pointer-events-none { pointer-events: none; }
+.inline-flex { display: inline-flex; }
+.shrink-0 { flex-shrink: 0; }
+.items-center { align-items: center; }
+.justify-center { justify-content: center; }
+.cursor-pointer { cursor: pointer; }
+.select-none { user-select: none; }
+.whitespace-nowrap { white-space: nowrap; }
+.font-semibold { font-weight: 600; }
+.outline-none { outline-style: none; }
+
+/* ---------- 尺寸（仅 Button 的四个 size 用到） ---------- */
+.h-8 { height: 2rem; }
+.h-10 { height: 2.5rem; }
+.h-12 { height: 3rem; }
+.h-16 { height: 4rem; }
+.gap-1\.5 { gap: 0.375rem; }
+.gap-2 { gap: 0.5rem; }
+.gap-2\.5 { gap: 0.625rem; }
+.px-4 { padding-inline: 1rem; }
+.px-5 { padding-inline: 1.25rem; }
+.px-6 { padding-inline: 1.5rem; }
+.px-8 { padding-inline: 2rem; }
+.text-\[13px\] { font-size: 13px; }
+.text-\[15px\] { font-size: 15px; }
+.text-sm { font-size: 0.875rem; line-height: 1.25rem; }
+.text-lg { font-size: 1.125rem; line-height: 1.75rem; }
+/* 注：组件里还有 [&_svg]:size-* / [&_svg]:shrink-0 两组规则（给按钮内 SVG 图标定尺寸），
+   目前两个 GlassButton 都是纯文字（↻ / ☀ / 🌙），没有 SVG，所以不写；以后按钮加图标时再补。 */
+
+/* ---------- 圆角 ---------- */
+.rounded-full { border-radius: 9999px; }
+.rounded-\[28px\] { border-radius: 28px; }
+.rounded-\[14px\] { border-radius: 14px; }
+.rounded-\[inherit\] { border-radius: inherit; }
+
+/* ---------- 边框 / 背景 / 文字（玻璃 fallback 用） ---------- */
+.border { border-width: 1px; border-style: solid; }
+.border-transparent { border-color: transparent; }
+.border-black\/10 { border-color: rgb(0 0 0 / 0.1); }
+.bg-white\/60 { background-color: rgb(255 255 255 / 0.6); }
+/* bg-white/(--glass-card-tint)：白 + 变量不透明度（color-mix，旧浏览器回落 85% 白） */
+.bg-white\/\(--glass-card-tint\) {
+  background-color: rgb(255 255 255 / 0.85);
+  background-color: color-mix(in srgb, #fff var(--glass-card-tint), transparent);
+}
+.text-neutral-900 { color: #171717; }
+.text-white { color: #fff; }
+html[data-theme="dark"] .dark\:border-white\/45 { border-color: rgb(255 255 255 / 0.45); }
+html[data-theme="dark"] .dark\:border-white\/15 { border-color: rgb(255 255 255 / 0.15); }
+html[data-theme="dark"] .dark\:bg-white\/10 { background-color: rgb(255 255 255 / 0.1); }
+html[data-theme="dark"] .dark\:bg-\[\#282828\]\/\(--glass-card-tint-dark\) {
+  background-color: rgb(40 40 40 / 0.62);
+  background-color: color-mix(in srgb, #282828 var(--glass-card-tint-dark), transparent);
+}
+html[data-theme="dark"] .dark\:text-white { color: #fff; }
+/* 玻璃画好后文字跟随玻璃自身的明暗（data-glass-tone 由引擎设置） */
+[data-glass-tone="dark"].data-\[glass-tone\=dark\]\:text-white { color: #fff; }
+[data-glass-tone="light"].data-\[glass-tone\=light\]\:text-neutral-900 { color: #171717; }
+
+/* ---------- 磨砂（backdrop-filter） ----------
+   卡片同时用 blur + saturate：写在同一条声明里，避免互相覆盖。 */
+.backdrop-blur-md {
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+.backdrop-saturate-150 {
+  -webkit-backdrop-filter: saturate(1.5);
+  backdrop-filter: saturate(1.5);
+}
+/* 后于 .backdrop-saturate-150：卡片上两者并存时以这条组合为准 */
+.backdrop-blur-\(--glass-card-blur\) {
+  -webkit-backdrop-filter: blur(var(--glass-card-blur)) saturate(1.5);
+  backdrop-filter: blur(var(--glass-card-blur)) saturate(1.5);
+}
+
+/* ---------- 阴影 ---------- */
+.shadow-sm { box-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1); }
+
+/* ---------- 焦点 / 禁用 ---------- */
+.focus-visible\:ring-2:focus-visible { box-shadow: 0 0 0 2px #3291ff; }
+/* 后于 ring-2：带 offset 时以双层 ring 为准 */
+.focus-visible\:ring-offset-2:focus-visible { box-shadow: 0 0 0 2px #fff, 0 0 0 4px #3291ff; }
+.disabled\:cursor-not-allowed:disabled { cursor: not-allowed; }
+.disabled\:opacity-40:disabled { opacity: 0.4; }
+.aria-disabled\:opacity-40[aria-disabled="true"] { opacity: 0.4; }
+
+/* ---------- 屏幕阅读器专用文本（GlassSwap 用） ---------- */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border-width: 0;
+}

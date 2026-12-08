@@ -12,6 +12,8 @@
   },
   "dependencies": {
     "@tanstack/react-query": "^5.100.10",
+    "@ui-sdk/core": "0.1.0-beta.13",
+    "@ui-sdk/react": "0.1.0-beta.13",
     "drizzle-orm": "^0.45.2",
     "node-cron": "^4.2.1",
     "react": "^19.2.5",
