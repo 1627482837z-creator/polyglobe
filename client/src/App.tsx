@@ -1,12 +1,14 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
+  fetchArticle,
   fetchGlobeData,
   fetchIssPosition,
   markChannelRead,
   normalizeUrl,
   refreshNews,
   translateTitles,
+  type Article,
   type Channel,
   type GlobeData,
   type IssPosition,
@@ -14,6 +16,8 @@ import {
 } from "./api";
 import Globe, { type GlobeLayers } from "./Globe";
 import { GlassButton, GlassCard } from "./components/liquid-glass/index";
+import CountUp from "./components/CountUp";
+import { useDelayedUnmount } from "./hooks/useMotion";
 
 // ---------- localStorage 键名（必须与原项目一致）----------
 const LS_THEME = "pg-theme";
@@ -122,15 +126,46 @@ function fmtTime(iso: string): string {
   return d.toLocaleString("zh-CN", { hour12: false });
 }
 
+/** 站内阅读失败码中文说明（与服务端 resolveUrl.ts 的 failureCode 对应）。 */
+function failureLabel(code: string): string {
+  const map: Record<string, string> = {
+    "google-news": "Google News 中转链接",
+    "invalid-url": "链接无效",
+    "http-error": "原文站返回错误",
+    timeout: "抓取超时",
+    blocked: "原文站拒绝访问",
+    "title-mismatch": "标题不一致",
+    "no-content": "未提取到正文",
+    "js-required": "页面依赖 JavaScript",
+    paywall: "疑似付费墙",
+  };
+  return map[code] ?? code;
+}
+
 export default function App() {
   const queryClient = useQueryClient();
   const [theme, setTheme] = useState<"dark" | "light">(loadTheme);
   const [prefs, setPrefs] = useState<Prefs>(loadPrefs);
   const [focus, setFocus] = useState<{ id: string; nonce: number } | null>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
+  // 站内阅读（2026-12-10 加）：详情卡标题不再直接跳外链，点开后由服务端
+  // 抓原文正文、在站内弹窗里读，解决“没代理打不开 Google News 原文”问题。
+  const [reader, setReader] = useState<{
+    item: NewsItem;
+    status: "loading" | "ready" | "error";
+    article?: Article;
+    error?: string;
+    failureCode?: string;
+  } | null>(null);
   // 打开详情卡瞬间拍下的未读新内容快照：逐条“新”标记按它渲染，
   // 这样打开卡片清除频道级标记后，本次阅读仍能看到是哪几条是新的。
   const [detailNewUrls, setDetailNewUrls] = useState<Set<string>>(new Set());
+  // 退出动画兜底（2026-12-10 动效验收修）：closeDetail/closeReader 会立刻把
+  // detailId/reader 置 null；若弹窗渲染条件直接依赖它们，useDelayedUnmount
+  // 的 180ms 保留挂载会被立即卸载抵消，出场动画永远播不出来。ref 留住
+  // 最后一次的内容，退出动画期间仍按它渲染。
+  const lastDetailChannelRef = useRef<Channel | null>(null);
+  const lastReaderRef = useRef<typeof reader>(null);
   const [broadcastIdx, setBroadcastIdx] = useState(0);
   const [query, setQuery] = useState("");
   const [searchHistory, setSearchHistory] = useState<string[]>(() => {
@@ -141,17 +176,27 @@ export default function App() {
     }
   });
   const [clearedNew, setClearedNew] = useState<Set<string>>(new Set());
-  const [toast, setToast] = useState("");
+  // Toast：带成功/失败态（kind）与退出动画（先播 180ms 出场再卸载）
+  const [toast, setToast] = useState<{ msg: string; kind: "info" | "success" | "error" } | null>(null);
+  const [toastLeaving, setToastLeaving] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [mobileLeftOpen, setMobileLeftOpen] = useState(false);
   const [mobileRightOpen, setMobileRightOpen] = useState(false);
   const leftListRef = useRef<HTMLDivElement>(null);
   const rightStreamRef = useRef<HTMLDivElement>(null);
   const toastTimer = useRef<number | undefined>(undefined);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
+  const showToast = useCallback((msg: string, kind: "info" | "success" | "error" = "info") => {
     window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(""), 3500);
+    setToastLeaving(false);
+    setToast({ msg, kind });
+    toastTimer.current = window.setTimeout(() => {
+      setToastLeaving(true);
+      toastTimer.current = window.setTimeout(() => {
+        setToast(null);
+        setToastLeaving(false);
+      }, 180);
+    }, 3500);
   }, []);
 
   // ---------- 主题 ----------
@@ -262,6 +307,35 @@ export default function App() {
     setDetailNewUrls(new Set());
   }, []);
 
+  // ---------- 站内阅读 ----------
+  // 优先读 originalUrl（直连源的真实原文地址）；Google News 条目没有
+  // originalUrl，服务端会明确报“Google News 中转链接”失败，不编造正文。
+  const openArticle = useCallback((item: NewsItem) => {
+    setReader({ item, status: "loading" });
+    fetchArticle(item)
+      .then((article) => setReader({ item, status: "ready", article }))
+      .catch((err: Error & { code?: string }) =>
+        setReader({
+          item,
+          status: "error",
+          error: err.message || "抓取原文失败",
+          failureCode: err.code,
+        }),
+      );
+  }, []);
+
+  const closeReader = useCallback(() => setReader(null), []);
+  const retryArticle = useCallback(() => {
+    // 退出动画期间 reader 已置 null，用 ref 里留住的最后一次内容重试
+    const r = reader ?? lastReaderRef.current;
+    if (!r) return;
+    openArticle(r.item);
+  }, [reader, openArticle]);
+
+  // 弹窗退出动画：关闭后保留挂载 180ms 播出场动画再卸载（见 useDelayedUnmount）
+  const detailModal = useDelayedUnmount(detailId !== null);
+  const readerModal = useDelayedUnmount(reader !== null);
+
   // ---------- 切换翻译语言：同步切到该语言国家的头条 ----------
   const handleLanguageChange = useCallback(
     (lang: string) => {
@@ -275,18 +349,22 @@ export default function App() {
     [channels, openDetail, updatePrefs],
   );
 
-  // Esc 关闭详情卡
+  // Esc 关闭详情卡；阅读弹窗开着时先关阅读弹窗
   useEffect(() => {
-    if (!detailId) return;
+    if (!detailId && !reader) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeDetail();
+      if (e.key === "Escape") {
+        if (reader) closeReader();
+        else closeDetail();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [detailId, closeDetail]);
+  }, [detailId, reader, closeDetail, closeReader]);
 
   // ---------- 立即刷新 ----------
   const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
     showToast("正在刷新新闻…");
     try {
       const r = await refreshNews();
@@ -296,9 +374,12 @@ export default function App() {
         r.failed.length > 0
           ? `刷新完成：${r.updated.length} 个频道成功，${r.failed.length} 个失败（${r.failed.map((f) => f.id).join(", ")}）`
           : `刷新完成：${r.updated.length} 个频道已更新`,
+        r.failed.length > 0 ? "error" : "success",
       );
     } catch (err) {
-      showToast(`刷新失败：${(err as Error).message}`);
+      showToast(`刷新失败：${(err as Error).message}`, "error");
+    } finally {
+      setRefreshing(false);
     }
   }, [queryClient, showToast]);
 
@@ -326,6 +407,15 @@ export default function App() {
 
   const selectedChannel = channels.find((c) => c.id === prefs.selectedId) ?? channels[0];
   const detailChannel = channels.find((c) => c.id === detailId) ?? null;
+  // 退出动画期间用 ref 里留住的最后一次内容渲染（见上面兜底注释）
+  useEffect(() => {
+    if (detailChannel) lastDetailChannelRef.current = detailChannel;
+  }, [detailChannel]);
+  useEffect(() => {
+    if (reader) lastReaderRef.current = reader;
+  }, [reader]);
+  const renderDetailChannel = detailChannel ?? lastDetailChannelRef.current;
+  const renderReader = reader ?? lastReaderRef.current;
   const globalChannel = channels.find((c) => c.id === "global");
 
   // ---------- 翻译 ----------
@@ -407,7 +497,7 @@ export default function App() {
     setPrefs(DEFAULT_PREFS);
     setSearchHistory([]);
     setClearedNew(new Set());
-    showToast("已清除记忆并恢复默认设置（主题保留）");
+    showToast("已清除记忆并恢复默认设置（主题保留）", "success");
   }, [showToast]);
 
   const effectiveHasNew = useCallback(
@@ -447,13 +537,24 @@ export default function App() {
     <div className="app">
       {/* ---------- 顶栏（液态玻璃） ---------- */}
       <GlassCard className="topbar rounded-[14px]" role="banner">
+        {/* 数据刷新/轮询进行中：顶部 2px 不定进度条，不阻塞操作。
+            注意：刷新按钮的 POST（refreshing）期间 globe 查询还未开始，
+            之前进度条只跟 globeQuery.isFetching，刷新那几秒顶栏是空的；
+            改为 refreshing 或 isFetching 任一成立即显示。 */}
+        {(globeQuery.isFetching || refreshing) && <div className="pg-progress" aria-hidden />}
         <div className="brand">
           <button className="icon-btn mobile-only" onClick={() => setMobileLeftOpen((v) => !v)} aria-label="频道栏">
             ☰
           </button>
           <span className="brand-title">POLYGLOBE 3D <span className="brand-sub">· 情报图层</span></span>
           <span className="brand-meta">
-            {data ? `${channels.length} 个频道 · ${totalItems} 条头条` : "加载中…"}
+            {data ? (
+              <>
+                <CountUp value={channels.length} /> 个频道 · <CountUp value={totalItems} /> 条头条
+              </>
+            ) : (
+              "加载中…"
+            )}
             {data?.asOf ? ` · 更新于 ${fmtTime(data.asOf)}` : ""}
           </span>
         </div>
@@ -477,7 +578,9 @@ export default function App() {
               </option>
             ))}
           </select>
-          <GlassButton onClick={handleRefresh}>↻ 立即刷新</GlassButton>
+          <GlassButton onClick={handleRefresh}>
+            <span className={refreshing ? "pg-spinning" : undefined}>↻</span> 立即刷新
+          </GlassButton>
           <GlassButton
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
             aria-label="切换主题"
@@ -492,6 +595,19 @@ export default function App() {
 
       {translateFailed && targetLang !== "orig" && (
         <div className="notice">翻译服务暂不可用（免费额度不足或接口失败），当前显示原文。可配置 TRANSLATION_API_KEY 走 LLM 翻译。</div>
+      )}
+
+      {/* 空快照明示（2026-12-10 加）：拉取失败时绝不只显示“暂无数据”/ 0 条，
+          要让演示的人一眼看出是“没拉到”，而不是“本来就没新闻”。 */}
+      {!globeQuery.isLoading && data && totalItems === 0 && (
+        <div className="notice notice-error">
+          新闻快照为空：刚才没能从 Google News 拉到新闻，很可能是这台电脑直连不上
+          Google News（需要打开代理软件，如 Clash Verge，服务端会自动识别），
+          或网络暂时不通。点“立即刷新”重试；刷新成功前请勿以此状态演示。
+          <button className="btn small" onClick={handleRefresh}>
+            立即刷新重试
+          </button>
+        </div>
       )}
 
       <div className="main">
@@ -584,10 +700,11 @@ export default function App() {
                     </button>
                   </div>
                 )}
-                {filteredChannels.map((c) => (
+                {filteredChannels.map((c, idx) => (
                   <div
                     key={c.id}
-                    className={`channel-row ${prefs.selectedId === c.id ? "selected" : ""}`}
+                    className={`channel-row pg-reveal ${prefs.selectedId === c.id ? "selected" : ""}`}
+                    style={{ "--i": Math.min(idx, 10) } as CSSProperties}
                     onClick={() => selectChannel(c.id)}
                   >
                     <span className="channel-name">{c.name}</span>
@@ -636,8 +753,8 @@ export default function App() {
           <div className="hud">
             {selectedChannel ? (
               <>
-                <strong>{selectedChannel.name}</strong>
-                <span> · {selectedChannel.items.length} 条头条</span>
+                <strong key={selectedChannel.id} className="pg-swap">{selectedChannel.name}</strong>
+                <span key={`n-${selectedChannel.id}`} className="pg-swap"> · <CountUp value={selectedChannel.items.length} /> 条头条</span>
                 {effectiveHasNew(selectedChannel) && <span className="badge-new">NEW</span>}
                 <span className="hud-hint">拖动旋转 · 滚轮/捏合缩放 · 点击国家打开头条</span>
               </>
@@ -657,8 +774,13 @@ export default function App() {
           </div>
           {!prefs.rightCollapsed && (
             <div className="stream" ref={rightStreamRef} onScroll={saveScroll}>
-              {globalChannel?.items.map((it) => (
-                <article key={it.url} className="stream-item" onClick={() => openGlobalItem(it)}>
+              {globalChannel?.items.map((it, idx) => (
+                <article
+                  key={it.url}
+                  className="stream-item pg-reveal"
+                  style={{ "--i": Math.min(idx, 10) } as CSSProperties}
+                  onClick={() => openGlobalItem(it)}
+                >
                   <div className="stream-rank">{it.rank}</div>
                   <div className="stream-body">
                     <div className="stream-title">{showTitle(it)}</div>
@@ -680,7 +802,8 @@ export default function App() {
           {channels.map((c, i) => (
             <button
               key={c.id}
-              className={`chip ${broadcastChannel?.id === c.id ? "active" : ""}`}
+              className={`chip pg-reveal ${broadcastChannel?.id === c.id ? "active" : ""}`}
+              style={{ "--i": Math.min(i, 10) } as CSSProperties}
               onClick={() => {
                 setBroadcastIdx(i);
                 selectChannel(c.id);
@@ -711,23 +834,25 @@ export default function App() {
         </div>
       </GlassCard>
 
-      {/* ---------- 详情卡（液态玻璃，live：地球在遮罩后仍在转动） ---------- */}
-      {detailChannel && (
-        <div className="modal-backdrop" onClick={closeDetail}>
+      {/* ---------- 详情卡（液态玻璃，live：地球在遮罩后仍在转动） ----------
+          退出动画：关闭后保留挂载 180ms 播出场动画（pg-modal-out）再卸载 */}
+      {detailModal.mounted && renderDetailChannel && (
+        <div className={detailModal.exiting ? "pg-modal-out" : "pg-modal-in"}>
+          <div className="modal-backdrop" onClick={closeDetail}>
           <GlassCard
             live
             className="detail-card rounded-[14px]"
             role="dialog"
-            aria-label={`${detailChannel.name} 头条`}
+            aria-label={`${renderDetailChannel.name} 头条`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="detail-head">
               <div>
                 <h2>
-                  {detailChannel.name} 头条 <span className="detail-sub">TOP 10</span>
+                  {renderDetailChannel.name} 头条 <span className="detail-sub">TOP 10</span>
                 </h2>
                 <div className="detail-meta">
-                  更新于 {fmtTime(detailChannel.fetchedAt)} · {detailChannel.en}
+                  更新于 {fmtTime(renderDetailChannel.fetchedAt)} · {renderDetailChannel.en}
                 </div>
               </div>
               <button className="icon-btn" onClick={closeDetail} aria-label="关闭">
@@ -735,26 +860,146 @@ export default function App() {
               </button>
             </div>
             <ol className="detail-list">
-              {detailChannel.items.map((it) => (
-                <li key={it.url}>
-                  <a href={it.url} target="_blank" rel="noreferrer">
+              {renderDetailChannel.items.map((it, idx) => (
+                <li
+                  key={it.url}
+                  className="pg-reveal"
+                  style={{ "--i": Math.min(idx, 10) } as CSSProperties}
+                >
+                  <button
+                    type="button"
+                    className="detail-link"
+                    onClick={() => openArticle(it)}
+                    title="在站内阅读原文（服务端抓取，不用代理）"
+                  >
                     <span className="detail-rank">{it.rank}</span>
                     {detailNewUrls.has(normalizeUrl(it.url)) && (
                       <span className="badge-item-new">新</span>
                     )}
+                    {it.readable && <span className="badge-readable">可读</span>}
                     <span className="detail-title">{showTitle(it)}</span>
                     <span className="detail-source">
                       {it.source} · {fmtTime(it.publishedAt)}
                     </span>
-                  </a>
+                  </button>
                 </li>
               ))}
             </ol>
           </GlassCard>
+          </div>
         </div>
       )}
 
-      {toast && <div className="toast">{toast}</div>}
+      {/* ---------- 站内阅读弹窗（液态玻璃，盖在详情卡之上） ----------
+          退出动画：同详情卡，关闭后保留挂载 180ms 播出场动画再卸载 */}
+      {readerModal.mounted && renderReader && (
+        <div className={readerModal.exiting ? "pg-modal-out" : "pg-modal-in"}>
+          <div className="modal-backdrop modal-backdrop-top" onClick={closeReader}>
+          <GlassCard
+            live
+            className="reader-card rounded-[14px]"
+            role="dialog"
+            aria-label="站内阅读"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="detail-head">
+              <div>
+                <h2>
+                  {renderReader.status === "ready" && renderReader.article
+                    ? renderReader.article.title
+                    : showTitle(renderReader.item)}
+                </h2>
+                <div className="detail-meta">
+                  {renderReader.item.source} · {fmtTime(renderReader.item.publishedAt)}
+                  {renderReader.article?.publishedAt
+                    ? ` · 原文发表于 ${fmtTime(renderReader.article.publishedAt)}`
+                    : ""}
+                  {renderReader.article
+                    ? ` · 正文抓取于 ${fmtTime(renderReader.article.fetchedAt)}`
+                    : ""}
+                </div>
+              </div>
+              <button className="icon-btn" onClick={closeReader} aria-label="关闭阅读">
+                ✕
+              </button>
+            </div>
+            <div className="reader-body">
+              {renderReader.status === "loading" && (
+                <div className="reader-skeleton" role="status" aria-label="正在加载原文">
+                  <div className="sk-line" style={{ width: "92%" }} />
+                  <div className="sk-line" style={{ width: "98%" }} />
+                  <div className="sk-line short" />
+                  <div className="sk-line" style={{ width: "88%" }} />
+                  <div className="empty">正在从服务端抓取原文正文…（不用代理，稍等几秒）</div>
+                </div>
+              )}
+              {renderReader.status === "ready" && renderReader.article && (
+                <>
+                  {renderReader.article.images.length > 0 && (
+                    <img
+                      className="reader-img"
+                      src={renderReader.article.images[0].src}
+                      alt={renderReader.article.images[0].alt || "原文配图"}
+                      onError={(e) => {
+                        (e.target as HTMLImageElement).style.display = "none";
+                      }}
+                    />
+                  )}
+                  {renderReader.article.paragraphs.map((p, i) => (
+                    <p key={i}>{p}</p>
+                  ))}
+                  <div className="reader-foot">
+                    原文链接：
+                    <a href={renderReader.article.finalUrl} target="_blank" rel="noreferrer">
+                      {new URL(renderReader.article.finalUrl).hostname}
+                    </a>
+                    {renderReader.article.canonicalUrl &&
+                      renderReader.article.canonicalUrl !== renderReader.article.finalUrl &&
+                      `（规范地址：${new URL(renderReader.article.canonicalUrl).hostname}）`}
+                    （站内为服务端提炼的正文，可能略有删减）
+                  </div>
+                </>
+              )}
+              {renderReader.status === "error" && (
+                <div className="reader-error">
+                  <p>
+                    没能抓到这篇的正文
+                    {renderReader.failureCode
+                      ? `（${failureLabel(renderReader.failureCode)}）`
+                      : ""}
+                    ：{renderReader.error}
+                  </p>
+                  <p>
+                    {renderReader.failureCode === "google-news"
+                      ? "这篇来自 Google News 中转链接，原站地址解不出来。同一频道里带“可读”标记的文章可以直接在站内读。"
+                      : "这篇可能有付费墙、反爬或需要 JS 渲染，服务端提炼不到正文，不编造内容。"}
+                  </p>
+                  <div className="reader-actions">
+                    <button className="btn small" onClick={retryArticle}>
+                      重试
+                    </button>
+                    <a
+                      className="btn small"
+                      href={renderReader.item.originalUrl ?? renderReader.item.url}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      打开原文（需代理）
+                    </a>
+                  </div>
+                </div>
+              )}
+            </div>
+          </GlassCard>
+          </div>
+        </div>
+      )}
+
+      {toast && (
+        <div className={`toast toast-${toast.kind} ${toastLeaving ? "toast-leaving" : ""}`}>
+          {toast.msg}
+        </div>
+      )}
     </div>
   );
 }

@@ -1,7 +1,9 @@
 import cron from "node-cron";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { getGlobeData, markChannelRead, refreshNews, hasAnySnapshot } from "./news";
+import { ArticleError, fetchArticle } from "./article";
+import { resolveArticleUrl } from "./resolveUrl";
+import { getGlobeData, loadSeedSnapshot, markChannelRead, refreshNews, hasAnySnapshot } from "./news";
 import { describeProxy, resolveProxyConfig } from "./rss";
 import { getIssPosition, refreshTleCache } from "./tle";
 import { SUPPORTED_LANGS, UnsupportedLanguageError, translateTitles } from "./translate";
@@ -118,6 +120,49 @@ const server = Bun.serve({
           throw err;
         }
       }
+      if (pathname === "/api/article" && req.method === "GET") {
+        try {
+          const data = await fetchArticle(url.searchParams.get("url"), {
+            title: url.searchParams.get("title") ?? undefined,
+            source: url.searchParams.get("source") ?? undefined,
+          });
+          return json(data);
+        } catch (err) {
+          if (err instanceof ArticleError) {
+            return json(
+              { error: err.message, code: err.code ?? null },
+              err.status,
+            );
+          }
+          throw err;
+        }
+      }
+      // URL 解析服务（诊断用）：只解析不提正文，返回最终 URL / canonical /
+      // 标题与失败分类；Google News 链接同样明确标记失败。
+      if (pathname === "/api/resolve-url" && req.method === "GET") {
+        const r = await resolveArticleUrl(url.searchParams.get("url"), {
+          title: url.searchParams.get("title") ?? undefined,
+          source: url.searchParams.get("source") ?? undefined,
+        });
+        if (r.status === "failed") {
+          return json(
+            {
+              status: "failed",
+              url: r.url,
+              failureCode: r.failureCode,
+              failureReason: r.failureReason,
+            },
+            502,
+          );
+        }
+        return json({
+          status: "ok",
+          url: r.url,
+          finalUrl: r.finalUrl,
+          canonicalUrl: r.canonicalUrl ?? null,
+          title: r.title,
+        });
+      }
       if (pathname === "/api/iss-position" && req.method === "GET") {
         const pos = await getIssPosition();
         return json(pos, pos.available ? 200 : 503);
@@ -152,14 +197,23 @@ if (cron.validate(REFRESH_INTERVAL)) {
   console.warn(`[cron] REFRESH_INTERVAL 无效 (${REFRESH_INTERVAL})，未启动定时刷新`);
 }
 
-// ---- 启动：库为空时立即拉一次新闻 + 拉一次 TLE（不阻塞启动）----
+// ---- 启动：先用内置快照兜底（库为空时），再决定要不要立即拉一次新闻 ----
+// 顺序：快照（随代码提交，离线也有内容）→ 库仍为空才首次拉取（需代理/出网）。
+// 快照已恢复时不再立即拉取：避免演示刚打开就因拉取失败在日志里刷一排超时，
+// 也避免把快照的 fetchedAt 顶掉；每小时定时刷新照常跑，成功后自然更新。
 (async () => {
-  if (!(await hasAnySnapshot())) {
+  const seed = await loadSeedSnapshot();
+  if (!seed.loaded && !(await hasAnySnapshot())) {
     console.log("[boot] snapshot 为空，立即拉取一次新闻…");
     const r = await refreshNews();
     console.log(
       `[boot] first refresh updated=${r.updated.length} failed=${r.failed.map((f) => `${f.id}:${f.error}`).join("; ") || "none"}`,
     );
+    if (r.updated.length === 0) {
+      console.error(
+        "[boot] 首次拉取 34 个频道全部失败且无快照兜底：页面将显示 0 条。请打开代理软件（Clash Verge 等）后重启，或点页面“立即刷新”重试。",
+      );
+    }
   }
   refreshTleCache().then((ok) =>
     console.log(`[boot] TLE cache ${ok ? "已更新" : "更新失败（之后按需重试）"}`),

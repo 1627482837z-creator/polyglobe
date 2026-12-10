@@ -1,0 +1,525 @@
+/**
+* 统一文章 URL 解析服务（2026-12-10 加，站内阅读彻底改造的一部分）。
+*
+* 背景：Google News RSS 给的链接是加密跳转 URL
+* （news.google.com/rss/articles/CBMi…），CBMi 令牌是加密的不透明数据，
+* 实测解码后没有任何原文地址；直接抓该链接在数据中心出口 IP 下返回
+* 400，浏览器里返回的是 610KB JS 应用页，原站地址藏在 Google 服务端、
+* 靠 JS 调内部接口才跳转，纯 HTTP 拿不到。所以“解 CBMi”这条路不存在，
+* 正确做法是：Google News 只做新闻发现，直连源（媒体官方 RSS / 官方
+* JSONP / 官网首页）直接给真实原文 URL；本模块只负责把一个候选 URL
+* 解析、校验成可信的原文地址，绝不靠标题模糊搜索去“猜”原文。
+*
+* 职责：
+* 1. 校验 URL（SSRF 防护：只 http/https、只 80/443、屏蔽内网/保留地址）；
+* 2. 跟随 HTTP 重定向（手动跟随，每跳都校验，防恶意重定向到内网）；
+* 3. 识别 Google News 中转链接并明确标记失败，不误判为原站文章；
+* 4. 处理 canonical 标签（只接受同站 canonical）；
+* 5. 验证最终页面标题与期望新闻标题是否匹配（不匹配就失败，不编造）。
+*
+* 失败分类（failureCode）：'google-news' | 'invalid-url' | 'http-error' |
+* 'timeout' | 'blocked' | 'title-mismatch' | 'no-content' | 'js-required' |
+* 'paywall'。调用方按 code 降级展示，不得把失败伪装成成功。
+*/
+import net from "node:net";
+import {
+ProxyTunnelError,
+fetchTextViaProxy,
+invalidateProxyCache,
+resolveProxyConfig,
+} from "./proxyFetch";
+
+export type UrlFailureCode =
+| "google-news"
+| "invalid-url"
+| "http-error"
+| "timeout"
+| "blocked"
+| "title-mismatch"
+| "no-content"
+| "js-required"
+| "paywall";
+
+export type UrlResolution =
+| {
+status: "ok";
+/** 请求的 URL（归一化后） */
+url: string;
+/** 跟随重定向后的最终 URL */
+finalUrl: string;
+/** 同站 canonical（有则用它当规范地址） */
+canonicalUrl?: string;
+/** 页面标题（og:title 优先） */
+title: string;
+/** 抓到的 HTML（已按 charset 解码） */
+html: string;
+contentType: string | null;
+}
+| {
+status: "failed";
+url: string;
+failureCode: UrlFailureCode;
+failureReason: string;
+};
+
+export class UrlResolveError extends Error {
+code: UrlFailureCode;
+status: number;
+constructor(code: UrlFailureCode, status: number, message: string) {
+super(message);
+this.code = code;
+this.status = status;
+}
+}
+
+const FETCH_TIMEOUT_MS = 15_000;
+const MAX_BYTES = 2_000_000;
+const MAX_REDIRECTS = 5;
+const BROWSER_UA =
+"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+
+/** 内网/保留地址段：IPv4 与 IPv6。 */
+export function isPrivateIp(host: string): boolean {
+if (net.isIP(host) === 4) {
+const [a, b] = host.split(".").map(Number);
+return (
+a === 10 ||
+a === 127 ||
+a === 0 ||
+(a === 172 && b >= 16 && b <= 31) ||
+(a === 192 && b === 168) ||
+(a === 169 && b === 254)
+);
+}
+if (net.isIP(host) === 6) {
+const h = host.toLowerCase();
+return (
+h === "::1" ||
+h === "::" ||
+h.startsWith("fe8") ||
+h.startsWith("fe9") ||
+h.startsWith("fea") ||
+h.startsWith("feb") ||
+h.startsWith("fc") ||
+h.startsWith("fd")
+);
+}
+return false;
+}
+
+/**
+* 校验一个待抓 URL：缺失/非法/非 http(s)/非标准端口/内网主机一律拒绝。
+* 每跳重定向都调一次。
+*/
+export function validateArticleUrl(raw: string | null): URL {
+if (!raw ||!raw.trim()) {
+throw new UrlResolveError("invalid-url", 400, "缺少 url 参数");
+}
+let u: URL;
+try {
+u = new URL(raw.trim());
+} catch {
+throw new UrlResolveError("invalid-url", 400, "url 不是合法地址");
+}
+if (u.protocol!== "http:" && u.protocol!== "https:") {
+throw new UrlResolveError("invalid-url", 400, "只支持 http/https 链接");
+}
+if (u.port!== "" && u.port!== "80" && u.port!== "443") {
+throw new UrlResolveError("invalid-url", 400, "不允许非标准端口");
+}
+const host = u.hostname.toLowerCase();
+if (
+host === "localhost" ||
+host.endsWith(".localhost") ||
+host.endsWith(".local") ||
+isPrivateIp(host)
+) {
+throw new UrlResolveError("invalid-url", 400, "不允许访问内网地址");
+}
+return u;
+}
+
+export function isGoogleNewsUrl(raw: string): boolean {
+try {
+return new URL(raw).hostname.toLowerCase().endsWith("news.google.com");
+} catch {
+return false;
+}
+}
+
+function detectCharset(buf: Buffer, contentType: string | null): string {
+const fromHeader = contentType?.match(/charset=([\w-]+)/i)?.[1];
+if (fromHeader) return fromHeader.toLowerCase();
+const head = buf.subarray(0, 4096).toString("latin1");
+const fromMeta =
+head.match(/<meta[^>]+charset=["']?([\w-]+)/i)?.[1]??
+head.match(/charset=([\w-]+)/i)?.[1];
+return (fromMeta?? "utf-8").toLowerCase();
+}
+
+function decodeBuffer(buf: Buffer, contentType: string | null): string {
+const charset = detectCharset(buf, contentType);
+try {
+return new TextDecoder(charset as unknown as "utf-8").decode(buf);
+} catch {
+return new TextDecoder("utf-8").decode(buf);
+}
+}
+
+function decodeEntities(s: string): string {
+return s
+.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+.replace(/&nbsp;|&emsp;|&ensp;/gi, " ")
+.replace(/&amp;/g, "&")
+.replace(/&lt;/g, "<")
+.replace(/&gt;/g, ">")
+.replace(/&quot;/g, '"')
+.replace(/&#39;|&apos;/g, "'")
+.replace(/&#(\d+);/g, (_, n) => {
+try {
+return String.fromCodePoint(Number(n));
+} catch {
+return "";
+}
+})
+.replace(/&#x([0-9a-fA-F]+);/g, (_, n) => {
+try {
+return String.fromCodePoint(parseInt(n, 16));
+} catch {
+return "";
+}
+});
+}
+
+function stripTags(s: string): string {
+return decodeEntities(s.replace(/<[^>]*>/g, " "))
+.replace(/\s+/g, " ")
+.trim();
+}
+
+/** 取 <title> 或 og:title。 */
+export function extractPageTitle(html: string): string {
+const og = html.match(
+/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i,
+);
+const m =
+og??
+html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+if (!m) return "";
+let t = stripTags(m[1]).trim();
+// 反复剥站点后缀："标题 --时政--人民网"、"标题 | BBC News"、"标题 - 新华社"
+for (let i = 0; i < 3; i++) {
+const cut = t.split(/\s--/)[0].split(" | ")[0].replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim();
+if (cut === t) break;
+t = cut;
+}
+return t;
+}
+
+/** 取 <link rel="canonical" href="...">，只接受同站（同 eTLD+1 近似判断：后两段相同）。 */
+export function extractCanonical(html: string, finalUrl: string): string | undefined {
+const m = html.match(
+/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i,
+)?? html.match(
+/<link[^>]+href=["']([^"']+)["'][^>]+rel=["']canonical["']/i,
+);
+if (!m) return undefined;
+let c: URL;
+try {
+c = new URL(m[1], finalUrl);
+} catch {
+return undefined;
+}
+if (c.protocol!== "http:" && c.protocol!== "https:") return undefined;
+const hostOf = (h: string) => h.toLowerCase().split(".").slice(-2).join(".");
+let finalHost = "";
+try {
+finalHost = new URL(finalUrl).hostname;
+} catch {
+return undefined;
+}
+if (hostOf(c.hostname)!== hostOf(finalHost)) return undefined;
+return c.toString();
+}
+
+/** 标题归一化：去空白、去标点、去站点后缀，小写。 */
+export function normalizeTitle(t: string): string {
+return t
+.toLowerCase()
+.replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "")
+.replace(/[\s，。、；：！？,.!?;:·\-—_()（）《》“”‘’'"]/g, "")
+.trim();
+}
+
+/** 字符 bigram Dice 相似度（中英文都适用）。 */
+function bigramDice(a: string, b: string): number {
+const grams = (s: string) => {
+const set = new Set<string>();
+for (let i = 0; i + 1 < s.length; i++) set.add(s.slice(i, i + 2));
+return set;
+};
+const ga = grams(a);
+const gb = grams(b);
+if (ga.size === 0 || gb.size === 0) return 0;
+let inter = 0;
+for (const g of ga) if (gb.has(g)) inter++;
+return (2 * inter) / (ga.size + gb.size);
+}
+
+/**
+* 标题是否匹配：归一化后相等、一方包含另一方（长度≥6）、或 bigram Dice ≥ 0.45。
+* 期望标题为空时跳过校验（调用方自行承担）。
+*/
+export function titlesMatch(expected: string, actual: string): boolean {
+const e = normalizeTitle(expected);
+const a = normalizeTitle(actual);
+if (!e ||!a) return false;
+if (e === a) return true;
+if (e.length >= 6 && (a.includes(e) || e.includes(a))) return true;
+if (bigramDice(e, a) >= 0.45) return true;
+// 栏目名前缀：首页链接常带“微观察·副标题：真正标题”，页标题只有后半段；
+// 取期望标题按 ·/丨/：切分的最后一段（≥4 字）再比一次。
+const eSegs = expected.split(/[·丨：:—]/).map((x) => normalizeTitle(x)).filter((x) => x.length >= 4);
+for (const es of eSegs) {
+if (es === a) return true;
+if (es.length >= 6 && (a.includes(es) || es.includes(a))) return true;
+if (bigramDice(es, a) >= 0.5) return true;
+}
+return false;
+}
+
+/** 直连抓取：手动跟随重定向，每跳都校验；超时 15 秒，正文上限 2MB。 */
+async function fetchDirect(
+startUrl: string,
+): Promise<{ html: string; finalUrl: string; contentType: string | null}> {
+let current = startUrl;
+for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+const ctrl = new AbortController();
+const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+try {
+const res = await fetch(current, {
+signal: ctrl.signal,
+redirect: "manual",
+headers: {
+"User-Agent": BROWSER_UA,
+Accept:
+"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+},
+});
+if (res.status >= 300 && res.status < 400) {
+const loc = res.headers.get("location");
+if (!loc) {
+throw new UrlResolveError(
+"http-error",
+502,
+`原文站返回 HTTP ${res.status} 且无跳转地址`,
+);
+}
+const next = new URL(loc, current);
+validateArticleUrl(next.toString()); // 每跳校验，防重定向到内网
+current = next.toString();
+continue;
+}
+if (res.status === 401 || res.status === 403) {
+throw new UrlResolveError(
+"blocked",
+502,
+`原文站拒绝访问（HTTP ${res.status}，可能需 JS 验证或有反爬）`,
+);
+}
+if (res.status === 429) {
+throw new UrlResolveError(
+"blocked",
+502,
+"原文站限流（HTTP 429），稍后重试",
+);
+}
+if (!res.ok) {
+throw new UrlResolveError(
+"http-error",
+502,
+`原文站返回 HTTP ${res.status}`,
+);
+}
+const contentType = res.headers.get("content-type");
+if (
+contentType &&
+!/text\/html|application\/xhtml|text\/plain/i.test(contentType)
+) {
+throw new UrlResolveError(
+"http-error",
+502,
+`原文不是网页内容（Content-Type: ${contentType}）`,
+);
+}
+if (!res.body) {
+throw new UrlResolveError("http-error", 502, "原文站返回空响应");
+}
+const reader = res.body.getReader();
+const chunks: Uint8Array[] = [];
+let size = 0;
+for (;;) {
+const { done, value} = await reader.read();
+if (done) break;
+size += value.byteLength;
+if (size > MAX_BYTES) {
+reader.cancel().catch(() => {});
+throw new UrlResolveError(
+"http-error",
+502,
+"原文页面超过 2MB，未抓取",
+);
+}
+chunks.push(value);
+}
+const buf = Buffer.concat(chunks);
+return {
+html: decodeBuffer(buf, contentType),
+finalUrl: current,
+contentType,
+};
+} catch (err) {
+if (err instanceof UrlResolveError) throw err;
+if (
+(err as Error).name === "AbortError" ||
+(err as Error).message === "The operation was aborted"
+) {
+throw new UrlResolveError(
+"timeout",
+502,
+"抓取原文超时（15 秒），原文站可能打不开或被墙",
+);
+}
+throw new UrlResolveError(
+"http-error",
+502,
+`抓取原文失败（${(err as Error).message}）`,
+);
+} finally {
+clearTimeout(timer);
+}
+}
+throw new UrlResolveError(
+"http-error",
+502,
+`重定向次数超过 ${MAX_REDIRECTS} 次，疑似跳转循环`,
+);
+}
+
+/**
+* 解析一个候选文章 URL。返回 html 供正文提取复用，避免二次抓取。
+* Google News 中转链接直接失败，不抓、不猜。
+*
+* 已知局限：有本地代理时走 fetchTextViaProxy（内部跟随重定向、不暴露
+* 最终 URL），此时 finalUrl 记为请求 URL，逐跳校验做不到；直连路径
+* 覆盖最终 URL 校验。返回的只是提炼后的正文，不原样回传响应体。
+*/
+export async function resolveArticleUrl(
+rawUrl: string | null,
+expected?: { title?: string; source?: string},
+): Promise<UrlResolution> {
+let u: URL;
+try {
+u = validateArticleUrl(rawUrl);
+} catch (err) {
+if (err instanceof UrlResolveError) {
+return { status: "failed", url: rawUrl?? "", failureCode: err.code, failureReason: err.message};
+}
+throw err;
+}
+const target = u.toString();
+if (isGoogleNewsUrl(target)) {
+return {
+status: "failed",
+url: target,
+failureCode: "google-news",
+failureReason:
+"这是 Google News 中转链接（CBMi 加密令牌解不出原站地址），服务端纯抓取解不开，请点“打开原文”在浏览器里看，或看本频道带“可读”标记的直连源文章",
+};
+}
+
+let html: string;
+let finalUrl = target;
+let contentType: string | null = null;
+const proxy = await resolveProxyConfig();
+try {
+// 代理只支持 https（fetchTextViaProxy 对 http 会直接报错），http 链接走直连。
+if (proxy && u.protocol === "https:") {
+try {
+html = await fetchTextViaProxy(target, proxy, FETCH_TIMEOUT_MS);
+if (html.length > MAX_BYTES) {
+return { status: "failed", url: target, failureCode: "http-error", failureReason: "原文页面超过 2MB，未抓取"};
+}
+} catch (err) {
+if (err instanceof ProxyTunnelError) {
+invalidateProxyCache();
+console.warn(`[resolve] 代理不可用（${err.message}），回退直连`);
+({ html, finalUrl, contentType} = await fetchDirect(target));
+} else {
+const msg = (err as Error).message;
+const blocked = /HTTP 40[13]|HTTP 429/.test(msg);
+return {
+status: "failed",
+url: target,
+failureCode: blocked ? "blocked" : "http-error",
+failureReason: blocked
+? `原文站拒绝访问（${msg}，可能需 JS 验证或有反爬）`
+: `抓取原文失败（${msg}）`,
+};
+}
+}
+} else {
+({ html, finalUrl, contentType} = await fetchDirect(target));
+}
+} catch (err) {
+if (err instanceof UrlResolveError) {
+return { status: "failed", url: target, failureCode: err.code, failureReason: err.message};
+}
+return { status: "failed", url: target, failureCode: "http-error", failureReason: `抓取原文失败（${(err as Error).message}）`};
+}
+
+// 最终地址再校验一次（直连路径）；代理路径 finalUrl 即请求 URL，已校验过。
+try {
+validateArticleUrl(finalUrl);
+} catch (err) {
+if (err instanceof UrlResolveError) {
+return { status: "failed", url: target, failureCode: err.code, failureReason: err.message};
+}
+throw err;
+}
+if (isGoogleNewsUrl(finalUrl)) {
+return {
+status: "failed",
+url: target,
+failureCode: "google-news",
+failureReason: "最终地址仍是 Google News 中转页，未到达原站文章",
+};
+}
+
+const title = extractPageTitle(html);
+// 疑似 JS 渲染 / 验证页：几乎无可见文本且含典型提示
+const visibleText = stripTags(html).length;
+if (
+visibleText < 200 &&
+/enable (javascript|js)|请启用?javascript|Please enable JS|just a moment|checking your browser/i.test(html)
+) {
+return {
+status: "failed",
+url: target,
+failureCode: "js-required",
+failureReason:
+"该页面依赖 JavaScript 或需通过浏览器验证，服务端纯抓取拿不到正文（需无头浏览器方案，见部署成本评估）",
+};
+}
+if (expected?.title && title &&!titlesMatch(expected.title, title)) {
+return {
+status: "failed",
+url: target,
+failureCode: "title-mismatch",
+failureReason: `最终页面标题与新闻标题不一致（页面标题：“${title.slice(0, 60)}”），为防止张冠李戴，不展示该文`,
+};
+}
+const canonicalUrl = extractCanonical(html, finalUrl);
+return { status: "ok", url: target, finalUrl, canonicalUrl, title, html, contentType};
+}

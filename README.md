@@ -33,11 +33,13 @@ bun install
 # 2. 构建前端
 bun run build
 
-# 3. 启动（首次启动库为空时自动拉一次新闻；每小时整点自动刷新）
+# 3. 启动（首次启动库为空时先读内置快照，见下；每小时整点自动刷新）
 bun run start
 # 打开 http://localhost:3000
 # 启动日志里认准这一行：[rss] RSS 代理：127.0.0.1:7890（自动识别）；若没识别到会打印回退直连的提示
 ```
+
+内置演示快照（2026-12-10 加）：`server/seed-snapshot.json` 随代码提交（34 频道 / 340 条，2026-12-10 17:04 导出）。`data/` 不进仓库，新克隆的机器首次启动库是空的，若当时没开代理、首次拉取全失败，页面会是空地球——现在启动时先把快照写入库，离线也能演示；刷新成功后自然被新数据顶掉。演示前请在一台能拉新闻的机器上重新导出一次再提交：`bun scripts/export-seed.ts`（快照里的 NEW 标记已清零，首次打开不会满屏 NEW）。若快照超过一天没更新，演示时显示的是旧闻，顶栏时间能看出来。
 
 代理说明：服务端启动时自动识别本机代理端口（依次探测 7890、7891、7892、7893、7897、10809、10808、8080、1080、3128、65533，第一个能 CONNECT 通 news.google.com 的即采用）；`RSS_PROXY_URL` 可手动指定一个端口（优先于自动识别），设为空字符串则关闭代理只走直连。Bun 的 fetch 不走 Windows 系统代理、也不认 `HTTPS_PROXY` 环境变量，所以由服务端代码显式建 CONNECT 隧道（`server/src/proxyFetch.ts`）去拉 RSS；代理没开时自动回退直连。隧道失败后下次拉取会重新识别端口（代理软件刚打开/刚换端口时不用重启服务，点一次“立即刷新”即可）。不想走代理代码也可改用 Clash 的 TUN 模式（全局接管本机流量），同样能跑。
 
@@ -94,6 +96,18 @@ docker run -d --name polyglobe -p 3000:3000 \
 | `POST /api/translate-titles` | `{"items":[{"channelId","url","title","sourceLang"}],"targetLang"}`：批量翻译，带缓存 |
 | `GET /api/iss-position` | ISS 实时经纬度 / 高度 / 速度（TLE + SGP4 推算）；TLE 不可达时返回 503 + 原因 |
 | `GET /api/health` | 健康检查 |
+| `GET /api/article?url=…&title=…&source=…` | 站内阅读：抓原文正文，返回 `{title, paragraphs, images, publishedAt, canonicalUrl, finalUrl}`；失败返回 `{error, code}`（见下） |
+| `GET /api/resolve-url?url=…&title=…` | 只解析不抓正文：返回最终 URL、canonical、标题校验结果（诊断用） |
+
+## 站内阅读（2026-12-10 加）
+
+Google News RSS 给的链接是 `news.google.com/rss/articles/CBMi…` 中转链接，CBMi 令牌是加密不透明串、解不出原站地址，服务端纯抓取无法打开原文。本方案不靠猜、不靠标题模糊搜索认定原文：
+
+- **直连补充源**：`cn` 频道追加央视 JSONP（中国/国际各 5）+ 新华网首页（5）+ 中新网 RSS（中国 5）；`global` 追加央视国际（4）+ 中新网国际（4）+ BBC 国际（4）；`gb` 追加 BBC 头条（5）+ BBC 国际（5）。每频道上限 22 条，每源上限 5 条。这些条目带真实原文 URL，列表里有「可读」标记，点标题直接站内读。Google News 条目保留，标记为 `google-news-unresolvable`，点开会明确告诉你读不了、去看同频道「可读」条目。
+- **URL 解析**（`server/src/resolveUrl.ts`）：手动跟随重定向（最多 5 跳，每跳校验），只接受 http/https、80/443 端口，拦内网/保留 IP；Google News 域名直接判失败；取 canonical（只认同站）；校验页面标题与新闻标题是否匹配（标准化 + 栏目名前缀容错），不匹配就失败，绝不张冠李戴。
+- **正文提取**（`server/src/article.ts`，接口不变）：Readability（@mozilla/readability + linkedom）和正则提取器都跑，取正文总字数多的那个——央视正文写在 script 字符串里时只有正则能提到；都太短时走短讯兜底（#detail 等区域最长文本块 ≥60 字）；图片取内容图 + og:image（logo/广告图已过滤），发布时间取 article:published_time 等。失败分码：`google-news` / `invalid-url` / `http-error` / `timeout` / `blocked` / `title-mismatch` / `no-content` / `js-required` / `paywall`，前端如实显示原因，不伪造正文。
+- **缓存**：内存缓存 1 小时 / 100 条；解析结果另记 `url_resolutions` 表（`drizzle/0006`）。
+- **已知不行**：路透社直连被 401 拦且 robots.txt 明确禁止自动抓取，只能走 Google News 发现（读不了）；人民网官方 RSS 已停更（最后一条 2025-06-05），改走首页且链接更新慢（测试时约 20 天前）；新华网官方 RSS 子域名已死，改走首页；Google News 链接本身永远读不了，只能等无头浏览器方案（见 `docs/站内阅读验收报告.md` 成本评估）。验收脚本：`bun scripts/test-article-acceptance.ts`（36 篇：央视/新华网/人民网/BBC 各 5 通过，路透社 6 与 Google News 10 正确降级）。
 
 ## 频道清单（34 个，可改）
 
@@ -107,13 +121,14 @@ docker run -d --name polyglobe -p 3000:3000 \
 
 改频道：编辑 `server/src/channels.ts` 里的 `CHANNELS`（id、名称、经纬度、feed 地址），重启即生效。
 
-## 数据库结构（SQLite + drizzle，`drizzle/0001–0005`）
+## 数据库结构（SQLite + drizzle，`drizzle/0001–0006`）
 
 | 表 | 内容 |
 |---|---|
 | `channel_snapshots` | `channel_id` 主键、`fetched_at`、`items_json`（Top 10 JSON）、`has_new`（0/1）、`new_urls_json`（未读新内容归一化 URL 数组 JSON）——34 行 |
 | `tle_cache` | `id`=1、`line1`、`line2`、`fetched_at`——ISS 两行轨道根数缓存 |
 | `translations` | `(item_key, lang)` 复合主键、`translated_text`、`created_at`——翻译缓存，随快照剪枝 |
+| `url_resolutions` | `url_key` 主键、`canonical_url`、`source`、`status`、`failure_code`、`resolved_at`——URL 解析结果记录（0006） |
 | `__drizzle_migrations` | 已应用迁移记录（5 条） |
 
 用户记忆分两层：服务端 SQLite（上表）+ 浏览器 localStorage，键名与原项目一致：`pg-theme`（主题）、`pg-prefs`（图层/旋转/播报/翻译语言/侧栏）、`pg-search-history`（最多 12 条）、`pg-scroll`（浏览与滚动位置）。页面左栏底部有「清除记忆并恢复默认设置」（主题除外）。

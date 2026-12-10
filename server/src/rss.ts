@@ -97,6 +97,10 @@ function pickTag(block: string, tag: string): string | null {
   return m ? decodeEntities(m[1]).trim() : null;
 }
 
+export function parseRssItems(xml: string): NewsItem[] {
+  return parseRss(xml);
+}
+
 function parseRss(xml: string): NewsItem[] {
   const items: NewsItem[] = [];
   const blocks = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) ?? [];
@@ -128,7 +132,7 @@ function parseRss(xml: string): NewsItem[] {
  * 隧道已建但目标拉取失败时不回退直连——直连大概率同样不通。
  * 隧道失败会清空代理缓存，下次拉取重新识别端口（代理软件可能刚打开/刚换端口）。
  */
-async function fetchText(url: string): Promise<string> {
+export async function fetchText(url: string): Promise<string> {
   const proxy = await resolveProxyConfig();
   if (proxy) {
     try {

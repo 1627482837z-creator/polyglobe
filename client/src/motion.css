@@ -1,0 +1,158 @@
+/* POLYGLOBE — 高级动效系统（2026-12-10）
+   目标：自然、流畅、克制、精致。动画本身不该被注意到，只该让交互
+   感觉“对”。全部动画只用 transform / opacity，不触发布局重排；
+   每类场景有自己的时长与缓动，禁止“一刀切”。
+   与 theme.css 的关系：theme.css 管静态样式与组件细节，本文件管
+   动效令牌、关键帧与动效类；已有的入场动画（pg-stage-in 等）仍在
+   theme.css，本文件只做统一收敛，不重复定义。 */
+
+/* ---------- 动效令牌 ---------- */
+:root {
+  /* 时长：微交互 120–200ms / 普通组件 180–300ms /
+     页面过渡 250–450ms / 复杂展示 400–700ms */
+  --pg-dur-micro: 150ms;
+  --pg-dur-ui: 240ms;
+  --pg-dur-page: 420ms;
+  --pg-dur-show: 600ms;
+  /* 缓动：ease-out 为主（进场轻快收尾稳），ease-in-out 用于双向过渡，
+     微交互按压用更短的 ease-out */
+  --pg-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --pg-ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --pg-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1); /* 仅用于小徽章弹出，幅度克制 */
+  --pg-ease-press: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* ---------- 关键帧（只用 transform / opacity） ---------- */
+/* 弹窗：遮罩淡入 + 卡片轻微上浮放大（桌面）；移动端改为底部抽屉上滑 */
+@keyframes pg-modal-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes pg-modal-backdrop-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes pg-modal-card-in {
+  from { opacity: 0; transform: translateY(14px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes pg-modal-card-out {
+  from { opacity: 1; transform: translateY(0) scale(1); }
+  to { opacity: 0; transform: translateY(10px) scale(0.97); }
+}
+@keyframes pg-sheet-in {
+  from { opacity: 0; transform: translateY(48px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes pg-sheet-out {
+  from { opacity: 1; transform: translateY(0); }
+  to { opacity: 0; transform: translateY(48px); }
+}
+/* 列表逐项显现：轻微上浮 + 淡入， stagger 由 --i 控制（JS 侧钳制在 0–10） */
+@keyframes pg-reveal {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+/* Toast：底部上浮进入，退出时下沉淡出 */
+@keyframes pg-toast-in {
+  from { opacity: 0; transform: translate(-50%, 8px) scale(0.97); }
+  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
+@keyframes pg-toast-out {
+  from { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  to { opacity: 0; transform: translate(-50%, 8px) scale(0.97); }
+}
+/* 徽章弹出：仅 NEW / 可读这类小标记用，带一点点回弹但幅度克制 */
+@keyframes pg-pop {
+  from { opacity: 0; transform: scale(0.6); }
+  to { opacity: 1; transform: scale(1); }
+}
+/* 错误提示：一次轻微左右晃动，提醒但不刺眼 */
+@keyframes pg-shake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-4px); }
+  75% { transform: translateX(4px); }
+}
+/* 骨架屏 shimmer：只动 background-position（不触发布局），且只在
+   阅读弹窗加载态出现，不做全站无限循环 */
+@keyframes pg-shimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+/* 顶部不定进度条：刷新/轮询进行中时 2px 细条扫过，不阻塞操作 */
+@keyframes pg-progress-sweep {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(250%); }
+}
+/* HUD 切换国家时内容轻淡入（key 变化时重新挂载触发） */
+@keyframes pg-swap-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+/* 旋转 loading：仅用于刷新按钮的 ↻ 图标，刷新进行中才转，停了就停 */
+@keyframes pg-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* ---------- 动效类 ---------- */
+/* 弹窗进入 / 退出（由 useDelayedUnmount 控制挂载，见 App.tsx） */
+.pg-modal-in .modal-backdrop { animation: pg-modal-backdrop-in var(--pg-dur-ui) var(--pg-ease-out) both; }
+.pg-modal-in .detail-card,
+.pg-modal-in .reader-card { animation: pg-modal-card-in var(--pg-dur-page) var(--pg-ease-out) both; }
+.pg-modal-out .modal-backdrop { animation: pg-modal-backdrop-out 180ms var(--pg-ease-out) both; }
+.pg-modal-out .detail-card,
+.pg-modal-out .reader-card { animation: pg-modal-card-out 180ms var(--pg-ease-out) both; }
+
+/* 列表逐项显现：只在挂载时跑一次；--i 由 JSX 传入并钳制 ≤10 */
+.pg-reveal {
+  animation: pg-reveal 0.35s var(--pg-ease-out) both;
+  animation-delay: calc(var(--i, 0) * 28ms);
+}
+
+/* Toast 进入 / 退出 */
+.toast { animation: pg-toast-in var(--pg-dur-ui) var(--pg-ease-out) both; }
+.toast-leaving { animation: pg-toast-out 180ms var(--pg-ease-out) both; }
+
+/* 徽章弹出 */
+.badge-new, .badge-item-new, .badge-readable, .dot-new {
+  animation: pg-pop 0.28s var(--pg-ease-spring) both;
+}
+
+/* 错误横幅：挂载时晃动一次 */
+.notice-error { animation: pg-shake 0.3s var(--pg-ease-out) 1; }
+
+/* HUD 内容切换淡入（inline 元素需 inline-block 才能做 transform） */
+.pg-swap { display: inline-block; animation: pg-swap-in var(--pg-dur-ui) var(--pg-ease-out) both; }
+
+/* 顶部不定进度条 */
+.pg-progress {
+  position: absolute; left: 0; right: 0; top: 0; height: 2px;
+  overflow: hidden; border-radius: 2px; pointer-events: none; z-index: 70;
+}
+.pg-progress::after {
+  content: ""; display: block; width: 40%; height: 100%;
+  background: var(--accent);
+  animation: pg-progress-sweep 1.1s var(--pg-ease-in-out) infinite;
+}
+
+/* 阅读弹窗骨架屏：加载态的占位行 */
+.reader-skeleton { padding: 4px 0 10px; }
+.reader-skeleton .sk-line {
+  height: 14px; border-radius: 7px; margin-bottom: 12px;
+  background: linear-gradient(90deg, var(--glass-border) 25%, var(--hover) 50%, var(--glass-border) 75%);
+  background-size: 200% 100%;
+  animation: pg-shimmer 1.4s linear infinite;
+}
+.reader-skeleton .sk-line.short { width: 62%; }
+
+/* 刷新进行中：按钮里的 ↻ 图标转起来 */
+.pg-spinning { display: inline-block; animation: pg-spin 0.9s linear infinite; }
+
+/* ---------- prefers-reduced-motion ----------
+   theme.css 已有全局 * { transition: none !important; animation: none !important; }
+   的兜底；这里额外保证：数字递增（JS 侧）与进度条扫动在该模式下也不跑，
+   具体逻辑见 useCountUp（直接返回目标值）与 .pg-progress（动画被全局清掉）。 */
+@media (prefers-reduced-motion: reduce) {
+  .pg-progress::after { animation: none; }
+  .pg-spinning { animation: none; }
+}

@@ -1,4 +1,4 @@
-@echo off
+﻿@echo off
 REM POLYGLOBE 3D · 情报图层（独立版）一键启动（Windows）
 REM 用法：把本文件放进项目文件夹，双击即可。
 REM   首次运行会自动 bun install + bun run build；

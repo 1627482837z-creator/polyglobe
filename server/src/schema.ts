@@ -30,10 +30,33 @@ export const translations = sqliteTable(
   (t) => [primaryKey({ columns: [t.itemKey, t.lang] })],
 );
 
+/** URL 解析记录：一次解析一个 URL，记规范地址、来源与状态（2026-12-10 加）。 */
+export const urlResolutions = sqliteTable("url_resolutions", {
+  urlKey: text("url_key").primaryKey(),
+  canonicalUrl: text("canonical_url"),
+  source: text("source"),
+  status: text("status").notNull(),
+  failureCode: text("failure_code"),
+  resolvedAt: integer("resolved_at").notNull(),
+});
+
 export type NewsItem = {
   rank: number;
   title: string;
   url: string;
   source: string;
   publishedAt: string;
+  /**
+   * 真实原文 URL（直连源条目才有；Google News 条目没有，url 仍是 CBMi 跳转链接）。
+   * 站内阅读优先用 originalUrl，绝不拿 Google News 链接当原文。
+   */
+  originalUrl?: string;
+  /** 同站 canonical（解析成功时才有） */
+  canonicalUrl?: string;
+  /** URL 来源：google-news=Google News 跳转；direct-rss/direct-jsonp/direct-html=媒体官方直连 */
+  urlSource?: string;
+  /** URL 状态：direct=直连可读；google-news-unresolvable=Google News 链接解不开；resolved/failed=解析结果 */
+  urlStatus?: "direct" | "google-news-unresolvable" | "resolved" | "failed";
+  /** 是否可在站内读到正文（直连源为 true） */
+  readable?: boolean;
 };

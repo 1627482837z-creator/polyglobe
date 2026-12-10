@@ -1,0 +1,457 @@
+/**
+ * 站内阅读：服务端按需抓取单篇原文正文（2026-12-10 加，2026-12-10 彻底改造）。
+ *
+ * 架构（多级降级，见 README“站内阅读”一节）：
+ * 1. URL 解析（resolveUrl.ts）：Google News 中转链接直接标记失败；
+ *    其余 URL 手动跟随重定向、校验 canonical、校验页面标题与期望标题匹配。
+ * 2. 正文提取：优先 @mozilla/readability + linkedom（轻量 DOM，无 jsdom/
+ *    无头浏览器）；Readability 失败或正文太短时，退回原有正则提取器；
+ *    两者都失败才报失败，绝不编造正文。
+ * 3. 图片：从 Readability 内容里取图（过滤 logo/广告），相对地址转绝对；
+ *    正文图片在国内也可能打不开，前端加载失败时隐藏，不阻塞阅读。
+ * 4. 缓存：内存缓存 1 小时（100 条）+ url_resolutions 表持久化解析记录
+ *    （规范地址、来源、状态、失败码），重启不丢解析状态。
+ *
+ * 无头浏览器：默认不引入（见部署成本评估）。页面被判定为 js-required 时
+ * 返回该失败码，前端明示，不静默降级成错误内容。
+ */
+import { Readability } from "@mozilla/readability";
+import { parseHTML } from "linkedom";
+import { db } from "./db";
+import { normalizeUrl } from "./rss";
+import {
+  resolveArticleUrl,
+  extractPageTitle,
+  titlesMatch,
+  validateArticleUrl,
+  type UrlFailureCode,
+} from "./resolveUrl";
+import { urlResolutions } from "./schema";
+
+export type ArticleResult = {
+  url: string;
+  finalUrl: string;
+  canonicalUrl?: string;
+  title: string;
+  paragraphs: string[];
+  images: { src: string; alt: string }[];
+  publishedAt?: string;
+  source?: string;
+  fetchedAt: string;
+};
+
+export class ArticleError extends Error {
+  status: number;
+  code?: UrlFailureCode;
+  constructor(status: number, message: string, code?: UrlFailureCode) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const CACHE_TTL_MS = 60 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 100;
+const PAYWALL_HINT_RE =
+  /(付费墙|订阅后继续阅读|subscribe to (read|continue)|paywall|this article is for subscribers|sign in to (read|continue))/i;
+
+/** 失败码中文说明（前端直接展示）。 */
+export const FAILURE_LABELS: Record<UrlFailureCode, string> = {
+  "google-news": "Google News 中转链接",
+  "invalid-url": "链接无效",
+  "http-error": "原文站返回错误",
+  timeout: "抓取超时",
+  blocked: "原文站拒绝访问",
+  "title-mismatch": "标题不一致",
+  "no-content": "未提取到正文",
+  "js-required": "页面依赖 JavaScript",
+  paywall: "疑似付费墙",
+};
+
+/** 简单内存缓存：按归一化 URL，1 小时。 */
+const cache = new Map<string, { data: ArticleResult; expires: number }>();
+
+function getCached(key: string): ArticleResult | null {
+  const hit = cache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expires) {
+    cache.delete(key);
+    return null;
+  }
+  return hit.data;
+}
+
+function setCached(key: string, data: ArticleResult): void {
+  if (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest) cache.delete(oldest);
+  }
+  cache.set(key, { data, expires: Date.now() + CACHE_TTL_MS });
+}
+
+async function recordResolution(
+  key: string,
+  canonicalUrl: string | undefined,
+  source: string | undefined,
+  status: string,
+  failureCode?: string,
+): Promise<void> {
+  try {
+    await db
+      .insert(urlResolutions)
+      .values({
+        urlKey: key,
+        canonicalUrl: canonicalUrl ?? null,
+        source: source ?? null,
+        status,
+        failureCode: failureCode ?? null,
+        resolvedAt: Date.now(),
+      })
+      .onConflictDoUpdate({
+        target: urlResolutions.urlKey,
+        set: {
+          canonicalUrl: canonicalUrl ?? null,
+          source: source ?? null,
+          status,
+          failureCode: failureCode ?? null,
+          resolvedAt: Date.now(),
+        },
+      });
+  } catch (err) {
+    console.warn("[article] 解析记录写入失败（不阻塞阅读）:", (err as Error).message);
+  }
+}
+
+function decodeEntities(s: string): string {
+  return s
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&nbsp;|&emsp;|&ensp;/gi, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => {
+      try {
+        return String.fromCodePoint(Number(n));
+      } catch {
+        return "";
+      }
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) => {
+      try {
+        return String.fromCodePoint(parseInt(n, 16));
+      } catch {
+        return "";
+      }
+    });
+}
+
+function stripTags(s: string): string {
+  return decodeEntities(s.replace(/<[^>]*>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const JUNK_RE =
+  /^(订阅|注册|登录|关注我们|分享到|版权所有|免责声明|相关推荐|推荐阅读|点击查看|广告)/;
+
+function cleanParagraphs(raw: string[]): string[] {
+  const out: string[] = [];
+  for (const p of raw) {
+    const t = stripTags(p);
+    if (t.length < 20) continue;
+    if (JUNK_RE.test(t)) continue;
+    if (/版权所有|京ICP备|备案号|©|Copyright/i.test(t)) continue;
+    if (out[out.length - 1] === t) continue;
+    out.push(t.slice(0, 2000));
+    if (out.length >= 60) break;
+  }
+  return out;
+}
+
+function paragraphsFrom(html: string): string[] {
+  const blocks = [...html.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)].map((m) => m[1]);
+  return cleanParagraphs(blocks);
+}
+
+function pickRegion(html: string): string {
+  return (
+    html.match(/<article[^>]*>([\s\S]*?)<\/article>/i)?.[1] ??
+    html.match(/<main[^>]*>([\s\S]*?)<\/main>/i)?.[1] ??
+    html.match(/<body[^>]*>([\s\S]*?)<\/body>/i)?.[1] ??
+    html
+  );
+}
+
+/**
+ * 原有轻量正文提取（无依赖，正则 + 字符串处理），现作为 Readability
+ * 失败时的兜底：优先 <article>/<main>，否则取 <body>；去掉
+ * script/style/nav/header/footer/aside；取最长的 <p> 段落块。
+ */
+export function extractArticleRegex(
+  html: string,
+  fallbackTitle: string,
+): { title: string; paragraphs: string[] } {
+  const noScript = html
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<(script|style|noscript|template|iframe|svg)[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<(nav|header|footer|aside|form)[^>]*>[\s\S]*?<\/\1>/gi, " ");
+
+  const titleMatch =
+    noScript.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) ||
+    noScript.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  let title = titleMatch ? stripTags(titleMatch[1]) : fallbackTitle;
+  title = title.replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim() || fallbackTitle;
+
+  let paragraphs = paragraphsFrom(pickRegion(html));
+  if (paragraphs.length >= 2 && paragraphs.join("").length >= 200) {
+    return { title, paragraphs };
+  }
+
+  const region = pickRegion(noScript);
+  const pBlocks = [...region.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)].map((m) => m[1]);
+  paragraphs = cleanParagraphs(pBlocks);
+
+  if (paragraphs.length < 2) {
+    const blocks = region
+      .split(/<\/(div|section|blockquote)>/i)
+      .map((b) => stripTags(b))
+      .filter((t) => t.length >= 120);
+    paragraphs = cleanParagraphs(blocks);
+  }
+
+  const total = paragraphs.join("").length;
+  if (paragraphs.length < 2 || total < 200) {
+    const hint = PAYWALL_HINT_RE.test(noScript)
+      ? "（疑似付费墙/订阅内容）"
+      : "（可能为付费墙、反爬或 JS 渲染页面）";
+    throw new ArticleError(
+      502,
+      `未提取到正文${hint}，请点“打开原文”在浏览器里看`,
+      PAYWALL_HINT_RE.test(noScript) ? "paywall" : "no-content",
+    );
+  }
+  return { title, paragraphs };
+}
+
+/** 从 HTML 里取发布时间（article:published_time / og / <time> / 新华网 meta）。 */
+function extractPublishedAt(html: string): string | undefined {
+  const m =
+    html.match(/<meta[^>]+property=["']article:published_time["'][^>]+content=["']([^"']+)["']/i) ??
+    html.match(/<meta[^>]+name=["']publishdate["'][^>]+content=["']([^"']+)["']/i) ??
+    html.match(/<meta[^>]+name=["']pubdate["'][^>]+content=["']([^"']+)["']/i) ??
+    html.match(/<time[^>]+datetime=["']([^"']+)["']/i);
+  if (!m) return undefined;
+  const d = new Date(m[1]);
+  return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+}
+
+const IMG_JUNK_RE = /logo|newslog|avatar|icon|advert|ad-|banner|sprite|placeholder/i;
+
+/** 从 Readability 内容 HTML 里取图：过滤 logo/广告，相对地址转绝对，最多 6 张。 */
+function extractImages(contentHtml: string, baseUrl: string): { src: string; alt: string }[] {
+  const out: { src: string; alt: string }[] = [];
+  const seen = new Set<string>();
+  for (const m of contentHtml.matchAll(/<img[^>]+src=["']([^"']+)["'][^>]*>/gi)) {
+    const rawSrc = m[1].trim();
+    if (!rawSrc || rawSrc.startsWith("data:")) continue;
+    if (IMG_JUNK_RE.test(rawSrc)) continue;
+    let abs: string;
+    try {
+      abs = new URL(rawSrc, baseUrl).toString();
+    } catch {
+      continue;
+    }
+    if (!abs.startsWith("http")) continue;
+    if (seen.has(abs)) continue;
+    seen.add(abs);
+    const alt = m[0].match(/alt=["']([^"']*)["']/i)?.[1] ?? "";
+    out.push({ src: abs, alt: decodeEntities(alt).slice(0, 120) });
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+/**
+ * 正文提取（多级降级，取两者中正文更长的）：
+ * 1. Readability + linkedom；2. 正则提取器（直接读 <p>，央视把正文 <p>
+ *    写在 script 字符串里时只有它能提到）；两者都跑，取总字数多的那个
+ *    （Readability 在央视页只剩标题/页脚 164 字时，正则的 954 字胜出）。
+ * 3. 都失败/太短时走短讯兜底（#detail 等区域最长文本块，≥60 字）。
+ * 图片：Readability 内容图 + og:image 兜底（Readability 在 linkedom 下
+ * 会剥掉 <img>，所以 og:image 是主要图源）。
+ */
+function extractContent(
+  html: string,
+  finalUrl: string,
+  fallbackTitle: string,
+): {
+  title: string;
+  paragraphs: string[];
+  images: { src: string; alt: string }[];
+  publishedAt?: string;
+} {
+  const publishedAt = extractPublishedAt(html);
+  // 按句切段：linkedom 下 Readability 的 textContent 常常是一整块无换行文本。
+  const splitSentences = (text: string): string[] => {
+    const sentences = text.match(/[^。！？.!?\n]+[。！？.!?]?/g) ?? [];
+    const paras: string[] = [];
+    let cur = "";
+    for (const s of sentences) {
+      const t = s.replace(/\s+/g, " ").trim();
+      if (!t) continue;
+      if (cur.length + t.length > 500 && cur.length >= 200) {
+        paras.push(cur);
+        cur = t;
+      } else {
+        cur = cur ? `${cur} ${t}` : t;
+      }
+    }
+    if (cur) paras.push(cur);
+    return paras.filter((p) => p.length >= 20).slice(0, 60);
+  };
+  // 一级：Readability（可能抛错、可能只剩标题/页脚，见下文比较）
+  let rParas: string[] = [];
+  let rTitle = "";
+  let rImages: { src: string; alt: string }[] = [];
+  try {
+    const { document } = parseHTML(html);
+    const parsed = new Readability(document).parse();
+    if (parsed?.textContent) {
+      let paras = parsed.textContent
+        .split(/\n+/)
+        .map((x) => x.replace(/\s+/g, " ").trim())
+        .filter((x) => x.length >= 20);
+      if (paras.length < 2) paras = splitSentences(parsed.textContent);
+      rParas = paras.slice(0, 60).map((x) => x.slice(0, 2000));
+      rTitle = (parsed.title || "").replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim();
+      rImages = extractImages(parsed.content ?? "", finalUrl);
+    }
+  } catch (err) {
+    console.warn("[article] Readability 提取失败，走正则兜底：", (err as Error).message);
+  }
+  // 二级：正则提取器（直接读 <p>，含 script 字符串里的正文）
+  let xParas: string[] = [];
+  let xTitle = "";
+  try {
+    const x = extractArticleRegex(html, fallbackTitle);
+    xParas = x.paragraphs;
+    xTitle = x.title;
+  } catch {
+    /* 走三级 */
+  }
+  // 取两者中正文总字数多的；都不够 60 字才走三级短讯兜底。
+  const rChars = rParas.join("").length;
+  const xChars = xParas.join("").length;
+  if (Math.max(rChars, xChars) >= 60) {
+    const useR = rChars >= xChars;
+    let images = useR ? rImages : [];
+    if (images.length === 0) {
+      const og = html.match(
+        /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
+      )?.[1];
+      if (og && !IMG_JUNK_RE.test(og)) {
+        try {
+          images = [{ src: new URL(og, finalUrl).toString(), alt: "" }];
+        } catch {
+          /* 忽略无效 og:image */
+        }
+      }
+    }
+    const title = (useR ? rTitle : xTitle) || fallbackTitle;
+    return {
+      title: title.replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim() || fallbackTitle,
+      paragraphs: (useR ? rParas : xParas).map((x) => x.slice(0, 2000)),
+      images,
+      publishedAt,
+    };
+  }
+  // 三级：短讯兜底——有些站（如新华网快讯）正文只有一句话（约 80 字），
+  // 前两级按字数会误判。取 #detail / #content / <article> 区域里最长的
+  // 干净文本块，≥60 字即接受（标题已在解析层校验过，不编造）。
+  const region =
+    html.match(/<div[^>]+id=["'](?:detail|content|article)[^>]*>([\s\S]*?)<\/div>/i)?.[1] ??
+    pickRegion(html);
+  const best = region
+    .replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .split(/<\/(div|section|p)>/i)
+    .map((b) => stripTags(b))
+    .filter((t) => t.length >= 60)
+    .sort((a, b) => b.length - a.length)[0];
+  if (best) {
+    const title = extractPageTitle(html) || fallbackTitle;
+    return {
+      title: title.replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim() || fallbackTitle,
+      paragraphs: splitSentences(best).slice(0, 10),
+      images: [],
+      publishedAt,
+    };
+  }
+  throw new ArticleError(
+    502,
+    "未提取到正文（可能为付费墙、反爬或 JS 渲染页面），请点“打开原文”在浏览器里看",
+    PAYWALL_HINT_RE.test(html) ? "paywall" : "no-content",
+  );
+}
+
+/**
+ * 按需抓一篇原文正文。缓存 1 小时。
+ * expected.title 存在时做标题校验（不匹配就失败，不张冠李戴）。
+ */
+export async function fetchArticle(
+  rawUrl: string | null,
+  expected?: { title?: string; source?: string },
+): Promise<ArticleResult> {
+  const u = validateArticleUrl(rawUrl);
+  const key = normalizeUrl(u.toString());
+  const cached = getCached(key);
+  if (cached) return cached;
+
+  const resolved = await resolveArticleUrl(rawUrl, expected);
+  if (resolved.status === "failed") {
+    await recordResolution(key, undefined, expected?.source, "failed", resolved.failureCode);
+    throw new ArticleError(502, resolved.failureReason, resolved.failureCode);
+  }
+
+  const finalUrl = resolved.canonicalUrl ?? resolved.finalUrl;
+  // 标题校验在 resolve 里已做（期望标题存在时）；这里再核对一次提取后的标题
+  let content: ReturnType<typeof extractContent>;
+  try {
+    content = extractContent(resolved.html, finalUrl, resolved.title || expected?.title || "");
+  } catch (err) {
+    if (err instanceof ArticleError) {
+      await recordResolution(key, resolved.canonicalUrl, expected?.source, "failed", err.code);
+      throw err;
+    }
+    throw err;
+  }
+  if (
+    expected?.title &&
+    content.title &&
+    !titlesMatch(expected.title, content.title)
+  ) {
+    await recordResolution(key, resolved.canonicalUrl, expected?.source, "failed", "title-mismatch");
+    throw new ArticleError(
+      502,
+      `最终页面标题与新闻标题不一致（页面标题：“${content.title.slice(0, 60)}”），为防止张冠李戴，不展示该文`,
+      "title-mismatch",
+    );
+  }
+
+  const result: ArticleResult = {
+    url: key,
+    finalUrl,
+    canonicalUrl: resolved.canonicalUrl,
+    title: content.title || resolved.title || "（无标题）",
+    paragraphs: content.paragraphs,
+    images: content.images,
+    source: expected?.source,
+    fetchedAt: new Date().toISOString(),
+  };
+  // publishedAt 优先用页面提取的，缺失时不编造
+  if (content.publishedAt) result.publishedAt = content.publishedAt;
+  await recordResolution(key, resolved.canonicalUrl, expected?.source, "resolved");
+  setCached(key, result);
+  return result;
+}

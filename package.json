@@ -11,10 +11,12 @@
     "start": "bun server/src/index.ts"
   },
   "dependencies": {
+    "@mozilla/readability": "^0.6.0",
     "@tanstack/react-query": "^5.100.10",
     "@ui-sdk/core": "0.1.0-beta.13",
     "@ui-sdk/react": "0.1.0-beta.13",
     "drizzle-orm": "^0.45.2",
+    "linkedom": "^0.18.15",
     "node-cron": "^4.2.1",
     "react": "^19.2.5",
     "react-dom": "^19.2.5",

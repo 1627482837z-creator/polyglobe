@@ -4,6 +4,12 @@ export type NewsItem = {
   url: string;
   source: string;
   publishedAt: string;
+  /** 真实原文 URL（直连源条目才有）；站内阅读优先用它 */
+  originalUrl?: string;
+  canonicalUrl?: string;
+  urlSource?: string;
+  urlStatus?: "direct" | "google-news-unresolvable" | "resolved" | "failed";
+  readable?: boolean;
 };
 
 export type Channel = {
@@ -147,6 +153,39 @@ export async function translateTitles(
     body: JSON.stringify({ items, targetLang }),
   });
   return toJson(res);
+}
+
+export type Article = {
+  url: string;
+  finalUrl: string;
+  canonicalUrl?: string;
+  title: string;
+  paragraphs: string[];
+  images: { src: string; alt: string }[];
+  publishedAt?: string;
+  source?: string;
+  fetchedAt: string;
+};
+
+export async function fetchArticle(
+  item: { url: string; originalUrl?: string; title: string; source: string },
+): Promise<Article> {
+  const readUrl = item.originalUrl ?? item.url;
+  const q = new URLSearchParams({
+    url: readUrl,
+    title: item.title,
+    source: item.source,
+  });
+  const res = await fetch(`/api/article?${q.toString()}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(
+      (data as { error?: string }).error ?? `HTTP ${res.status}`,
+    ) as Error & { code?: string };
+    err.code = (data as { code?: string }).code;
+    throw err;
+  }
+  return data as Article;
 }
 
 export async function fetchIssPosition(): Promise<IssPosition> {
