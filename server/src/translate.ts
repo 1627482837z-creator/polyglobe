@@ -5,10 +5,24 @@ import { normalizeUrl } from "./rss";
 import { articleTranslations, translations } from "./schema";
 
 /**
- * 翻译提供方抽象。
- * 默认：MyMemory 免费免 key（匿名额度约 5000 字符/天/IP，超限后诚实降级为原文）。
- * 可选：TRANSLATION_API_KEY 设置后走 OpenAI 兼容 LLM 接口。
- * 始终遵守原项目语义：批次 1:1 校验失败回原文、不缓存；不支持的语言诚实报错。
+ * 翻译提供方抽象（链式 fallback）。
+ *
+ * 标题链路（auto 时，按顺序逐个尝试，成功即停，失败留给下一家）：
+ *   LLM（有 TRANSLATION_API_KEY 时） > Google 免费 > MyMemory 免费 > Azure 官方（保底） > 回原文
+ * - Google：免 key 非官方接口 translate.googleapis.com/translate_a/single?client=gtx，
+ *   无 SLA、可能被反爬拦（本机实测：即使带浏览器 UA 也回 Sorry 页面）。
+ *   失败不抛错，只返回 null，交给下一家。
+ * - MyMemory：原有免费免 key（匿名约 5000 字符/天/IP，超限后诚实降级为原文）。
+ * - Azure：官方 Microsoft Translator，F0 免费层每月 200 万字符，
+ *   需 TRANSLATION_AZURE_KEY + TRANSLATION_AZURE_REGION；没配 key 时自动跳过，
+ *   配了就是最后一道保底——前面全挂了才烧它的额度。
+ * - 微软 Edge 免费（edge.microsoft.com/translate/auth）：已死，2026-08 实测
+ *   直连和走代理都返回 404，故不进链路；微软路线由 Azure 官方接口替代。
+ * - LLM：可选，TRANSLATION_API_KEY 设置后走 OpenAI 兼容接口。
+ *
+ * 文章正文翻译仍只走 provider()（LLM / MyMemory），不走 Google/Azure 链，
+ * 见 translateArticle。始终遵守原项目语义：批次 1:1 校验失败回原文、不缓存；
+ * 不支持的语言诚实报错；全部提供方失败时逐条回原文（ok=false，不缓存）。
  */
 
 /** 下拉框提供的 17 种目标语言（与原项目一致）。 */
@@ -63,10 +77,22 @@ export function itemKey(channelId: string, url: string): string {
   return `${channelId}:${createHash("sha256").update(url).digest("hex").slice(0, 24)}`;
 }
 
-/** MyMemory 用的语言代码映射。 */
+/** MyMemory / Google 用的语言代码映射。 */
 function myMemoryLang(code: string): string {
   return code === "zh-Hans" ? "zh-CN" : code;
 }
+
+function googleLang(code: string): string {
+  return code === "zh-Hans" ? "zh-CN" : code;
+}
+
+/** Azure 直接接受 zh-Hans，其余与项目代码一致。 */
+function azureLang(code: string): string {
+  return code;
+}
+
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 /** MyMemory 报错文案：出现在 translatedText 里时必须当作失败，不能展示或缓存。 */
 const TRANSLATION_ERROR_TEXT =
@@ -112,6 +138,49 @@ async function translateViaMyMemory(
   if (isTranslationErrorText(text)) return null;
   if (json.quotaFinished) return null;
   return text;
+}
+
+/** 解析 Google gtx 返回的嵌套数组：[[["译文","原文",...]],...] -> 拼接每段 [0]。 */
+export function parseGoogleResponse(json: unknown): string | null {
+  if (!Array.isArray(json) || !Array.isArray(json[0])) return null;
+  const parts: string[] = [];
+  for (const seg of json[0] as unknown[]) {
+    if (Array.isArray(seg) && typeof seg[0] === "string" && seg[0].trim()) {
+      parts.push(seg[0]);
+    }
+  }
+  const text = parts.join("").trim();
+  return text || null;
+}
+
+async function translateViaGoogle(
+  title: string,
+  sourceLang: string,
+  targetLang: string,
+): Promise<string | null> {
+  const params = new URLSearchParams({
+    client: "gtx",
+    sl: googleLang(sourceLang),
+    tl: googleLang(targetLang),
+    dt: "t",
+    q: title,
+  });
+  const res = await fetch(
+    `https://translate.googleapis.com/translate_a/single?${params}`,
+    {
+      headers: { "User-Agent": BROWSER_UA, Accept: "*/*" },
+      signal: AbortSignal.timeout(15_000),
+    },
+  ).catch(() => null);
+  if (!res || !res.ok) return null;
+  const text = await res.text().catch(() => "");
+  // 被反爬时返回 Sorry HTML 页，不是 JSON，必须识别为失败
+  if (!text.trimStart().startsWith("[")) return null;
+  try {
+    return parseGoogleResponse(JSON.parse(text) as unknown);
+  } catch {
+    return null;
+  }
 }
 
 async function translateBatchViaLlm(
@@ -165,6 +234,60 @@ async function translateBatchViaLlm(
   }
 }
 
+/** Azure 是否配好了保底 key（key + region 缺一不可）。 */
+export function isAzureConfigured(): boolean {
+  return Boolean(
+    process.env.TRANSLATION_AZURE_KEY?.trim() &&
+      process.env.TRANSLATION_AZURE_REGION?.trim(),
+  );
+}
+
+/**
+ * Azure Translator 官方接口批量翻译（保底）。
+ * 一次请求最多 20 条标题（Azure 单次上限 100 条文本/5 万字符，标题很短，20 条留足余量）。
+ * 失败返回 null，调用方留给回原文，不写脏缓存。
+ */
+async function translateBatchViaAzure(
+  titles: string[],
+  sourceLang: string,
+  targetLang: string,
+): Promise<string[] | null> {
+  const key = process.env.TRANSLATION_AZURE_KEY?.trim();
+  const region = process.env.TRANSLATION_AZURE_REGION?.trim();
+  if (!key || !region) return null;
+  const endpoint = (
+    process.env.TRANSLATION_AZURE_ENDPOINT ??
+    "https://api.cognitive.microsofttranslator.com"
+  ).replace(/\/$/, "");
+  const params = new URLSearchParams({
+    "api-version": "3.0",
+    from: azureLang(sourceLang),
+    to: azureLang(targetLang),
+  });
+  const res = await fetch(`${endpoint}/translate?${params}`, {
+    method: "POST",
+    headers: {
+      "Ocp-Apim-Subscription-Key": key,
+      "Ocp-Apim-Subscription-Region": region,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(titles.map((t) => ({ Text: t }))),
+    signal: AbortSignal.timeout(30_000),
+  }).catch(() => null);
+  if (!res || !res.ok) return null;
+  const json = (await res.json().catch(() => null)) as
+    | { translations?: { text?: string }[] }[]
+    | null;
+  if (!Array.isArray(json) || json.length !== titles.length) return null;
+  const out: string[] = [];
+  for (const item of json) {
+    const text = item?.translations?.[0]?.text?.trim();
+    if (!text) return null;
+    out.push(text);
+  }
+  return out;
+}
+
 export type TranslateItem = {
   /** 频道 id（与 url 一起生成稳定缓存键） */
   channelId: string;
@@ -184,6 +307,30 @@ export type TranslateResult = {
   ok: boolean;
 };
 
+type Provider = "llm" | "google" | "mymemory" | "azure" | "none";
+
+/** 解析 TRANSLATION_PROVIDER，auto 时返回完整链路（标题翻译用）。 */
+export function resolveChain(): Provider[] {
+  const p = (process.env.TRANSLATION_PROVIDER ?? "auto").toLowerCase();
+  if (p === "none") return ["none"];
+  if (p === "llm") {
+    return process.env.TRANSLATION_API_KEY ? ["llm"] : ["mymemory"];
+  }
+  if (p === "google") return ["google"];
+  if (p === "mymemory") return ["mymemory"];
+  if (p === "azure") return isAzureConfigured() ? ["azure"] : ["none"];
+  // auto：LLM（有 key）> Google 免费 > MyMemory 免费 > Azure 保底（配了 key 才进链）
+  const chain: Provider[] = [];
+  if (process.env.TRANSLATION_API_KEY) chain.push("llm");
+  chain.push("google", "mymemory");
+  if (isAzureConfigured()) chain.push("azure");
+  return chain;
+}
+
+/**
+ * 文章正文翻译用的单提供方（保留远程原语义：LLM / MyMemory / none）。
+ * 正文不走 Google/Azure 链，见 translateArticle。
+ */
 function provider(): "llm" | "mymemory" | "none" {
   const p = (process.env.TRANSLATION_PROVIDER ?? "auto").toLowerCase();
   if (p === "llm") return process.env.TRANSLATION_API_KEY ? "llm" : "mymemory";
@@ -193,8 +340,8 @@ function provider(): "llm" | "mymemory" | "none" {
 }
 
 /**
- * 批量翻译。流程：校验语言 → 查缓存 → 未命中走提供方 → 逐条校验 →
- * 成功写缓存，失败回原文（ok=false，不缓存）。
+ * 批量翻译。流程：校验语言 → 查缓存 → 按链路逐家尝试未命中项 →
+ * 成功写缓存，全部失败回原文（ok=false，不缓存）。
  */
 export async function translateTitles(
   items: TranslateItem[],
@@ -259,102 +406,95 @@ export async function translateTitles(
     }
   }
 
-  const prov = provider();
-  let warning: string | undefined;
-  if (missed.length > 0 && prov !== "none") {
-    if (prov === "llm") {
-      const batch = await translateBatchViaLlm(
-        missed.map((m) => m.title),
-        missed[0].sourceLang ?? "en",
-        targetLang,
-      );
-      if (batch) {
-        for (let i = 0; i < missed.length; i++) {
-          const item = missed[i];
-          results.push({
-            channelId: item.channelId,
-            url: item.url,
-            key: item.key,
-            title: item.title,
-            translated: batch[i],
-            fromCache: false,
-            ok: true,
-          });
-          await db
-            .insert(translations)
-            .values({
-              itemKey: item.key,
-              lang: targetLang,
-              translatedText: batch[i],
-              createdAt: now,
-            })
-            .onConflictDoNothing();
-        }
-      } else {
-        warning = "LLM 翻译接口调用失败，已返回原文";
-        for (const item of missed) {
-          results.push({
-            channelId: item.channelId,
-            url: item.url,
-            key: item.key,
-            title: item.title,
-            translated: item.title,
-            fromCache: false,
-            ok: false,
-          });
+  const chain = resolveChain();
+  let remaining = [...missed];
+  const attempted: string[] = [];
+
+  async function saveSuccess(item: TranslateItem & { key: string }, translated: string) {
+    results.push({
+      channelId: item.channelId,
+      url: item.url,
+      key: item.key,
+      title: item.title,
+      translated,
+      fromCache: false,
+      ok: true,
+    });
+    await db
+      .insert(translations)
+      .values({
+        itemKey: item.key,
+        lang: targetLang,
+        translatedText: translated,
+        createdAt: now,
+      })
+      .onConflictDoNothing();
+  }
+
+  /** 逐条提供方（Google / MyMemory）：并发 4，成功的从 remaining 里去掉。 */
+  async function tryPerItem(
+    fn: (title: string, sourceLang: string, targetLang: string) => Promise<string | null>,
+  ) {
+    const queue = [...remaining];
+    const succeeded = new Set<string>();
+    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+      while (queue.length > 0) {
+        const item = queue.shift()!;
+        const translated = await fn(
+          item.title,
+          item.sourceLang ?? "en",
+          targetLang,
+        ).catch(() => null);
+        if (translated) {
+          succeeded.add(item.key);
+          await saveSuccess(item, translated);
         }
       }
-    } else {
-      // MyMemory：逐条翻译（并发 4），失败的回原文
-      const queue = [...missed];
-      const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
-        while (queue.length > 0) {
-          const item = queue.shift()!;
-          const translated = await translateViaMyMemory(
-            item.title,
-            item.sourceLang ?? "en",
-            targetLang,
-          ).catch(() => null);
-          if (translated) {
-            results.push({
-              channelId: item.channelId,
-              url: item.url,
-              key: item.key,
-              title: item.title,
-              translated,
-              fromCache: false,
-              ok: true,
-            });
-            await db
-              .insert(translations)
-              .values({
-                itemKey: item.key,
-                lang: targetLang,
-                translatedText: translated,
-                createdAt: now,
-              })
-              .onConflictDoNothing();
-          } else {
-            results.push({
-              channelId: item.channelId,
-              url: item.url,
-              key: item.key,
-              title: item.title,
-              translated: item.title,
-              fromCache: false,
-              ok: false,
-            });
-          }
+    });
+    await Promise.all(workers);
+    remaining = remaining.filter((it) => !succeeded.has(it.key));
+  }
+
+  /** 批量提供方（LLM / Azure）：整批 1:1 校验，失败整批留给下一家；Azure 按 20 条分块。 */
+  async function tryBatch(
+    fn: (titles: string[], sourceLang: string, targetLang: string) => Promise<string[] | null>,
+    chunkSize = 50,
+  ) {
+    const succeeded = new Set<string>();
+    for (let i = 0; i < remaining.length; i += chunkSize) {
+      const chunk = remaining.slice(i, i + chunkSize);
+      const batch = await fn(
+        chunk.map((m) => m.title),
+        chunk[0].sourceLang ?? "en",
+        targetLang,
+      ).catch(() => null);
+      if (batch) {
+        for (let j = 0; j < chunk.length; j++) {
+          succeeded.add(chunk[j].key);
+          await saveSuccess(chunk[j], batch[j]);
         }
-      });
-      await Promise.all(workers);
-      if (results.some((r) => !r.ok)) {
-        warning =
-          "免费翻译额度不足或服务不可用，部分标题已返回原文（可配置 TRANSLATION_API_KEY 走 LLM 翻译）";
       }
     }
-  } else if (missed.length > 0) {
-    for (const item of missed) {
+    remaining = remaining.filter((it) => !succeeded.has(it.key));
+  }
+
+  for (const prov of chain) {
+    if (remaining.length === 0 || prov === "none") break;
+    attempted.push(prov);
+    if (prov === "llm") {
+      await tryBatch(translateBatchViaLlm, 50);
+    } else if (prov === "google") {
+      await tryPerItem(translateViaGoogle);
+    } else if (prov === "mymemory") {
+      await tryPerItem(translateViaMyMemory);
+    } else if (prov === "azure") {
+      await tryBatch(translateBatchViaAzure, 20);
+    }
+  }
+
+  let warning: string | undefined;
+  if (remaining.length > 0) {
+    for (const item of remaining) {
       results.push({
         channelId: item.channelId,
         url: item.url,
@@ -365,6 +505,12 @@ export async function translateTitles(
         ok: false,
       });
     }
+    const azureHint = isAzureConfigured()
+      ? ""
+      : "（未配 Azure 保底：配 TRANSLATION_AZURE_KEY + TRANSLATION_AZURE_REGION 可走微软官方 F0 免费层，每月 200 万字符）";
+    warning =
+      `免费翻译全部失败，部分标题已返回原文（已试：${attempted.join(" > ") || "无"}${azureHint}；` +
+      `也可配置 TRANSLATION_API_KEY 走 LLM 翻译）`;
   }
 
   // 按输入顺序返回
@@ -374,7 +520,7 @@ export async function translateTitles(
       (order.get(`${a.channelId}|${a.url}`) ?? 0) -
       (order.get(`${b.channelId}|${b.url}`) ?? 0),
   );
-  return { results, provider: prov, warning };
+  return { results, provider: chain.join(" > ") || "none", warning };
 }
 
 /** 正文翻译缓存键：归一化 URL 的 SHA-256 前 24 位（去追踪参数后稳定）。 */
