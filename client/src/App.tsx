@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   fetchArticle,
   fetchGlobeData,
@@ -14,8 +14,13 @@ import {
   type IssPosition,
   type NewsItem,
 } from "./api";
-import Globe, { type GlobeLayers } from "./Globe";
+import ErrorBoundary from "./ErrorBoundary";
+import type { GlobeLayers } from "./Globe";
 import { GlassButton, GlassCard } from "./components/liquid-glass/index";
+
+// R-15：Three.js 打包 839kB 单包，首屏必须全量下载。Globe 动态加载，
+// 首屏先出列表与头条，地球加载完成后再出现；弱网移动端首屏更快。
+const Globe = lazy(() => import("./Globe"));
 import CountUp from "./components/CountUp";
 import { useDelayedUnmount } from "./hooks/useMotion";
 
@@ -175,7 +180,14 @@ export default function App() {
       return [];
     }
   });
-  const [clearedNew, setClearedNew] = useState<Set<string>>(new Set());
+  // R-03 修复（2026-12-10 移动端移植）：不再按频道 id 一刀切清除 NEW。
+  // 改为按频道记录“打开时已读的那批 newUrls 快照”，之后服务端新增的
+  // newUrls 不在快照里，仍会正常显示 NEW；只有快照里那批不再算新。
+  const [clearedNewUrls, setClearedNewUrls] = useState<Record<string, string[]>>({});
+  // 手动选台后暂停自动播报：60 秒内不轮换，60 秒后恢复。时间戳放 ref，
+  // 避免每次渲染都重建轮换定时器。
+  const broadcastHoldUntilRef = useRef(0);
+  const [broadcastPaused, setBroadcastPaused] = useState(false);
   // Toast：带成功/失败态（kind）与退出动画（先播 180ms 出场再卸载）
   const [toast, setToast] = useState<{ msg: string; kind: "info" | "success" | "error" } | null>(null);
   const [toastLeaving, setToastLeaving] = useState(false);
@@ -267,20 +279,69 @@ export default function App() {
   }, [prefs.selectedId, detailId]);
 
   // ---------- 播报轮换（9 秒一切换国家） ----------
+  // 同步修复（2026-12-10 移动端移植）：轮换不再只改 broadcastIdx，而是改
+  // selectedId，地球、HUD、底部播报三处都以 selectedId 为准，不再各走各的。
+  // 手动选台后 60 秒内暂停轮换，过期后恢复。
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const channelsRef = useRef(channels);
+  channelsRef.current = channels;
   useEffect(() => {
     if (!prefs.autoBroadcast || channels.length === 0) return;
+    setBroadcastPaused(Date.now() < broadcastHoldUntilRef.current);
     const t = window.setInterval(() => {
-      setBroadcastIdx((i) => (i + 1) % channels.length);
+      if (Date.now() < broadcastHoldUntilRef.current) {
+        setBroadcastPaused(true);
+        return;
+      }
+      setBroadcastPaused(false);
+      const list = channelsRef.current;
+      if (list.length === 0) return;
+      const cur = list.findIndex((c) => c.id === prefsRef.current.selectedId);
+      const next = list[(cur + 1) % list.length];
+      if (!next) return;
+      setBroadcastIdx(list.findIndex((c) => c.id === next.id));
+      setFocus({ id: next.id, nonce: Date.now() });
+      updatePrefs({ selectedId: next.id });
     }, 9000);
     return () => window.clearInterval(t);
-  }, [prefs.autoBroadcast, channels.length]);
-  const broadcastChannel = channels[broadcastIdx % Math.max(channels.length, 1)];
+  }, [prefs.autoBroadcast, channels.length, updatePrefs]);
+  // 播报频道 = 选中频道（唯一事实来源），不再用独立的 broadcastIdx 派生。
+  // broadcastIdx 仅保留为“上一次轮换位置”的同步记录，供芯片点击等复用。
+  const selectedChannelForBroadcast =
+    channels.find((c) => c.id === prefs.selectedId) ?? channels[0];
+  const broadcastChannel = selectedChannelForBroadcast;
 
   // ---------- 选择国家：只选中 + 转过去，不开详情卡 ----------
-  const selectChannel = useCallback((id: string) => {
-    updatePrefs({ selectedId: id });
-    setFocus({ id, nonce: Date.now() });
-  }, [updatePrefs]);
+  // 用户手动选台：同步 broadcastIdx，并暂停自动播报 60 秒。
+  const selectChannel = useCallback(
+    (id: string, opts?: { pauseBroadcast?: boolean }) => {
+      const idx = channels.findIndex((c) => c.id === id);
+      if (idx >= 0) setBroadcastIdx(idx);
+      if (opts?.pauseBroadcast !== false) {
+        broadcastHoldUntilRef.current = Date.now() + 60_000;
+        setBroadcastPaused(true);
+      }
+      // 移动端选完频道就收起抽屉，避免抽屉继续盖住地球和播报区。
+      if (typeof window !== "undefined" && window.innerWidth <= 960) {
+        setMobileLeftOpen(false);
+        setMobileRightOpen(false);
+      }
+      updatePrefs({ selectedId: id });
+      setFocus({ id, nonce: Date.now() });
+    },
+    [channels, updatePrefs],
+  );
+
+  // 移动端抽屉的“收起”：应关闭抽屉，而不是把抽屉折成桌面版 44px 窄条
+  // （窄条在移动端仍占 fixed 位置，内容被条件渲染隐藏，搜索框等
+  // 在抽屉里看不见、点不到——此前浏览器检测报 covered 的根因之一）。
+  const closeMobileDrawers = useCallback(() => {
+    setMobileLeftOpen(false);
+    setMobileRightOpen(false);
+  }, []);
+  const isMobileViewport = () =>
+    typeof window !== "undefined" && window.innerWidth <= 960;
 
   // ---------- 打开详情卡：阅读后清除 NEW 标记 ----------
   const openDetail = useCallback(
@@ -289,11 +350,21 @@ export default function App() {
       const ch = channels.find((c) => c.id === id);
       setDetailNewUrls(new Set(ch?.newUrls ?? []));
       setDetailId(id);
+      // 打开详情卡也是手动选台：同步播报位置并暂停自动播报 60 秒，
+      // 避免阅读中途底部播报把选中频道轮换走。
+      const idx = channels.findIndex((c) => c.id === id);
+      if (idx >= 0) setBroadcastIdx(idx);
+      broadcastHoldUntilRef.current = Date.now() + 60_000;
+      setBroadcastPaused(true);
       updatePrefs({ selectedId: id });
       setFocus({ id, nonce: Date.now() });
       try {
         await markChannelRead(id);
-        setClearedNew((s) => new Set(s).add(id));
+        // 只清除“打开瞬间已有的那批 newUrls”，之后新增的不受影响（R-03）。
+        setClearedNewUrls((prev) => ({
+          ...prev,
+          [id]: [...(ch?.newUrls ?? [])],
+        }));
       } catch {
         /* 标记清除失败不阻塞阅读 */
       }
@@ -432,6 +503,13 @@ export default function App() {
   );
   const [translations, setTranslations] = useState<Record<string, string>>({});
   const [translateFailed, setTranslateFailed] = useState(false);
+  // 翻译降级提示可手动关闭，避免一直占位；切换语言时重新出现
+  // （额度状态可能已变）。额度本身无法伪造修复。
+  const [translateNoticeDismissed, setTranslateNoticeDismissed] = useState(false);
+  useEffect(() => {
+    setTranslateNoticeDismissed(false);
+    setTranslateFailed(false);
+  }, [targetLang]);
 
   // 翻译当前可见的三个区域：全球流 + 播报频道 + 详情卡
   const visibleForTranslate = useMemo(() => {
@@ -496,24 +574,39 @@ export default function App() {
     localStorage.removeItem(LS_SCROLL);
     setPrefs(DEFAULT_PREFS);
     setSearchHistory([]);
-    setClearedNew(new Set());
+    setClearedNewUrls({});
     showToast("已清除记忆并恢复默认设置（主题保留）", "success");
   }, [showToast]);
 
   const effectiveHasNew = useCallback(
-    (c: Channel) => c.hasNew && !clearedNew.has(c.id),
-    [clearedNew],
+    (c: Channel) => {
+      // 服务端 newUrls 为空即无新内容；有新内容时，只看其中
+      // 不在“打开时已读快照”里的那几条，新增的仍会显示 NEW。
+      // 兼容服务端 hasNew 为真但 newUrls 为空的历史数据：此时按 hasNew 算。
+      if (!c.hasNew) return false;
+      if (!c.newUrls || c.newUrls.length === 0) return true;
+      const cleared = clearedNewUrls[c.id] ?? [];
+      return c.newUrls.some((u) => !cleared.includes(u));
+    },
+    [clearedNewUrls],
   );
 
-  // 频道级 NEW 徽章：多条未读时显示条数（NEW ×3），1 条时仍只显示 NEW
+  // 频道级 NEW 徽章：多条未读时显示剩余条数（NEW ×3），1 条时仍只显示 NEW
   const newBadge = useCallback(
-    (c: Channel) =>
-      effectiveHasNew(c) ? (
+    (c: Channel) => {
+      if (!effectiveHasNew(c)) return null;
+      const cleared = clearedNewUrls[c.id] ?? [];
+      const remaining =
+        c.newUrls && c.newUrls.length > 0
+          ? c.newUrls.filter((u) => !cleared.includes(u)).length
+          : c.newCount;
+      return (
         <span className="badge-new">
-          NEW{c.newCount > 1 ? ` ×${c.newCount}` : ""}
+          NEW{remaining > 1 ? ` ×${remaining}` : ""}
         </span>
-      ) : null,
-    [effectiveHasNew],
+      );
+    },
+    [effectiveHasNew, clearedNewUrls],
   );
 
   const globeChannels = useMemo(
@@ -593,8 +686,20 @@ export default function App() {
         </div>
       </GlassCard>
 
-      {translateFailed && targetLang !== "orig" && (
-        <div className="notice">翻译服务暂不可用（免费额度不足或接口失败），当前显示原文。可配置 TRANSLATION_API_KEY 走 LLM 翻译。</div>
+      {translateFailed && targetLang !== "orig" && !translateNoticeDismissed && (
+        <div className="notice" role="status">
+          <span>
+            翻译服务暂不可用（免费额度不足或接口失败），当前显示原文，未伪造翻译。
+            可配置 TRANSLATION_API_KEY 走 LLM 翻译，或切回“原文”。
+          </span>
+          <button
+            className="icon-btn notice-close"
+            aria-label="关闭翻译提示"
+            onClick={() => setTranslateNoticeDismissed(true)}
+          >
+            ✕
+          </button>
+        </div>
       )}
 
       {/* 空快照明示（2026-12-10 加）：拉取失败时绝不只显示“暂无数据”/ 0 条，
@@ -612,14 +717,22 @@ export default function App() {
 
       <div className="main">
         {/* ---------- 左栏：图层 + 频道（液态玻璃） ---------- */}
-        <GlassCard className={`sidebar left rounded-[14px] ${prefs.leftCollapsed ? "collapsed" : ""} ${mobileLeftOpen ? "mobile-open" : ""}`} role="complementary" aria-label="频道与图层">
+        <GlassCard className={`sidebar left rounded-[14px] ${prefs.leftCollapsed && !mobileLeftOpen ? "collapsed" : ""} ${mobileLeftOpen ? "mobile-open" : ""}`} role="complementary" aria-label="频道与图层">
           <div className="sidebar-head">
             <span>频道与图层</span>
-            <button className="icon-btn" onClick={() => updatePrefs({ leftCollapsed: !prefs.leftCollapsed })} aria-label="收起侧栏">
-              {prefs.leftCollapsed ? "›" : "‹"}
+            <button
+              className="icon-btn"
+              onClick={() =>
+                isMobileViewport()
+                  ? closeMobileDrawers()
+                  : updatePrefs({ leftCollapsed: !prefs.leftCollapsed })
+              }
+              aria-label="收起侧栏"
+            >
+              {prefs.leftCollapsed && !mobileLeftOpen ? "›" : "‹"}
             </button>
           </div>
-          {!prefs.leftCollapsed && (
+          {(!prefs.leftCollapsed || mobileLeftOpen) && (
             <>
               <div className="search-box">
                 <input
@@ -737,19 +850,32 @@ export default function App() {
 
         {/* ---------- 舞台：3D 地球 ---------- */}
         <main className="stage">
-          <Globe
-            channels={globeChannels}
-            selectedId={prefs.selectedId}
-            focus={focus}
-            layers={prefs.layers}
-            iss={issPos}
-            rotationSpeed={prefs.rotationSpeed}
-            detailOpen={detailId !== null}
-            // 点地球上的国家（标记或标签）：选中 + 转到居中 + 直接打开头条详情卡
-            onSelect={openDetail}
-            // 点中空白球面：回到全球综合总览，空闲后恢复自动旋转
-            onEmptyClick={() => selectChannel("global")}
-          />
+          <ErrorBoundary
+            title="3D 地球加载失败"
+            message="当前浏览器不支持 WebGL 或地球组件出错，新闻列表、频道和头条仍可正常使用。"
+          >
+            <Suspense
+              fallback={
+                <div className="globe-mount globe-loading" aria-busy="true">
+                  正在加载 3D 地球…
+                </div>
+              }
+            >
+              <Globe
+                channels={globeChannels}
+                selectedId={prefs.selectedId}
+                focus={focus}
+                layers={prefs.layers}
+                iss={issPos}
+                rotationSpeed={prefs.rotationSpeed}
+                detailOpen={detailId !== null}
+                // 点地球上的国家（标记或标签）：选中 + 转到居中 + 直接打开头条详情卡
+                onSelect={openDetail}
+                // 点中空白球面：回到全球综合总览，空闲后恢复自动旋转
+                onEmptyClick={() => selectChannel("global")}
+              />
+            </Suspense>
+          </ErrorBoundary>
           <div className="hud">
             {selectedChannel ? (
               <>
@@ -765,14 +891,22 @@ export default function App() {
         </main>
 
         {/* ---------- 右栏：全球头条流（液态玻璃） ---------- */}
-        <GlassCard className={`sidebar right rounded-[14px] ${prefs.rightCollapsed ? "collapsed" : ""} ${mobileRightOpen ? "mobile-open" : ""}`} role="complementary" aria-label="全球头条流">
+        <GlassCard className={`sidebar right rounded-[14px] ${prefs.rightCollapsed && !mobileRightOpen ? "collapsed" : ""} ${mobileRightOpen ? "mobile-open" : ""}`} role="complementary" aria-label="全球头条流">
           <div className="sidebar-head">
             <span>全球头条流</span>
-            <button className="icon-btn" onClick={() => updatePrefs({ rightCollapsed: !prefs.rightCollapsed })} aria-label="收起侧栏">
-              {prefs.rightCollapsed ? "‹" : "›"}
+            <button
+              className="icon-btn"
+              onClick={() =>
+                isMobileViewport()
+                  ? closeMobileDrawers()
+                  : updatePrefs({ rightCollapsed: !prefs.rightCollapsed })
+              }
+              aria-label="收起侧栏"
+            >
+              {prefs.rightCollapsed && !mobileRightOpen ? "‹" : "›"}
             </button>
           </div>
-          {!prefs.rightCollapsed && (
+          {(!prefs.rightCollapsed || mobileRightOpen) && (
             <div className="stream" ref={rightStreamRef} onScroll={saveScroll}>
               {globalChannel?.items.map((it, idx) => (
                 <article
@@ -796,6 +930,16 @@ export default function App() {
         </GlassCard>
       </div>
 
+      {/* 移动端抽屉遮罩：点空白处关闭抽屉，也防止抽屉关闭后仍有
+          离屏内容可点 / 透出幽灵文字（2026-12-10 移动端移植） */}
+      {(mobileLeftOpen || mobileRightOpen) && (
+        <div
+          className="drawer-backdrop"
+          onClick={closeMobileDrawers}
+          aria-hidden="true"
+        />
+      )}
+
       {/* ---------- 底部播报区（液态玻璃） ---------- */}
       <GlassCard className="broadcast rounded-[14px]" role="contentinfo">
         <div className="broadcast-chips">
@@ -805,7 +949,6 @@ export default function App() {
               className={`chip pg-reveal ${broadcastChannel?.id === c.id ? "active" : ""}`}
               style={{ "--i": Math.min(i, 10) } as CSSProperties}
               onClick={() => {
-                setBroadcastIdx(i);
                 selectChannel(c.id);
               }}
             >
@@ -820,6 +963,9 @@ export default function App() {
               <span className="broadcast-title">
                 {broadcastChannel.name} Top 10
                 {newBadge(broadcastChannel)}
+                {prefs.autoBroadcast && broadcastPaused && (
+                  <span className="broadcast-paused">自动播报已暂停（手动选台，60 秒后恢复）</span>
+                )}
               </span>
               {broadcastChannel.items.slice(0, 5).map((it) => (
                 <button key={it.url} className="broadcast-item" onClick={() => openDetail(broadcastChannel.id)}>

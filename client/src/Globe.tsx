@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { decodeLandMask, isLandCell, LAND_MASK_W, LAND_MASK_H } from "./landMask";
 
@@ -194,6 +194,10 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
   const propsRef = useRef({ channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, onSelect, onEmptyClick });
   propsRef.current = { channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, onSelect, onEmptyClick };
 
+  // WebGL 不可用（老旧设备 / GPU 被禁）时不抛错整站白屏，改显示可读提示，
+  // 列表、头条、频道切换仍可正常使用（R-11 修复，2026-12-10 移动端移植）。
+  const [glError, setGlError] = useState<string | null>(null);
+
   // ---- 初始化场景（只一次）----
   useEffect(() => {
     const mount = mountRef.current;
@@ -201,7 +205,14 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     const width = mount.clientWidth || 800;
     const height = mount.clientHeight || 600;
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    } catch (err) {
+      // 无 WebGL / 上下文创建失败：不抛错，改由组件内显示可读提示。
+      setGlError(err instanceof Error ? err.message : "当前浏览器不支持 WebGL");
+      return;
+    }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(width, height);
     mount.appendChild(renderer.domElement);
@@ -563,12 +574,15 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     const dotTex = makeGlowTexture("#7dd3fc");
     const newTex = makeGlowTexture("#f0abfc");
     const selTex = makeGlowTexture("#facc15");
-    // 清理旧的
+    // 清理旧的：共享纹理（dot/new/sel 三张）只 dispose 一次，
+    // 之前每个精灵都 dispose 同一张纹理，属于重复释放。
+    const mapsToDispose = new Set<THREE.Texture>();
     for (const child of [...st.markerGroup.children, ...st.labelGroup.children]) {
       const sprite = child as THREE.Sprite;
-      sprite.material.map?.dispose();
+      if (sprite.material.map) mapsToDispose.add(sprite.material.map);
       sprite.material.dispose();
     }
+    mapsToDispose.forEach((t) => t.dispose());
     st.markerGroup.clear();
     st.labelGroup.clear();
     for (const ch of channels) {
@@ -700,6 +714,16 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     st.targetRot = { x: targetX, y: targetY };
     st.lastInteract = performance.now();
   }, [focus, channels]);
+
+  if (glError) {
+    return (
+      <div className="globe-mount globe-error" role="alert">
+        <strong>3D 地球暂不可用</strong>
+        <p>当前浏览器不支持 WebGL 或 GPU 被禁用，新闻列表、频道和头条仍可正常使用。</p>
+        <p className="error-fallback-detail">{glError}</p>
+      </div>
+    );
+  }
 
   return <div ref={mountRef} className="globe-mount" aria-label="3D 地球" />;
 }

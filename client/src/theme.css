@@ -162,6 +162,28 @@ button { font-family: var(--font); }
   margin: 8px 12px 0; padding: 8px 12px; border-radius: var(--radius-sm);
   background: rgba(234, 179, 8, 0.16); border: 1px solid rgba(234, 179, 8, 0.45);
   font-size: 13px;
+  display: flex; gap: 10px; align-items: flex-start; justify-content: space-between;
+}
+.notice > span { flex: 1; min-width: 0; }
+.notice-close { flex-shrink: 0; width: 26px; height: 26px; }
+
+/* 错误边界 / WebGL 降级提示：不白屏，列表仍可看（2026-12-10 移动端移植） */
+.error-fallback, .globe-error, .globe-loading {
+  padding: 20px; color: var(--muted); font-size: 13px; line-height: 1.65;
+  display: flex; flex-direction: column; gap: 8px; align-items: flex-start;
+}
+.error-fallback strong, .globe-error strong { color: var(--text); font-size: 14px; }
+.error-fallback-detail { font-size: 11.5px; word-break: break-all; margin: 0; }
+.globe-error, .globe-loading { justify-content: center; height: 100%; }
+.broadcast-paused { font-size: 11.5px; color: var(--muted); font-weight: 400; margin-left: 6px; white-space: normal; }
+
+/* 移动端抽屉遮罩：仅窄屏显示，点空白处关闭抽屉（2026-12-10 移动端移植） */
+.drawer-backdrop { display: none; }
+@media (max-width: 960px) {
+  .drawer-backdrop {
+    display: block; position: fixed; inset: 0; z-index: 62;
+    background: rgba(2, 6, 23, 0.45);
+  }
 }
 .notice-error {
   background: rgba(220, 38, 38, 0.14); border-color: rgba(220, 38, 38, 0.55);
@@ -299,7 +321,13 @@ button { font-family: var(--font); }
 }
 .broadcast-chips {
   display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px;
+  /* 首尾各留 4px 内边距 + 滚动内边距，静止时首尾芯片不再半截
+     （此前左侧只剩“坦 新”、右侧“印度”只露一半）。两侧渐隐提示可滚动。 */
+  padding-inline: 4px;
+  scroll-padding-inline: 4px;
   scrollbar-width: thin;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 4%, #000 92%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0, #000 4%, #000 92%, transparent 100%);
 }
 .chip {
   border: 1px solid var(--glass-border); background: var(--solid-1); color: var(--text);
@@ -401,12 +429,21 @@ button { font-family: var(--font); }
   .brand-meta { display: none; }
   .mobile-only { display: inline-flex; align-items: center; justify-content: center; }
   .sidebar {
-    position: fixed; top: 0; bottom: 0; z-index: 40; width: min(320px, 86vw);
-    transform: translateX(-110%); transition: transform var(--pg-dur-ui) var(--pg-ease-out);
+    position: fixed; top: 0; bottom: 0; z-index: 65; width: min(320px, 86vw);
+    transform: translateX(-110%); transition: transform var(--pg-dur-ui) var(--pg-ease-out), visibility var(--pg-dur-ui);
     border-radius: 0 var(--radius) var(--radius) 0;
+    /* 抽屉 z-index 65：高于顶栏（60），打开时搜索框/图层/收起按钮不再被
+       顶栏卡片盖住；低于站内阅读弹窗（70）。关闭时彻底隐藏且不可点：
+       离屏的抽屉不再遮挡内容，也不再透出“自动播报”等幽灵文字。
+       复测基线（线上站 2026-12-10 19:59-20:02）第 1、2 项。 */
+    visibility: hidden; pointer-events: none;
+    /* 顶部留安全区，避免刘海/状态栏盖住搜索框 */
+    padding-top: env(safe-area-inset-top, 0px);
   }
+  /* 搜索框、图层区在窄屏抽屉里不得被压缩到看不见 */
+  .sidebar-head, .search-box, .layers, .sidebar-foot { flex-shrink: 0; }
   .sidebar.right { right: 0; left: auto; transform: translateX(110%); border-radius: var(--radius) 0 0 var(--radius); }
-  .sidebar.mobile-open { transform: translateX(0); }
+  .sidebar.mobile-open { transform: translateX(0); visibility: visible; pointer-events: auto; }
   .sidebar.collapsed { width: min(320px, 86vw); }
   .stage { min-height: 44vh; }
   .hud-hint { display: none; }
@@ -420,7 +457,22 @@ button { font-family: var(--font); }
     width: 100%; max-height: 86vh; max-height: 86dvh;
     border-radius: var(--radius) var(--radius) 0 0;
   }
-  .broadcast-item { max-width: 92vw; }
+  /* 底部 Top 10 标题：移动端允许换行到两行，不再单行“…”截断前半句 */
+  .broadcast-item {
+    max-width: 92vw; white-space: normal;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow: hidden; line-height: 1.5;
+  }
+  /* 触摸目标不小于 36px；输入框 16px 防止 iOS 聚焦时自动放大 */
+  .icon-btn { width: 36px; height: 36px; }
+  .search-box input { font-size: 16px; }
+  /* Toast 改放顶部，不再盖住底部播报第 3、4 条标题 */
+  .toast { bottom: auto; top: 76px; }
+}
+
+@media (max-width: 640px) {
+  /* 保持 960px 断点的顶部 Toast，不再回到底部盖住播报区 */
+  .toast { bottom: auto; top: 70px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
