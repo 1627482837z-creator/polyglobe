@@ -28,6 +28,8 @@ fetchTextViaProxy,
 invalidateProxyCache,
 resolveProxyConfig,
 } from "./proxyFetch";
+import { decodeEntities } from "./decodeEntities";
+import { checkResponseHeaders } from "./limits";
 
 export type UrlFailureCode =
 | "google-news"
@@ -166,31 +168,6 @@ return new TextDecoder("utf-8").decode(buf);
 }
 }
 
-function decodeEntities(s: string): string {
-return s
-.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-.replace(/&nbsp;|&emsp;|&ensp;/gi, " ")
-.replace(/&amp;/g, "&")
-.replace(/&lt;/g, "<")
-.replace(/&gt;/g, ">")
-.replace(/&quot;/g, '"')
-.replace(/&#39;|&apos;/g, "'")
-.replace(/&#(\d+);/g, (_, n) => {
-try {
-return String.fromCodePoint(Number(n));
-} catch {
-return "";
-}
-})
-.replace(/&#x([0-9a-fA-F]+);/g, (_, n) => {
-try {
-return String.fromCodePoint(parseInt(n, 16));
-} catch {
-return "";
-}
-});
-}
-
 function stripTags(s: string): string {
 return decodeEntities(s.replace(/<[^>]*>/g, " "))
 .replace(/\s+/g, " ")
@@ -307,6 +284,8 @@ Accept:
 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 },
 });
+// R-04：响应头超过 64KB 直接失败
+checkResponseHeaders(res.headers);
 if (res.status >= 300 && res.status < 400) {
 const loc = res.headers.get("location");
 if (!loc) {

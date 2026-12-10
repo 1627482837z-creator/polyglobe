@@ -40,7 +40,55 @@ export const urlResolutions = sqliteTable("url_resolutions", {
   resolvedAt: integer("resolved_at").notNull(),
 });
 
+/**
+ * 热点发现历史（2026-12-10 加）：每次刷新成功写快照时，把该频道 items
+ * 逐条写入（只保留最近 48 小时，刷新时剪枝）。topics_json 存该标题命中
+ * 的关键词数组（词典词 + 引号短语），供 /api/hot-topics 按 3 小时 vs
+ * 前 21 小时算突发分数。无历史表之前只有最新一份快照，算不出“突然变热”。
+ */
+export const snapshotHistory = sqliteTable("snapshot_history", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  channelId: text("channel_id").notNull(),
+  url: text("url").notNull(),
+  title: text("title").notNull(),
+  source: text("source").notNull().default(""),
+  topicsJson: text("topics_json").notNull().default("[]"),
+  /** 该条新闻的发布时间（毫秒）；算不出时用写快照的时间。 */
+  publishedAt: integer("published_at").notNull(),
+  /** 观测时间 = 写快照的 fetchedAt（毫秒），突发窗口按它算。 */
+  createdAt: integer("created_at").notNull(),
+});
+
+/**
+ * 浏览事件（2026-12-10 加）：用户点开单篇新闻时记一次。只存 channel_id /
+ * url / title / topics_json（命中主题类别数组）/ created_at，不存 IP、
+ * 不登录、不存任何用户标识。同一 URL 5 分钟内重复点只记一次。
+ * 只保留最近 48 小时，刷新时剪枝。
+ */
+export const viewEvents = sqliteTable("view_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  channelId: text("channel_id").notNull(),
+  url: text("url").notNull(),
+  title: text("title").notNull(),
+  topicsJson: text("topics_json").notNull().default("[]"),
+  createdAt: integer("created_at").notNull(),
+});
+
+/** 正文翻译缓存，(article_key, lang) 复合主键；translated_json 为译文段落 JSON 数组。 */
+export const articleTranslations = sqliteTable(
+  "article_translations",
+  {
+    articleKey: text("article_key").notNull(),
+    lang: text("lang").notNull(),
+    translatedJson: text("translated_json").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.articleKey, t.lang] })],
+);
+
 export type NewsItem = {
+  /** 稳定 id：归一化后的原文/跳转 URL */
+  id?: string;
   rank: number;
   title: string;
   url: string;
@@ -48,7 +96,7 @@ export type NewsItem = {
   publishedAt: string;
   /**
    * 真实原文 URL（直连源条目才有；Google News 条目没有，url 仍是 CBMi 跳转链接）。
-   * 站内阅读优先用 originalUrl，绝不拿 Google News 链接当原文。
+   * 站内阅读优先用 canonicalUrl，其次 originalUrl，绝不拿 Google News 链接当原文。
    */
   originalUrl?: string;
   /** 同站 canonical（解析成功时才有） */
@@ -59,4 +107,7 @@ export type NewsItem = {
   urlStatus?: "direct" | "google-news-unresolvable" | "resolved" | "failed";
   /** 是否可在站内读到正文（直连源为 true） */
   readable?: boolean;
+  /** 每篇文章独立的阅读状态（与 readable 同义的显式字段） */
+  readerStatus?: "readable" | "google-news-unresolvable" | "unknown";
+  articleReadable?: boolean;
 };

@@ -8,6 +8,7 @@
     "dev": "CLIENT_DEV_URL=http://localhost:5173 bun --watch server/src/index.ts",
     "dev:client": "vite --config client/vite.config.ts",
     "build": "vite build --config client/vite.config.ts",
+    "test": "bun test server/src",
     "start": "bun server/src/index.ts"
   },
   "dependencies": {

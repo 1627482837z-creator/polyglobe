@@ -32,6 +32,7 @@
  * urlSource 标明来源，urlStatus='direct'。Google News 原有条目不动，
  * 其 urlStatus='google-news-unresolvable'。
  */
+import { decodeEntities } from "./decodeEntities";
 import { fetchText, parseRssItems } from "./rss";
 import type { NewsItem } from "./schema";
 
@@ -53,20 +54,6 @@ export type DirectItem = NewsItem & {
 
 const MAX_PER_SOURCE = 5;
 const MAX_SUPPLEMENT_PER_CHANNEL = 12;
-
-function decodeEntities(s: string): string {
-  return s
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) =>
-      String.fromCodePoint(parseInt(n, 16)),
-    );
-}
 
 function cleanTitle(t: string): string {
   return decodeEntities(t).replace(/\s+/g, " ").trim();
@@ -100,6 +87,9 @@ function toDirectItem(
     urlSource,
     urlStatus: "direct",
     readable: true,
+    id: abs,
+    readerStatus: "readable",
+    articleReadable: true,
   };
 }
 

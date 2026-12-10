@@ -2,12 +2,48 @@ import { eq } from "drizzle-orm";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { CHANNELS, CHANNEL_MAP } from "./channels";
+import { CHANNELS, CHANNEL_MAP, type ChannelDef } from "./channels";
 import { db } from "./db";
 import { fetchDirectSupplements } from "./directSources";
+import { fetchGdeltTop10 } from "./gdelt";
+import { pruneHotData, recordSnapshotHistory } from "./hot";
 import { fetchChannelTop10, normalizeUrl } from "./rss";
 import { channelSnapshots, translations, type NewsItem } from "./schema";
 import { itemKey } from "./translate";
+
+/** R-02：单次刷新总超时预算 120 秒（服务端 idleTimeout 也是 120 秒）。 */
+export const REFRESH_BUDGET_MS = 110_000;
+
+/**
+ * NEW 标记只给全球新闻（2026-12-10 用户定的）：
+ * 只有 id === "global" 的频道才算新内容，其他 33 个国家频道
+ * 不产生、不保留、不返回 NEW。computeNewUrls 本身不变，
+ * 只在调用处和返回处设门，避免旧库里的 NEW 残留继续显示。
+ */
+export const NEW_ONLY_CHANNEL_ID = "global";
+export function isNewMarkedChannel(channelId: string): boolean {
+  return channelId === NEW_ONLY_CHANNEL_ID;
+}
+
+/** R-02：刷新互斥锁——进行中的刷新以同一 Promise 复用，并发调用不再另起一次。 */
+let refreshInFlight: Promise<{
+  updated: string[];
+  failed: { id: string; error: string }[];
+  version: string;
+  fetchedAt: string;
+}> | null = null;
+let refreshStartedAt = 0;
+
+/** R-12：当前是否有刷新在进行（供 getGlobeData 返回 refreshing）。 */
+export function isRefreshing(): boolean {
+  return refreshInFlight !== null;
+}
+
+export function refreshState(): { refreshing: boolean; startedAt: number } {
+  return { refreshing: refreshInFlight !== null, startedAt: refreshStartedAt };
+}
+
+export type ChannelSource = "google-news" | "gdelt";
 
 export type ChannelPayload = {
   id: string;
@@ -23,6 +59,9 @@ export type ChannelPayload = {
   newUrls: string[];
   /** 未读新内容条数。 */
   newCount: number;
+  /** 本频道头条来源：google-news=主源，gdelt=备用源。无数据库列、不做迁移，
+   *  由 items 前 10 条（主列表，直连补充在后）第一条的 urlSource 派生。 */
+  source: ChannelSource;
   items: NewsItem[];
 };
 
@@ -32,6 +71,10 @@ export type GlobeData =
       version: string;
       asOf: string;
       hasData: boolean;
+      /** R-12：是否有刷新正在进行（前端据此显示“刷新中”，不把 0 条当成空库）。 */
+      refreshing: boolean;
+      /** R-12：库里是否已有快照。false = 还没有任何数据，前端显示骨架而非 0 条。 */
+      pending: boolean;
       channels: ChannelPayload[];
     }
   | { unchanged: true; version: string };
@@ -53,6 +96,12 @@ function parseNewUrls(raw: unknown): string[] {
   }
 }
 
+/** 频道来源派生：items[0] 的 urlSource 是 gdelt 即备用源，否则一律算主源
+ *（无快照、旧快照、直连补充在后都不影响第一条的判断）。 */
+export function deriveChannelSource(items: NewsItem[]): ChannelSource {
+  return items[0]?.urlSource === "gdelt" ? "gdelt" : "google-news";
+}
+
 /** 读库拼装当前快照。hasNew 以未读新内容集合为准（单点事实来源）。 */
 export async function getGlobeData(since?: string): Promise<GlobeData> {
   const rows = await db.select().from(channelSnapshots);
@@ -67,7 +116,8 @@ export async function getGlobeData(since?: string): Promise<GlobeData> {
     const items: NewsItem[] = row
       ? (JSON.parse(row.itemsJson) as NewsItem[])
       : [];
-    const newUrls = row ? parseNewUrls(row.newUrlsJson) : [];
+    // NEW 只给全球新闻：非 global 频道即使库里还存着旧 newUrls，也一律返回空
+    const newUrls = ch.id === NEW_ONLY_CHANNEL_ID && row ? parseNewUrls(row.newUrlsJson) : [];
     return {
       id: ch.id,
       name: ch.name,
@@ -80,6 +130,7 @@ export async function getGlobeData(since?: string): Promise<GlobeData> {
       hasNew: newUrls.length > 0,
       newUrls,
       newCount: newUrls.length,
+      source: deriveChannelSource(items),
       items,
     };
   });
@@ -88,8 +139,37 @@ export async function getGlobeData(since?: string): Promise<GlobeData> {
     version,
     asOf: version,
     hasData: rows.length > 0,
+    refreshing: isRefreshing(),
+    pending: rows.length === 0,
     channels,
   };
+}
+
+/**
+ * 未读新内容集合的纯计算（导出供单元测试）：
+ * 粘住未读（上次未读且仍在当前 Top 10 里的继续保留）+ 本次新出现
+ * （旧快照里没有的归一化链接；首次拉取 oldRow 为空时不标 NEW），
+ * 按当前 Top 10 顺序排列并去重。
+ */
+export function computeNewUrls(
+  prevUnread: string[],
+  oldItems: NewsItem[],
+  items: NewsItem[],
+  hasOldSnapshot: boolean,
+): string[] {
+  const oldNorm = new Set(oldItems.map((i) => normalizeUrl(i.url)));
+  const currentNorm = items.map((it) => normalizeUrl(it.url));
+  const currentSet = new Set(currentNorm);
+  const kept = prevUnread.filter((u) => currentSet.has(u));
+  // 本次新出现：旧快照里没有的归一化链接（首次拉取时 hasOldSnapshot 为
+  // false，不标 NEW）
+  const fresh = hasOldSnapshot
+    ? currentNorm.filter((u) => !oldNorm.has(u))
+    : [];
+  const wanted = new Set([...kept, ...fresh]);
+  return currentNorm.filter(
+    (u, i) => wanted.has(u) && currentNorm.indexOf(u) === i,
+  );
 }
 
 /**
@@ -98,14 +178,106 @@ export async function getGlobeData(since?: string): Promise<GlobeData> {
  * 只有用户读了（markChannelRead）才清空，再刷新也不会悄悄抹掉。
  * 首次拉取（库中无旧快照）的频道新内容集合为空，避免全新安装时全部标 NEW。
  * 单个频道失败不影响其他频道，失败 id 记入 failed，不编造数据。
+ *
+ * R-02：互斥锁——已有刷新在进行时，后来的调用直接复用同一 Promise
+ * （返回结果带 `shared: true`），不再另起一次刷新；单次总预算 110 秒，
+ * 超预算未开始的频道记 failed，不无限拖下去。
  */
 export async function refreshNews(): Promise<{
   updated: string[];
   failed: { id: string; error: string }[];
   version: string;
   fetchedAt: string;
+  shared: boolean;
 }> {
-  const fetchedAt = Date.now();
+  if (refreshInFlight) {
+    const r = await refreshInFlight;
+    return { ...r, shared: true };
+  }
+  refreshStartedAt = Date.now();
+  const run = refreshNewsInner(refreshStartedAt);
+  refreshInFlight = run;
+  try {
+    const r = await run;
+    return { ...r, shared: false };
+  } finally {
+    refreshInFlight = null;
+  }
+}
+
+export type ChannelFetchDeps = {
+  /** 主源（默认 fetchChannelTop10）；测试可注入 mock 模拟主源失败。 */
+  fetchPrimary?: (ch: ChannelDef) => Promise<NewsItem[]>;
+  /** 备用源（默认 fetchGdeltTop10）；测试可注入 mock。 */
+  fetchBackup?: (ch: ChannelDef) => Promise<NewsItem[]>;
+};
+
+/**
+ * “一个主来源 + 一个备用来源”的单频道拉取（refreshNewsInner 的唯一拉取入口，
+ * 导出供单元测试用 mock 验证 failover，生产代码不为此硬造失败）：
+ * 先调主源 Google News RSS；只有主源抛错（其内部 3 次重试已用完）或
+ * 返回 0 条有效新闻时，才走备用 GDELT。备用成功（>=1 条）才替换；
+ * 备用也失败/0 条、或刷新总预算已用完还没轮到备用时抛错，调用方记 failed、
+ * 保留旧快照，绝不编造数据。平时主源正常时绝不调备用。
+ */
+export async function fetchChannelItemsWithFallback(
+  ch: ChannelDef,
+  deadlineMs: number,
+  deps: ChannelFetchDeps = {},
+): Promise<{ items: NewsItem[]; source: ChannelSource }> {
+  const fetchPrimary = deps.fetchPrimary ?? fetchChannelTop10;
+  const fetchBackup = deps.fetchBackup ?? fetchGdeltTop10;
+  let primaryError = "";
+  let primaryItems: NewsItem[] | null = null;
+  try {
+    primaryItems = await fetchPrimary(ch);
+    if (primaryItems.length === 0) primaryError = "feed 返回 0 条有效新闻";
+  } catch (err) {
+    primaryError = (err as Error).message;
+  }
+  if (primaryItems && primaryItems.length > 0) {
+    // Google News 条目：url 是 CBMi 加密跳转链接，解不出原文，明确标记；
+    // 站内阅读绝不拿它当原文（见 resolveUrl.ts）。每篇独立维护阅读状态。
+    return {
+      items: primaryItems.map((it) => ({
+        ...it,
+        id: normalizeUrl(it.url),
+        urlSource: "google-news",
+        urlStatus: "google-news-unresolvable" as const,
+        readable: false,
+        readerStatus: "google-news-unresolvable" as const,
+        articleReadable: false,
+      })),
+      source: "google-news",
+    };
+  }
+  if (Date.now() > deadlineMs) {
+    throw new Error(
+      `主源失败（${primaryError || "0 条"}），刷新预算已用完，跳过备用`,
+    );
+  }
+  let gdItems: NewsItem[];
+  try {
+    gdItems = await fetchBackup(ch);
+  } catch (err) {
+    throw new Error(
+      `主源失败（${primaryError || "0 条"}），备用 GDELT 失败：${(err as Error).message}`,
+    );
+  }
+  if (gdItems.length === 0) {
+    throw new Error(`主源失败（${primaryError || "0 条"}），备用 GDELT 返回 0 条`);
+  }
+  return { items: gdItems, source: "gdelt" };
+}
+
+async function refreshNewsInner(startedAt: number): Promise<{
+  updated: string[];
+  failed: { id: string; error: string }[];
+  version: string;
+  fetchedAt: string;
+}> {
+  const fetchedAt = startedAt;
+  const deadline = startedAt + REFRESH_BUDGET_MS;
   const updated: string[] = [];
   const failed: { id: string; error: string }[] = [];
 
@@ -113,24 +285,23 @@ export async function refreshNews(): Promise<{
   const queue = [...CHANNELS];
   const workers = Array.from({ length: 6 }, async () => {
     while (queue.length > 0) {
+      // R-02：超预算就不再开新频道，已开的等它自己超时/完成
+      if (Date.now() > deadline) {
+        const rest = queue.splice(0);
+        for (const ch of rest) {
+          failed.push({ id: ch.id, error: "刷新超时预算（110 秒）已用完，本次跳过" });
+        }
+        return;
+      }
       const ch = queue.shift()!;
       try {
-        const gnItems = await fetchChannelTop10(ch);
-        if (gnItems.length === 0) {
-          failed.push({ id: ch.id, error: "feed 返回 0 条有效新闻" });
-          continue;
-        }
-        // Google News 条目：url 是 CBMi 加密跳转链接，解不出原文，明确标记；
-        // 站内阅读绝不拿它当原文（见 resolveUrl.ts）。
-        const items: NewsItem[] = gnItems.map((it) => ({
-          ...it,
-          urlSource: "google-news",
-          urlStatus: "google-news-unresolvable" as const,
-          readable: false,
-        }));
+        // 主备切换：主源正常时只用主源；主源失败（抛错/0 条）时才走 GDELT 备用。
+        // 备用也失败时这里抛错，记入 failed、保留旧快照。
+        const { items } = await fetchChannelItemsWithFallback(ch, deadline);
         // 直连源补充：媒体官方渠道直接给真实原文 URL，追加到频道末尾
         // （不做标题合并替换——实测精确标题匹配率 0/26，选稿窗口不同）。
         // 单个源失败不影响频道；补充条目按原文 URL / 标题去重，总数封顶。
+        // 主源、备用源都走同一套补充逻辑。
         try {
           const supplements = await fetchDirectSupplements(ch.id);
           const normTitle = (t: string) =>
@@ -158,21 +329,12 @@ export async function refreshNews(): Promise<{
         const oldItems: NewsItem[] = oldRow
           ? (JSON.parse(oldRow.itemsJson) as NewsItem[])
           : [];
-        const oldNorm = new Set(oldItems.map((i) => normalizeUrl(i.url)));
-        const currentNorm = items.map((it) => normalizeUrl(it.url));
-        const currentSet = new Set(currentNorm);
         // 粘住未读：上次未读且仍在当前 Top 10 里的，继续保留
+        // NEW 只给全球新闻：非 global 频道不计算、不写入 newUrls
         const prevUnread = oldRow ? parseNewUrls(oldRow.newUrlsJson) : [];
-        const kept = prevUnread.filter((u) => currentSet.has(u));
-        // 本次新出现：旧快照里没有的归一化链接（首次拉取时 oldRow 为空，不标 NEW）
-        const fresh = oldRow
-          ? currentNorm.filter((u) => !oldNorm.has(u))
+        const newUrls = isNewMarkedChannel(ch.id)
+          ? computeNewUrls(prevUnread, oldItems, items, Boolean(oldRow))
           : [];
-        // 按当前 Top 10 顺序排列并去重
-        const wanted = new Set([...kept, ...fresh]);
-        const newUrls = currentNorm.filter(
-          (u, i) => wanted.has(u) && currentNorm.indexOf(u) === i,
-        );
         const hasNew = newUrls.length > 0 ? 1 : 0;
         await db
           .insert(channelSnapshots)
@@ -192,6 +354,13 @@ export async function refreshNews(): Promise<{
               newUrlsJson: JSON.stringify(newUrls),
             },
           });
+        // 热点发现 A 路：写快照成功后，把该频道 items 逐条记入历史
+        // （无关键词的不记；历史写入失败不影响本频道已更新，记日志即可）。
+        try {
+          await recordSnapshotHistory(db, ch.id, items, fetchedAt);
+        } catch (err) {
+          console.warn(`[news] ${ch.id} 热点历史写入失败（不影响快照）：${(err as Error).message}`);
+        }
         updated.push(ch.id);
       } catch (err) {
         failed.push({ id: ch.id, error: (err as Error).message });
@@ -199,6 +368,13 @@ export async function refreshNews(): Promise<{
     }
   });
   await Promise.all(workers);
+
+  // 热点发现剪枝：删 48 小时前的历史与浏览事件，别让库无限涨。
+  try {
+    await pruneHotData(db, Date.now());
+  } catch (err) {
+    console.warn("[news] 热点数据剪枝失败：", (err as Error).message);
+  }
 
   // 剪枝：删除已不在任何快照中的标题对应的翻译缓存
   try {
@@ -228,14 +404,37 @@ export async function refreshNews(): Promise<{
   };
 }
 
-/** 阅读后清除某频道的 NEW 标记与未读新内容集合（服务端持久化）。 */
-export async function markChannelRead(channelId: string): Promise<boolean> {
-  if (!CHANNEL_MAP[channelId]) return false;
+/**
+ * 阅读后清除某频道的 NEW 标记与未读新内容集合（服务端持久化）。
+ * R-07：按实际影响行数返回——频道 id 未知时 known=false；已知频道但
+ * 尚无快照行时 updated=0（不是“未知频道”，调用方据此返回 200 而非 404）。
+ */
+export async function markChannelRead(
+  channelId: string,
+): Promise<{ known: boolean; updated: number }> {
+  if (!CHANNEL_MAP[channelId]) return { known: false, updated: 0 };
+  // 先查行：无快照行时 updated=0；只有该行确实有未读新内容（newUrls
+  // 非空）时这次清除才算 updated=1——重复读同一频道第二次应返回 0，
+  // 而不是行存在就永远返回 1。
+  const rows = await db
+    .select({
+      id: channelSnapshots.channelId,
+      newUrlsJson: channelSnapshots.newUrlsJson,
+    })
+    .from(channelSnapshots)
+    .where(eq(channelSnapshots.channelId, channelId));
+  if (rows.length === 0) return { known: true, updated: 0 };
+  let unread = 0;
+  try {
+    unread = (JSON.parse(rows[0].newUrlsJson ?? "[]") as unknown[]).length;
+  } catch {
+    unread = 0;
+  }
   await db
     .update(channelSnapshots)
     .set({ hasNew: 0, newUrlsJson: "[]" })
     .where(eq(channelSnapshots.channelId, channelId));
-  return true;
+  return { known: true, updated: unread > 0 ? 1 : 0 };
 }
 
 export async function hasAnySnapshot(): Promise<boolean> {

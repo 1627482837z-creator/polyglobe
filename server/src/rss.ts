@@ -1,5 +1,7 @@
 import type { ChannelDef } from "./channels";
 import type { NewsItem } from "./schema";
+import { decodeEntities } from "./decodeEntities";
+import { readBodyCapped } from "./limits";
 import {
   ProxyTunnelError,
   describeProxy,
@@ -76,20 +78,6 @@ export function normalizeUrl(raw: string): string {
   return `https://${host}${path}${qs ? `?${qs}` : ""}`;
 }
 
-function decodeEntities(s: string): string {
-  return s
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) =>
-      String.fromCodePoint(parseInt(n, 16)),
-    );
-}
-
 function pickTag(block: string, tag: string): string | null {
   const m = block.match(
     new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, "i"),
@@ -131,6 +119,7 @@ function parseRss(xml: string): NewsItem[] {
  * 才回退直连（代理没开的机器上回退几乎不花时间，因为连代理是立即拒绝的）。
  * 隧道已建但目标拉取失败时不回退直连——直连大概率同样不通。
  * 隧道失败会清空代理缓存，下次拉取重新识别端口（代理软件可能刚打开/刚换端口）。
+ * R-04：响应体 2MB / 响应头 64KB 上限。
  */
 export async function fetchText(url: string): Promise<string> {
   const proxy = await resolveProxyConfig();
@@ -160,7 +149,9 @@ export async function fetchText(url: string): Promise<string> {
       },
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.text();
+    // R-04：流式限长读，不用无上限的 res.text()
+    const buf = await readBodyCapped(res, "RSS 响应体");
+    return buf.toString("utf8");
   } finally {
     clearTimeout(timer);
   }

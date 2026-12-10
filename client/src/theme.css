@@ -17,9 +17,10 @@ html[data-theme="dark"] {
   --bg-grad-1: #0b1030;
   --bg-grad-2: #131b3d;
   --text: #e2e8f0;
-  --muted: #94a3b8;
+  --muted: #b0bdd0;
   --faint: #cbd5e1;
   --accent: #38bdf8;
+  --accent-text: #7dd3fc;
   --accent-2: #a78bfa;
   --glass-bg: rgba(15, 23, 42, 0.55);
   --glass-border: rgba(148, 163, 184, 0.25);
@@ -39,6 +40,7 @@ html[data-theme="light"] {
   --muted: #475569;
   --faint: #334155;
   --accent: #0284c7;
+  --accent-text: #0369a1;
   --accent-2: #7c3aed;
   --glass-bg: rgba(255, 255, 255, 0.62);
   --glass-border: rgba(15, 23, 42, 0.12);
@@ -101,7 +103,7 @@ button { font-family: var(--font); }
 
 /* ---------- 顶栏 ---------- */
 .topbar {
-  position: relative; z-index: 60; /* 高于详情卡遮罩（50）：卡片开着时顶栏的语言下拉框仍可点 */
+  position: relative; z-index: 60; /* 低于详情卡遮罩（80，见详情卡一节）：遮罩必须盖住顶栏才能点空白处关闭；卡片开着时顶栏语言下拉框暂不可点 */
   display: flex; align-items: center; gap: 12px;
   margin: 10px 12px 0; padding: 10px 14px;
   border-radius: var(--radius);
@@ -177,12 +179,15 @@ button { font-family: var(--font); }
 .globe-error, .globe-loading { justify-content: center; height: 100%; }
 .broadcast-paused { font-size: 11.5px; color: var(--muted); font-weight: 400; margin-left: 6px; white-space: normal; }
 
-/* 移动端抽屉遮罩：仅窄屏显示，点空白处关闭抽屉（2026-12-10 移动端移植） */
+/* 移动端抽屉遮罩：仅窄屏显示，点空白处关闭抽屉（2026-12-10 移动端移植合入）。
+   本地渲染为 <button>（可键盘操作），故保留 border/padding/cursor 复位；
+   z-index 62 高于顶栏（60）、低于侧栏抽屉（65）与详情卡遮罩（80）。 */
 .drawer-backdrop { display: none; }
 @media (max-width: 960px) {
   .drawer-backdrop {
     display: block; position: fixed; inset: 0; z-index: 62;
     background: rgba(2, 6, 23, 0.45);
+    border: none; padding: 0; cursor: pointer;
   }
 }
 .notice-error {
@@ -256,17 +261,17 @@ button { font-family: var(--font); }
 .channel-count { font-size: 11px; color: var(--muted); }
 
 .badge-new {
-  background: #dc2626; color: #fff; font-size: 10px; font-weight: 700;
+  background: #b91c1c; color: #fff; font-size: 10px; font-weight: 700;
   padding: 1px 5px; border-radius: 4px; letter-spacing: 0.5px;
 }
 /* 详情卡里逐条新头条旁边的“新”标记 */
 .badge-item-new {
-  background: #dc2626; color: #fff; font-size: 11px; font-weight: 700;
+  background: #b91c1c; color: #fff; font-size: 11px; font-weight: 700;
   padding: 1px 6px; border-radius: 4px; letter-spacing: 0.5px;
   white-space: nowrap; flex-shrink: 0;
 }
 .dot-new {
-  background: #dc2626; color: #fff; font-size: 10px; font-weight: 700;
+  background: #b91c1c; color: #fff; font-size: 10px; font-weight: 700;
   padding: 0 4px; border-radius: 4px; margin-left: 4px;
 }
 
@@ -291,28 +296,65 @@ button { font-family: var(--font); }
   display: flex; gap: 6px; align-items: center; flex-wrap: wrap; max-width: calc(100% - 24px);
 }
 .hud-hint { color: var(--muted); font-size: 12px; }
+/* 地球四色图例（P1-5）：● 选中 ● 有新头条 ● 频道 ● ISS */
+.hud-legend { display: flex; gap: 10px; align-items: center; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+.hud-legend .lg-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.lg-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+.lg-sel { background: #facc15; }
+.lg-new { background: #f0abfc; }
+.lg-plain { background: #7dd3fc; }
+.lg-iss { background: #fb923c; }
 
 /* ---------- 右栏头条流 ---------- */
 .stream { flex: 1; overflow-y: auto; min-height: 0; padding: 6px; }
+/* 频道行主按钮：语义化 button（P0-1），内层“查看头条”是第二个独立按钮，
+   不嵌套。主按钮占满行宽，点它只选中不打开详情卡。 */
+.channel-row-main {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px;
+  background: none; border: none; color: inherit; font: inherit; text-align: left;
+  cursor: pointer; padding: 0;
+}
 .stream-item {
   display: flex; gap: 10px; padding: 10px; border-radius: var(--radius-sm);
   cursor: pointer; background: var(--solid-1); margin-bottom: 6px;
-  border: 1px solid transparent;
+  border: 1px solid transparent; width: 100%; font: inherit; color: inherit;
+  text-align: left;
   transition: background-color var(--pg-dur-micro) var(--pg-ease-out),
     border-color var(--pg-dur-micro) var(--pg-ease-out),
     transform var(--pg-dur-micro) var(--pg-ease-out),
     box-shadow var(--pg-dur-micro) var(--pg-ease-out);
   will-change: transform;
 }
+.stream-body { display: block; flex: 1; min-width: 0; }
+.stream-title { display: block; font-size: 13.5px; line-height: 1.45; }
+.stream-meta { display: block; font-size: 11.5px; color: var(--muted); margin-top: 4px; }
 .stream-item:hover { border-color: var(--glass-border); background: var(--hover); transform: translateY(-1px); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12); }
 .stream-item:active { transform: translateY(0) scale(0.99); }
 .stream-rank {
-  font-weight: 800; color: var(--accent); font-size: 15px; min-width: 18px; text-align: center;
+  font-weight: 800; color: var(--accent-text); font-size: 15px; min-width: 18px; text-align: center;
 }
 .stream-title { font-size: 13.5px; line-height: 1.45; }
 .stream-meta { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
 
 .empty { padding: 16px; color: var(--muted); font-size: 13px; text-align: center; }
+
+/* ---------- 热点发现（右栏全球头条流下方） ---------- */
+.hot-topics { border-top: 1px solid var(--glass-border); padding: 10px 6px 6px; }
+.hot-head { display: flex; justify-content: space-between; align-items: baseline; padding: 0 6px 8px; font-weight: 700; font-size: 13.5px; }
+.hot-hint { font-weight: 400; font-size: 11px; color: var(--muted); }
+.hot-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.hot-item {
+  display: flex; flex-wrap: wrap; gap: 2px 8px; width: 100%; text-align: left;
+  padding: 8px 10px; border-radius: var(--radius-sm); cursor: pointer;
+  background: var(--solid-1); border: 1px solid transparent;
+  font: inherit; color: inherit;
+}
+.hot-item:hover { border-color: var(--glass-border); background: var(--hover); }
+.hot-keyword { font-weight: 800; font-size: 13.5px; }
+.hot-score { font-size: 12px; font-weight: 700; color: #dc2626; }
+.hot-title { flex-basis: 100%; font-size: 12.5px; line-height: 1.45; }
+.hot-reason { flex-basis: 100%; font-size: 11.5px; color: var(--muted); }
+.hot-meta { flex-basis: 100%; font-size: 11px; color: var(--muted); }
 
 /* ---------- 播报区 ---------- */
 .broadcast {
@@ -339,9 +381,9 @@ button { font-family: var(--font); }
 }
 .chip:hover { background: var(--hover); transform: translateY(-1px); }
 .chip:active { transform: translateY(0) scale(0.96); }
-.chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
-.chip.active .dot-new { background: #fff; color: #dc2626; }
-.chip.danger { color: #f87171; }
+.chip.active { background: #0369a1; color: #fff; border-color: #0369a1; }
+.chip.active .dot-new { background: #fff; color: #b91c1c; }
+.chip.danger { color: #fca5a5; }
 .broadcast-list { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .broadcast-title { font-weight: 700; font-size: 14px; white-space: nowrap; }
 .broadcast-item {
@@ -352,9 +394,13 @@ button { font-family: var(--font); }
 }
 .broadcast-item:hover { color: var(--accent); text-decoration: underline; }
 
-/* ---------- 详情卡 ---------- */
+/* ---------- 详情卡 ----------
+   移动端卡死修复（2026-12-10）：遮罩 z-index 提到 80，高于顶栏（60），
+   否则顶栏盖住遮罩、可点条带只剩约 27px，点“空白处”关不掉卡片。
+   代价：详情卡开着时顶栏的语言下拉框点不到了——先关卡片再换语言，
+   换“能退出”优先于“开着卡片换语言”。 */
 .modal-backdrop {
-  position: fixed; inset: 0; z-index: 50;
+  position: fixed; inset: 0; z-index: 80;
   background: rgba(2, 6, 23, 0.55);
   display: flex; align-items: center; justify-content: center; padding: 20px;
 }
@@ -367,8 +413,10 @@ button { font-family: var(--font); }
   padding: 16px 18px 10px; border-bottom: 1px solid var(--glass-border);
 }
 .detail-head h2 { margin: 0; font-size: 19px; }
-.detail-sub { font-size: 12px; color: var(--accent); font-weight: 700; }
+.detail-sub { font-size: 12px; color: var(--accent-text); font-weight: 700; }
 .detail-meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
+/* 详情卡头 meta 在玻璃上发虚：给它一层实底，避免半透明玻璃后的亮色透过来冲淡文字 */
+.detail-head { background: var(--solid-1); }
 .detail-list { list-style: none; margin: 0; padding: 8px 10px 14px; overflow-y: auto; }
 .detail-list li a,
 .detail-list li .detail-link {
@@ -385,23 +433,50 @@ button { font-family: var(--font); }
     transform var(--pg-dur-micro) var(--pg-ease-out);
 }
 .detail-list li .detail-link:active { transform: translateX(2px) scale(0.99); }
-.detail-rank { font-weight: 800; color: var(--accent); min-width: 20px; text-align: center; }
+.detail-rank { font-weight: 800; color: var(--accent-text); min-width: 20px; text-align: center; }
 .detail-title { flex: 1; font-size: 14px; line-height: 1.5; }
 .detail-source { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
 
 /* ---------- 站内阅读弹窗 ---------- */
-.modal-backdrop-top { z-index: 70; }
+.modal-backdrop-top { z-index: 90; }
 .reader-card {
   width: min(720px, 100%); max-height: min(86vh, 86dvh);
   border-radius: var(--radius); display: flex; flex-direction: column; overflow: hidden;
+  /* 阅读正文在玻璃上：液态玻璃按背后明暗自动切 data-glass-tone，弹窗正对
+     深色地球中心时判 dark、文字变白，但弹窗大半背景是浅色页面，白字糊成
+     一片（2026-12-10 浏览器实拍发现）。正文区改实底、文字色强制跟主题，
+     不再让玻璃色调决定可读性。 */
+  background: var(--solid-1); color: var(--text);
 }
-.reader-body { padding: 14px 20px 18px; overflow-y: auto; font-size: 15px; line-height: 1.8; }
+.reader-card[data-glass-tone="dark"],
+.reader-card[data-glass-tone="light"] { color: var(--text); }
+/* 正文区实底：玻璃引擎就绪后会把宿主背景强制 transparent（glass-layer
+   内嵌样式 [data-glass-host][data-glass-ready]），卡片级 background 写了
+   也白写；正文是普通流子元素，自己的实底盖在画布（zIndex -1）之上，
+   深色文字在实底上对比度才稳定，不随地球转动忽明忽暗。 */
+.reader-body { padding: 14px 20px 18px; overflow-y: auto; font-size: 15px; line-height: 1.8; background: var(--solid-1); }
 .reader-body p { margin: 0 0 14px; }
+/* 阅读弹窗正文翻译条（2026-12-10 翻译收窄新增）：只翻当前这一篇，点开默认原文 */
+.reader-translate-bar { display: flex; align-items: center; gap: 10px; padding: 10px 20px 0; background: var(--solid-1); }
+.reader-translate-hint { font-size: 12px; color: var(--muted); }
 .reader-img { width: 100%; max-height: 320px; object-fit: cover; border-radius: 10px; margin-bottom: 14px; }
+.detail-sort { display: flex; gap: 6px; margin-top: 8px; }
+.detail-sort .chip { padding: 3px 9px; font-size: 12px; }
+/* Google News 条目的“外链”标记：灰色，不伪装成可读 */
+.badge-external {
+  font-size: 10px; font-weight: 700; color: var(--muted);
+  background: transparent; border: 1px solid var(--glass-border);
+  border-radius: 999px; padding: 1px 6px; white-space: nowrap;
+}
+/* “可读”徽章：浅色 #067647 在绿底上 4.90:1（旧 #0a7d4d 只有 4.46:1，未达 AA） */
 .badge-readable {
-  font-size: 10px; font-weight: 700; color: #0a7d4d; background: rgba(16, 185, 129, 0.16);
+  font-size: 10px; font-weight: 700; color: #067647; background: rgba(16, 185, 129, 0.16);
   border: 1px solid rgba(16, 185, 129, 0.4); border-radius: 999px; padding: 1px 6px;
   white-space: nowrap;
+}
+/* 深色下 #0a7d4d 只有 3.45:1，改用浅绿字 */
+html[data-theme="dark"] .badge-readable {
+  color: #6ee7b7; background: rgba(16, 185, 129, 0.22);
 }
 .reader-foot { font-size: 12px; color: var(--muted); border-top: 1px solid var(--glass-border); padding-top: 10px; }
 .reader-foot a { color: var(--accent); }
@@ -410,7 +485,7 @@ button { font-family: var(--font); }
 .reader-actions .btn { text-decoration: none; }
 
 .toast {
-  position: fixed; left: 50%; bottom: 90px; transform: translateX(-50%); z-index: 60;
+  position: fixed; left: 50%; bottom: 90px; transform: translateX(-50%); z-index: 100;
   background: var(--solid-2); border: 1px solid var(--glass-border); color: var(--text);
   padding: 10px 16px; border-radius: 999px; font-size: 13px; box-shadow: var(--shadow);
   max-width: calc(100vw - 32px);
@@ -424,9 +499,19 @@ button { font-family: var(--font); }
 /* ---------- 响应式 ---------- */
 @media (max-width: 960px) {
   .main { padding: 8px; gap: 8px; }
-  .topbar { margin: 8px 8px 0; }
+  .topbar { margin: 8px 8px 0; flex-wrap: wrap; gap: 8px; }
+  /* 顶栏折叠（P1-4）：品牌行独占一行，操作行横向滚动不折成多行；
+     统计信息不消失，改成 11px 单行，更新时间移到第二行可省则省 */
+  .brand { flex: 1 1 100%; }
+  .brand-title { font-size: 16px; }
+  .brand-meta { display: block; font-size: 11px; }
+  .brand-asof { display: none; }
+  .topbar-actions { flex-wrap: nowrap; overflow-x: auto; width: 100%; padding-bottom: 2px; scrollbar-width: none; }
+  .topbar-actions::-webkit-scrollbar { display: none; }
+  .iss-chip { font-size: 11px; padding: 5px 8px; }
+  .icon-btn { width: 36px; height: 36px; min-width: 36px; }
+  .mobile-btn-label { font-size: 12px; margin-left: 2px; }
   .broadcast { margin: 0 8px 8px; }
-  .brand-meta { display: none; }
   .mobile-only { display: inline-flex; align-items: center; justify-content: center; }
   .sidebar {
     position: fixed; top: 0; bottom: 0; z-index: 65; width: min(320px, 86vw);
@@ -447,14 +532,17 @@ button { font-family: var(--font); }
   .sidebar.collapsed { width: min(320px, 86vw); }
   .stage { min-height: 44vh; }
   .hud-hint { display: none; }
-  .hud { font-size: 12px; padding: 6px 10px; }
+  /* HUD 移到舞台顶部（P1-4）：原来贴底会被播报区遮住一半 */
+  .hud { font-size: 12px; padding: 6px 10px; top: 12px; bottom: auto; }
+  .hud-legend { font-size: 11px; gap: 8px; }
   .modal-backdrop { align-items: flex-end; padding: 0; }
   .detail-card {
-    width: 100%; max-height: 86vh; max-height: 86dvh;
+    /* 移动端卡死修复：86dvh → 80dvh，卡片顶往下让 6dvh，给遮罩留出可点条带 */
+    width: 100%; max-height: 80vh; max-height: 80dvh;
     border-radius: var(--radius) var(--radius) 0 0;
   }
   .reader-card {
-    width: 100%; max-height: 86vh; max-height: 86dvh;
+    width: 100%; max-height: 80vh; max-height: 80dvh;
     border-radius: var(--radius) var(--radius) 0 0;
   }
   /* 底部 Top 10 标题：移动端允许换行到两行，不再单行“…”截断前半句 */
@@ -473,6 +561,16 @@ button { font-family: var(--font); }
 @media (max-width: 640px) {
   /* 保持 960px 断点的顶部 Toast，不再回到底部盖住播报区 */
   .toast { bottom: auto; top: 70px; }
+}
+
+/* 详情卡 / 阅读弹窗底部关闭区（移动端卡死修复）：显眼的全宽关闭按钮兜底 */
+.detail-foot {
+  padding: 10px 14px 14px; border-top: 1px solid var(--glass-border);
+  background: var(--solid-1);
+}
+.detail-close-btn {
+  width: 100%; padding: 12px; font-size: 15px; font-weight: 700;
+  border-radius: 10px; cursor: pointer;
 }
 
 @media (prefers-reduced-motion: reduce) {

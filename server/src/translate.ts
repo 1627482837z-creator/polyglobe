@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { db } from "./db";
-import { translations } from "./schema";
+import { normalizeUrl } from "./rss";
+import { articleTranslations, translations } from "./schema";
 
 /**
  * 翻译提供方抽象。
@@ -374,4 +375,163 @@ export async function translateTitles(
       (order.get(`${b.channelId}|${b.url}`) ?? 0),
   );
   return { results, provider: prov, warning };
+}
+
+/** 正文翻译缓存键：归一化 URL 的 SHA-256 前 24 位（去追踪参数后稳定）。 */
+export function articleKey(url: string): string {
+  return createHash("sha256").update(normalizeUrl(url)).digest("hex").slice(0, 24);
+}
+
+/**
+ * 把正文段落切成适合免费翻译接口的小块（默认 ≤400 字符，MyMemory 匿名
+ * 限长 500 字符，留余量）：长段按句号/分号等断句累积，超长单句硬切。
+ * 返回 chunks 与每块所属段落下标；重组时同段落的块直接拼接即为原文。
+ */
+export function splitIntoChunks(
+  paragraphs: string[],
+  maxLen = 400,
+): { chunks: string[]; paraOfChunk: number[] } {
+  const chunks: string[] = [];
+  const paraOfChunk: number[] = [];
+  for (let pi = 0; pi < paragraphs.length; pi++) {
+    const para = paragraphs[pi];
+    if (!para) continue;
+    if (para.length <= maxLen) {
+      chunks.push(para);
+      paraOfChunk.push(pi);
+      continue;
+    }
+    const sentences = para.split(/(?<=[。！？；.!?])\s*/).filter(Boolean);
+    let cur = "";
+    const flush = () => {
+      if (cur) {
+        chunks.push(cur);
+        paraOfChunk.push(pi);
+        cur = "";
+      }
+    };
+    for (const s of sentences) {
+      if (s.length > maxLen) {
+        flush();
+        for (let i = 0; i < s.length; i += maxLen) {
+          chunks.push(s.slice(i, i + maxLen));
+          paraOfChunk.push(pi);
+        }
+        continue;
+      }
+      if (cur.length + s.length > maxLen) flush();
+      cur += s;
+    }
+    flush();
+  }
+  return { chunks, paraOfChunk };
+}
+
+export type TranslateArticleResult = {
+  translated: string[];
+  fromCache: boolean;
+  ok: boolean;
+  provider: string;
+  warning?: string;
+};
+
+/**
+ * 翻译一篇文章的正文（只在阅读弹窗里用户点了“翻译正文”才调）。
+ * 流程：校验语言 → 同语言直接回原文 → 查 article_translations 缓存 →
+ * 未命中按句切块走提供方（LLM 一次批量，MyMemory 逐块并发 4）→ 任意一块
+ * 失败整篇回原文（ok=false，不缓存）；成功才写缓存。
+ * 不走 translations 标题缓存表：正文译文不参与刷新剪枝。
+ */
+export async function translateArticle(
+  url: string,
+  paragraphs: string[],
+  targetLang: string,
+  sourceLang = "en",
+): Promise<TranslateArticleResult> {
+  if (!isSupportedLang(targetLang)) {
+    throw new UnsupportedLanguageError(targetLang);
+  }
+  if (sameLang(sourceLang, targetLang)) {
+    return { translated: paragraphs, fromCache: false, ok: true, provider: "none" };
+  }
+  const key = articleKey(url);
+  const now = Date.now();
+  const rows = await db
+    .select()
+    .from(articleTranslations)
+    .where(
+      and(
+        eq(articleTranslations.articleKey, key),
+        eq(articleTranslations.lang, targetLang),
+      ),
+    );
+  if (rows[0]) {
+    try {
+      const parsed = JSON.parse(rows[0].translatedJson) as unknown;
+      if (
+        Array.isArray(parsed) &&
+        parsed.length === paragraphs.length &&
+        parsed.every((x) => typeof x === "string")
+      ) {
+        return {
+          translated: parsed as string[],
+          fromCache: true,
+          ok: true,
+          provider: "cache",
+        };
+      }
+    } catch {
+      /* 缓存损坏当作未命中，重新翻译后覆盖 */
+    }
+  }
+
+  const { chunks, paraOfChunk } = splitIntoChunks(paragraphs);
+  if (chunks.length === 0) {
+    return { translated: paragraphs, fromCache: false, ok: true, provider: "none" };
+  }
+  const prov = provider();
+  let translatedChunks: string[] | null = null;
+  if (prov === "llm") {
+    translatedChunks = await translateBatchViaLlm(chunks, sourceLang, targetLang);
+  } else if (prov === "mymemory") {
+    const out: (string | null)[] = new Array(chunks.length).fill(null);
+    let next = 0;
+    const workers = Array.from({ length: Math.min(4, chunks.length) }, async () => {
+      while (next < chunks.length) {
+        const i = next++;
+        out[i] = await translateViaMyMemory(chunks[i], sourceLang, targetLang).catch(
+          () => null,
+        );
+      }
+    });
+    await Promise.all(workers);
+    translatedChunks = out.every((x) => x !== null) ? (out as string[]) : null;
+  }
+  if (
+    !translatedChunks ||
+    translatedChunks.some((t) => !t.trim() || isTranslationErrorText(t))
+  ) {
+    return {
+      translated: paragraphs,
+      fromCache: false,
+      ok: false,
+      provider: prov,
+      warning: "正文翻译失败（免费额度不足或服务不可用），已显示原文",
+    };
+  }
+  const translated = paragraphs.map((_, pi) =>
+    translatedChunks
+      .filter((_, ci) => paraOfChunk[ci] === pi)
+      .join(""),
+  );
+  await db
+    .insert(articleTranslations)
+    .values({
+      articleKey: key,
+      lang: targetLang,
+      translatedJson: JSON.stringify(translated),
+      createdAt: now,
+    })
+    .onConflictDoNothing();
+  return { translated, fromCache: false, ok: true, provider: prov };
 }

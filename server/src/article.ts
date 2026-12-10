@@ -18,6 +18,7 @@
 import { Readability } from "@mozilla/readability";
 import { parseHTML } from "linkedom";
 import { db } from "./db";
+import { decodeEntities } from "./decodeEntities";
 import { normalizeUrl } from "./rss";
 import {
   resolveArticleUrl,
@@ -122,31 +123,6 @@ async function recordResolution(
   }
 }
 
-function decodeEntities(s: string): string {
-  return s
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-    .replace(/&nbsp;|&emsp;|&ensp;/gi, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, n) => {
-      try {
-        return String.fromCodePoint(Number(n));
-      } catch {
-        return "";
-      }
-    })
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, n) => {
-      try {
-        return String.fromCodePoint(parseInt(n, 16));
-      } catch {
-        return "";
-      }
-    });
-}
-
 function stripTags(s: string): string {
   return decodeEntities(s.replace(/<[^>]*>/g, " "))
     .replace(/\s+/g, " ")
@@ -156,13 +132,25 @@ function stripTags(s: string): string {
 const JUNK_RE =
   /^(订阅|注册|登录|关注我们|分享到|版权所有|免责声明|相关推荐|推荐阅读|点击查看|广告)/;
 
+/** 样板文字（页眉/页脚/来源行/标题复读）：正文比较前必须先去掉，
+ * 否则 Readability 只剩 150 字页脚也能“赢”过真正的短正文
+ *（2026-12-10 央视普京文实测：3 句正文约 170 字，正则阈值 200 未达，
+ *  Readability 的标题+来源+热线+备案号 150 字反而胜出）。 */
+function isBoilerplate(t: string, title = ""): boolean {
+  if (t.length < 20) return true;
+  if (JUNK_RE.test(t)) return true;
+  if (/版权所有|京ICP备|备案号|©|Copyright/i.test(t)) return true;
+  if (/^来源：/.test(t)) return true;
+  if (/^正在阅读：/.test(t)) return true;
+  if (title && t === title) return true;
+  return false;
+}
+
 function cleanParagraphs(raw: string[]): string[] {
   const out: string[] = [];
   for (const p of raw) {
     const t = stripTags(p);
-    if (t.length < 20) continue;
-    if (JUNK_RE.test(t)) continue;
-    if (/版权所有|京ICP备|备案号|©|Copyright/i.test(t)) continue;
+    if (isBoilerplate(t)) continue;
     if (out[out.length - 1] === t) continue;
     out.push(t.slice(0, 2000));
     if (out.length >= 60) break;
@@ -205,7 +193,10 @@ export function extractArticleRegex(
   title = title.replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim() || fallbackTitle;
 
   let paragraphs = paragraphsFrom(pickRegion(html));
-  if (paragraphs.length >= 2 && paragraphs.join("").length >= 200) {
+  // 短正文（如央视 3 句约 170 字）也要接受：阈值 200 会把它漏掉，
+  // 然后 Readability 的页脚反而胜出。段落已过 cleanParagraphs 过滤，
+  // 120 字 + ≥2 段即为真实短文。
+  if (paragraphs.length >= 2 && paragraphs.join("").length >= 120) {
     return { title, paragraphs };
   }
 
@@ -324,7 +315,12 @@ function extractContent(
         .map((x) => x.replace(/\s+/g, " ").trim())
         .filter((x) => x.length >= 20);
       if (paras.length < 2) paras = splitSentences(parsed.textContent);
-      rParas = paras.slice(0, 60).map((x) => x.slice(0, 2000));
+      // Readability 常把标题/来源/页脚也当正文：先去样板，再比较字数，
+      // 否则 150 字页脚会赢过真正的短正文（见 isBoilerplate）。
+      rParas = paras
+        .filter((x) => !isBoilerplate(x, fallbackTitle))
+        .slice(0, 60)
+        .map((x) => x.slice(0, 2000));
       rTitle = (parsed.title || "").replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim();
       rImages = extractImages(parsed.content ?? "", finalUrl);
     }

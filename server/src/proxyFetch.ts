@@ -22,6 +22,7 @@
  */
 import net from "node:net";
 import tls from "node:tls";
+import { checkRawHeadSize, MAX_BODY_BYTES, ResponseTooLargeError } from "./limits";
 
 export type ProxyConfig = {
   host: string;
@@ -213,11 +214,20 @@ function readHead(
       let buf = Buffer.alloc(0);
       const onData = (chunk: Buffer) => {
         buf = Buffer.concat([buf, chunk]);
+        // R-04：响应头超过 64KB 直接失败，不无限攒下去
+        if (buf.length > 64 * 1024) {
+          sock.removeListener("data", onData);
+          reject(new ResponseTooLargeError("响应头"));
+          sock.destroy();
+          return;
+        }
         const idx = buf.indexOf("\r\n\r\n");
         if (idx === -1) return;
         sock.removeListener("data", onData);
+        const head = buf.subarray(0, idx).toString("latin1");
+        checkRawHeadSize(head);
         resolve({
-          head: buf.subarray(0, idx).toString("latin1"),
+          head,
           leftover: Buffer.from(buf.subarray(idx + 4)),
         });
       };
@@ -275,6 +285,7 @@ function decodeChunked(body: Buffer): string {
  * 隧道建不起来抛 ProxyTunnelError（调用方可回退直连）；
  * 隧道已建但目标拉取失败直接抛错（直连大概率同样不通，不再浪费一次超时）。
  * 3xx 最多跟随 3 次；总耗时受 timeoutMs 约束，超时抛 `The operation was aborted`。
+ * R-04：响应体超过 2MB 直接失败。
  */
 export async function fetchTextViaProxy(
   targetUrl: string,
@@ -406,7 +417,17 @@ export async function fetchTextViaProxy(
         throw new Error(`HTTP ${status}`);
       }
       const bodyBuf = raw.subarray(sep + 4);
-      if (chunked) return decodeChunked(bodyBuf);
+      // R-04：响应体超过 2MB 直接失败（chunked 解码前先按原始长度判断）
+      if (bodyBuf.length > MAX_BODY_BYTES) {
+        throw new ResponseTooLargeError("响应体");
+      }
+      if (chunked) {
+        const decoded = decodeChunked(bodyBuf);
+        if (Buffer.byteLength(decoded, "utf8") > MAX_BODY_BYTES) {
+          throw new ResponseTooLargeError("响应体");
+        }
+        return decoded;
+      }
       if (contentLength !== null) {
         return bodyBuf.subarray(0, contentLength).toString("utf8");
       }

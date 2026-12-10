@@ -1,4 +1,6 @@
 export type NewsItem = {
+  /** 稳定 id：归一化后的原文/跳转 URL */
+  id?: string;
   rank: number;
   title: string;
   url: string;
@@ -9,7 +11,11 @@ export type NewsItem = {
   canonicalUrl?: string;
   urlSource?: string;
   urlStatus?: "direct" | "google-news-unresolvable" | "resolved" | "failed";
+  /** 是否可在站内读到正文（直连源为 true） */
   readable?: boolean;
+  /** 每篇文章独立的阅读状态（与 readable 同义的显式字段，供前端直接判断） */
+  readerStatus?: "readable" | "google-news-unresolvable" | "unknown";
+  articleReadable?: boolean;
 };
 
 export type Channel = {
@@ -26,6 +32,8 @@ export type Channel = {
   newUrls: string[];
   /** 未读新内容条数。 */
   newCount: number;
+  /** 本频道头条来源：google-news=主源，gdelt=备用源（服务端从 items[0] 派生）。 */
+  source: "google-news" | "gdelt";
   items: NewsItem[];
 };
 
@@ -84,9 +92,54 @@ export type GlobeData =
       version: string;
       asOf: string;
       hasData: boolean;
+      /** R-12：是否有刷新正在进行 */
+      refreshing: boolean;
+      /** R-12：库里是否已有快照；false = 还没有任何数据，前端显示骨架而非 0 条 */
+      pending: boolean;
       channels: Channel[];
     }
   | { unchanged: true; version: string };
+
+/** 热点发现：关键词级聚合，突发分数 = 近期 3 小时均速 / 基线 21 小时均速。
+ *  reason 与 reasonKind 由服务端按真实计数生成，前端原样展示、不自己编。 */
+export type HotTopic = {
+  keyword: string;
+  topics: string[];
+  topic: string;
+  score: number;
+  recentCount: number;
+  baselineCount: number;
+  channelCount: number;
+  channelNames: string[];
+  viewCount: number;
+  representativeTitle: string;
+  representativeUrl: string;
+  channelId: string;
+  reason: string;
+  reasonKind: "views" | "coverage" | "warming";
+};
+
+export async function fetchHotTopics(): Promise<HotTopic[]> {
+  const data = await toJson<{ topics: HotTopic[] }>(
+    await fetch("/api/hot-topics"),
+  );
+  return Array.isArray(data.topics) ? data.topics : [];
+}
+
+/**
+ * 浏览上报（fire-and-forget）：点开单篇新闻时记一次，同一 URL 5 分钟内
+ * 重复点服务端只记一次；上报失败不阻塞阅读、不弹错。
+ * 上报粒度：点单篇标题/阅读时记；只打开频道详情（openDetail）不记。
+ */
+export function trackView(item: { url: string; title: string }, channelId: string): void {
+  fetch("/api/track-view", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ channelId, url: item.url, title: item.title }),
+  }).catch(() => {
+    /* 上报失败不阻塞阅读 */
+  });
+}
 
 export type IssPosition =
   | {
@@ -98,7 +151,7 @@ export type IssPosition =
       timestamp: string;
       tleAgeMs: number;
     }
-  | { available: false; reason: string };
+  | { available: false; reason: string; tleAgeMs?: number };
 
 export type TranslateResultItem = {
   channelId: string;
@@ -129,6 +182,8 @@ export async function refreshNews(): Promise<{
   failed: { id: string; error: string }[];
   version: string;
   fetchedAt: string;
+  /** R-02：true = 本次复用了另一路正在进行的刷新，未另起一次 */
+  shared?: boolean;
 }> {
   const res = await fetch("/api/refresh-news", { method: "POST" });
   return toJson(res);
@@ -155,6 +210,27 @@ export async function translateTitles(
   return toJson(res);
 }
 
+/** 翻译一篇文章的正文（阅读弹窗里用户点了“翻译正文”才调，一次只翻当前这一篇）。 */
+export async function translateArticle(
+  url: string,
+  paragraphs: string[],
+  targetLang: string,
+  sourceLang?: string,
+): Promise<{
+  translated: string[];
+  fromCache: boolean;
+  ok: boolean;
+  provider: string;
+  warning?: string;
+}> {
+  const res = await fetch("/api/translate-article", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url, paragraphs, targetLang, sourceLang }),
+  });
+  return toJson(res);
+}
+
 export type Article = {
   url: string;
   finalUrl: string;
@@ -168,9 +244,18 @@ export type Article = {
 };
 
 export async function fetchArticle(
-  item: { url: string; originalUrl?: string; title: string; source: string },
+  item: { url: string; originalUrl?: string; canonicalUrl?: string; title: string; source: string },
 ): Promise<Article> {
-  const readUrl = item.originalUrl ?? item.url;
+  // 优先用已验证的 canonicalUrl，其次 originalUrl；Google News 中转链接
+  // 永远不作为原文 URL 传给接口——没有真实 URL 时直接本地失败，不发请求。
+  const readUrl = readUrlForItem(item);
+  if (!readUrl) {
+    const err = new Error(
+      "这篇来自 Google News 中转链接，原站地址解不出来，无法在站内阅读",
+    ) as Error & { code?: string };
+    err.code = "google-news";
+    throw err;
+  }
   const q = new URLSearchParams({
     url: readUrl,
     title: item.title,
@@ -186,6 +271,49 @@ export async function fetchArticle(
     throw err;
   }
   return data as Article;
+}
+
+/**
+ * 每篇文章的站内阅读 URL（统一入口，服务端与前端共用同一规则）：
+ * 已验证的 canonicalUrl 优先，其次直连 originalUrl；Google News
+ * 中转链接（news.google.com）永远返回 null，绝不伪装成原文。
+ */
+export function readUrlForItem(item: {
+  url: string;
+  originalUrl?: string;
+  canonicalUrl?: string;
+}): string | null {
+  for (const candidate of [item.canonicalUrl, item.originalUrl]) {
+    if (!candidate) continue;
+    try {
+      const u = new URL(candidate);
+      if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+      if (u.hostname.toLowerCase().includes("news.google.com")) continue;
+      return candidate;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+/** 每篇文章独立的阅读状态：readable=可站内读；google-news=无真实 URL；unknown=其他 */
+export function getReaderStatus(item: {
+  url: string;
+  originalUrl?: string;
+  canonicalUrl?: string;
+  readable?: boolean;
+  urlSource?: string;
+  readerStatus?: "readable" | "google-news-unresolvable" | "unknown";
+}): "readable" | "google-news-unresolvable" | "unknown" {
+  if (item.readerStatus) return item.readerStatus;
+  if (readUrlForItem(item)) return "readable";
+  if (
+    item.urlSource === "google-news" ||
+    item.url.includes("news.google.com")
+  )
+    return "google-news-unresolvable";
+  return "unknown";
 }
 
 export async function fetchIssPosition(): Promise<IssPosition> {

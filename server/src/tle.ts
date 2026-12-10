@@ -1,6 +1,7 @@
 import * as satellite from "satellite.js";
 import { eq } from "drizzle-orm";
 import { db } from "./db";
+import { readBodyCapped } from "./limits";
 import { tleCache } from "./schema";
 
 const TLE_SOURCES = [
@@ -10,6 +11,8 @@ const TLE_SOURCES = [
   "https://celestrak.org/NORAD/elements/gp.php?CATNR=25544&FORMAT=JSON",
 ];
 const TLE_MAX_AGE_MS = 6 * 60 * 60 * 1000; // TLE 缓存 6 小时
+/** R-06：TLE 硬过期——超过 24 小时的轨道根数不再用于推算位置。 */
+export const TLE_HARD_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 15_000;
 
 export type IssPosition =
@@ -22,7 +25,7 @@ export type IssPosition =
       timestamp: string;
       tleAgeMs: number;
     }
-  | { available: false; reason: string };
+  | { available: false; reason: string; tleAgeMs?: number };
 
 async function fetchWithTimeout(url: string): Promise<string> {
   const ctrl = new AbortController();
@@ -30,7 +33,9 @@ async function fetchWithTimeout(url: string): Promise<string> {
   try {
     const res = await fetch(url, { signal: ctrl.signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.text();
+    // R-04：TLE 文本很小，同样限长读，不用无上限的 res.text()
+    const buf = await readBodyCapped(res, "TLE 响应体");
+    return buf.toString("utf8");
   } finally {
     clearTimeout(timer);
   }
@@ -63,8 +68,21 @@ function parseTle(text: string): { line1: string; line2: string } | null {
   return l1 && l2 ? { line1: l1, line2: l2 } : null;
 }
 
+/** R-06：刷新去重锁——并发调用复用同一次拉取，不重复打 CelesTrak。 */
+let tleRefreshInFlight: Promise<boolean> | null = null;
+
 /** 尝试更新 TLE 缓存；全部源失败时返回 false（不抛错，不编造轨道数据）。 */
 export async function refreshTleCache(): Promise<boolean> {
+  if (tleRefreshInFlight) return tleRefreshInFlight;
+  tleRefreshInFlight = refreshTleCacheInner();
+  try {
+    return await tleRefreshInFlight;
+  } finally {
+    tleRefreshInFlight = null;
+  }
+}
+
+async function refreshTleCacheInner(): Promise<boolean> {
   for (const src of TLE_SOURCES) {
     try {
       const tle = parseTle(await fetchWithTimeout(src));
@@ -90,7 +108,16 @@ export async function refreshTleCache(): Promise<boolean> {
 export async function getIssPosition(): Promise<IssPosition> {
   const rows = await db.select().from(tleCache).where(eq(tleCache.id, 1));
   let row = rows[0];
-  const stale = !row || Date.now() - row.fetchedAt > TLE_MAX_AGE_MS;
+  const ageMs = row ? Date.now() - row.fetchedAt : Number.POSITIVE_INFINITY;
+  // R-06：缓存超过 24 小时直接拒绝使用，不再拿过期轨道数据推算位置
+  if (row && ageMs > TLE_HARD_MAX_AGE_MS) {
+    return {
+      available: false,
+      reason: `TLE 缓存已超过 24 小时（最后更新于 ${new Date(row.fetchedAt).toISOString()}，约 ${Math.round(ageMs / 3600000)} 小时前），轨道数据已过期，无法推算 ISS 位置；请检查服务器出网后刷新`,
+      tleAgeMs: ageMs,
+    };
+  }
+  const stale = !row || ageMs > TLE_MAX_AGE_MS;
   if (stale) {
     const ok = await refreshTleCache();
     if (ok) {
@@ -106,6 +133,16 @@ export async function getIssPosition(): Promise<IssPosition> {
       available: false,
       reason:
         "TLE 数据源（celestrak.org）当前不可达，且本地无缓存，无法推算 ISS 位置；请检查服务器出网后重试",
+    };
+  }
+  // 刷新失败但缓存未满 24 小时：仍用缓存推算，但调用方能从 tleAgeMs
+  // 看到它有多旧（前端在 ISS 悬浮提示里显示年龄）。
+  const finalAgeMs = Date.now() - row.fetchedAt;
+  if (finalAgeMs > TLE_HARD_MAX_AGE_MS) {
+    return {
+      available: false,
+      reason: `TLE 缓存已超过 24 小时（最后更新于 ${new Date(row.fetchedAt).toISOString()}，约 ${Math.round(finalAgeMs / 3600000)} 小时前），轨道数据已过期，无法推算 ISS 位置；请检查服务器出网后刷新`,
+      tleAgeMs: finalAgeMs,
     };
   }
   try {

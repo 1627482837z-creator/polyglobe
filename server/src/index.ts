@@ -2,11 +2,14 @@ import cron from "node-cron";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { ArticleError, fetchArticle } from "./article";
+import { CHANNEL_MAP } from "./channels";
+import { db } from "./db";
+import { getHotTopics, recordView } from "./hot";
 import { resolveArticleUrl } from "./resolveUrl";
 import { getGlobeData, loadSeedSnapshot, markChannelRead, refreshNews, hasAnySnapshot } from "./news";
 import { describeProxy, resolveProxyConfig } from "./rss";
 import { getIssPosition, refreshTleCache } from "./tle";
-import { SUPPORTED_LANGS, UnsupportedLanguageError, translateTitles } from "./translate";
+import { SUPPORTED_LANGS, UnsupportedLanguageError, translateArticle, translateTitles } from "./translate";
 import { dbFileExists, runMigrations } from "./db";
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -90,9 +93,10 @@ const server = Bun.serve({
       if (pathname === "/api/mark-channel-read" && req.method === "POST") {
         const body = (await req.json().catch(() => ({}))) as { channelId?: string };
         if (!body.channelId) return json({ error: "缺少 channelId" }, 400);
-        const ok = await markChannelRead(body.channelId);
-        return ok
-          ? json({ ok: true, channelId: body.channelId })
+        const r = await markChannelRead(body.channelId);
+        // R-07：未知频道 404；已知频道按影响行数返回（无快照行时 updated=0）
+        return r.known
+          ? json({ ok: true, channelId: body.channelId, updated: r.updated })
           : json({ error: `未知频道 ${body.channelId}` }, 404);
       }
       if (pathname === "/api/translate-titles" && req.method === "POST") {
@@ -112,6 +116,46 @@ const server = Bun.serve({
           return json({ error: "单次最多翻译 50 条标题" }, 400);
         try {
           const result = await translateTitles(body.items, body.targetLang);
+          return json(result);
+        } catch (err) {
+          if (err instanceof UnsupportedLanguageError) {
+            return json({ error: err.message, supported: SUPPORTED_LANGS }, 400);
+          }
+          throw err;
+        }
+      }
+      if (pathname === "/api/translate-article" && req.method === "POST") {
+        // 正文翻译（2026-12-10 收窄新增）：只在阅读弹窗里用户点了“翻译正文”
+        // 才调；一次只翻当前这一篇，不自动翻、不批量翻。段落 ≤60 段、总字数
+        // ≤20000（与正文提炼上限一致），超了直接 400。
+        const body = (await req.json().catch(() => ({}))) as {
+          url?: string;
+          paragraphs?: string[];
+          targetLang?: string;
+          sourceLang?: string;
+        };
+        if (!body.url || typeof body.url !== "string")
+          return json({ error: "缺少 url" }, 400);
+        if (!body.targetLang) return json({ error: "缺少 targetLang" }, 400);
+        if (!Array.isArray(body.paragraphs) || body.paragraphs.length === 0)
+          return json({ error: "paragraphs 为空" }, 400);
+        if (body.paragraphs.length > 60)
+          return json({ error: "单次最多翻译 60 段正文" }, 400);
+        const totalChars = body.paragraphs.reduce(
+          (n, p) => n + (typeof p === "string" ? p.length : 0),
+          0,
+        );
+        if (totalChars > 20000)
+          return json({ error: "正文过长（超过 20000 字），不翻译" }, 400);
+        if (body.paragraphs.some((p) => typeof p !== "string"))
+          return json({ error: "paragraphs 须为字符串数组" }, 400);
+        try {
+          const result = await translateArticle(
+            body.url,
+            body.paragraphs,
+            body.targetLang,
+            body.sourceLang ?? "en",
+          );
           return json(result);
         } catch (err) {
           if (err instanceof UnsupportedLanguageError) {
@@ -162,6 +206,42 @@ const server = Bun.serve({
           canonicalUrl: r.canonicalUrl ?? null,
           title: r.title,
         });
+      }
+      // 热点发现：按 3 小时 vs 前 21 小时算突发分数，取前 8 条。
+      // 无数据 / 无突发时返回 []（前端显示“数据积累中”，不编假榜单）。
+      if (pathname === "/api/hot-topics" && req.method === "GET") {
+        const topics = await getHotTopics(db, Date.now());
+        return json({ topics, generatedAt: new Date().toISOString() });
+      }
+      // 浏览上报（热点发现 B 路）：点开单篇新闻时记一次。
+      // 只收 channelId/url/title，不收 IP、不登录、不存用户标识；
+      // 同一 URL 5 分钟内重复点只记一次；标题/URL 超长直接丢弃；
+      // 失败不阻塞阅读（前端 fire-and-forget，不弹错）。
+      if (pathname === "/api/track-view" && req.method === "POST") {
+        const body = (await req.json().catch(() => ({}))) as {
+          channelId?: string;
+          url?: string;
+          title?: string;
+        };
+        if (!body.channelId || !CHANNEL_MAP[body.channelId]) {
+          return json({ error: "未知频道" }, 400);
+        }
+        if (!body.url || typeof body.url !== "string" || body.url.length > 500) {
+          return json({ ok: false, recorded: false, reason: "url 缺失或超长，已丢弃" });
+        }
+        if (typeof body.title !== "string" || body.title.length === 0 || body.title.length > 200) {
+          return json({ ok: false, recorded: false, reason: "title 缺失或超长，已丢弃" });
+        }
+        try {
+          const u = new URL(body.url);
+          if (u.protocol !== "http:" && u.protocol !== "https:") {
+            return json({ ok: false, recorded: false, reason: "非 http(s) 链接，已丢弃" });
+          }
+        } catch {
+          return json({ ok: false, recorded: false, reason: "url 无效，已丢弃" });
+        }
+        const r = await recordView(db, body.channelId, body.url, body.title, Date.now());
+        return json({ ok: true, recorded: r.recorded });
       }
       if (pathname === "/api/iss-position" && req.method === "GET") {
         const pos = await getIssPosition();

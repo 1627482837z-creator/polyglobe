@@ -36,8 +36,22 @@ const channels = rows.map((r) => ({
   items: JSON.parse(r.itemsJson) as unknown[],
 }));
 const total = channels.reduce((n, c) => n + c.items.length, 0);
+const readable = channels.reduce(
+  (n, c) =>
+    n +
+    c.items.filter(
+      (it) => (it as { readable?: boolean }).readable === true,
+    ).length,
+  0,
+);
 if (channels.length === 0 || total === 0) {
   console.error("库里没有快照，先启动服务拉一次新闻再导出");
+  process.exit(1);
+}
+if (readable === 0) {
+  console.error(
+    "快照里 0 篇可读（没有直连源补充文章）：请先确认一次成功刷新（直连源在刷新时追加），再重新导出；不要导出 0 可读的快照",
+  );
   process.exit(1);
 }
 
@@ -50,5 +64,5 @@ await Bun.write(
   ) + "\n",
 );
 console.log(
-  `已导出 ${channels.length} 个频道、${total} 条头条 -> server/seed-snapshot.json`,
+  `已导出 ${channels.length} 个频道、${total} 条头条（其中可读 ${readable} 篇） -> server/seed-snapshot.json`,
 );

@@ -170,6 +170,10 @@ function makeGlobeTexture(): THREE.CanvasTexture {
 
 export default function Globe({ channels, selectedId, focus, layers, iss, rotationSpeed = 1, detailOpen = false, onSelect, onEmptyClick }: GlobeProps) {
   const mountRef = useRef<HTMLDivElement>(null);
+  // R-11：WebGL 初始化失败（无 WebGL2/驱动异常）时，effect 里抛错不会被
+  // 错误边界捕获——改成记 state、在渲染阶段 throw，边界才能兜底显示。
+  const [webglError, setWebglError] = useState<Error | null>(null);
+  if (webglError) throw webglError;
   const stateRef = useRef<{
     renderer: THREE.WebGLRenderer;
     scene: THREE.Scene;
@@ -194,10 +198,6 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
   const propsRef = useRef({ channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, onSelect, onEmptyClick });
   propsRef.current = { channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, onSelect, onEmptyClick };
 
-  // WebGL 不可用（老旧设备 / GPU 被禁）时不抛错整站白屏，改显示可读提示，
-  // 列表、头条、频道切换仍可正常使用（R-11 修复，2026-12-10 移动端移植）。
-  const [glError, setGlError] = useState<string | null>(null);
-
   // ---- 初始化场景（只一次）----
   useEffect(() => {
     const mount = mountRef.current;
@@ -209,8 +209,12 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     } catch (err) {
-      // 无 WebGL / 上下文创建失败：不抛错，改由组件内显示可读提示。
-      setGlError(err instanceof Error ? err.message : "当前浏览器不支持 WebGL");
+      // R-11：无 WebGL 环境时记错、走错误边界兜底，不白屏、不继续初始化
+      setWebglError(
+        err instanceof Error
+          ? err
+          : new Error("WebGL 初始化失败：浏览器不支持 WebGL，无法渲染 3D 地球"),
+      );
       return;
     }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -490,9 +494,9 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         const h = e.baseH * pxPerUnit;
         const isSel = e.channelId !== undefined && e.channelId === selectedId;
         const collides = kept.some(
-          (k) => Math.abs(e.sx - k.x) < (w + k.w) / 2 + 6 && Math.abs(e.sy - k.y) < (h + k.h) / 2 + 4,
+          (k) => Math.abs(e.sx - k.x) < (w + k.w) / 2 + 12 && Math.abs(e.sy - k.y) < (h + k.h) / 2 + 8,
         );
-        if (collides && !isSel) opacity *= 0.15;
+        if (collides && !isSel) opacity *= 0.08;
         else kept.push({ x: e.sx, y: e.sy, w, h });
         (e.s.material as THREE.SpriteMaterial).opacity = opacity;
         e.s.visible = opacity > 0.02;
@@ -560,6 +564,32 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       el.removeEventListener("pointerup", onPointerUp);
       el.removeEventListener("pointercancel", onPointerUp);
       el.removeEventListener("wheel", onWheel);
+      // R-11：卸载时释放全部 Three.js 资源——旧代码只 dispose 了
+      // renderer，场景里的几何体/材质/纹理（地球贴图、星空、光晕、
+      // 标记/标签/弧线）全留在 GPU 内存里；反复挂载会越积越多。
+      scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.geometry) mesh.geometry.dispose();
+        const mats = Array.isArray(mesh.material)
+          ? mesh.material
+          : mesh.material
+            ? [mesh.material]
+            : [];
+        for (const mat of mats) {
+          const m = mat as THREE.MeshBasicMaterial & {
+            map?: THREE.Texture | null;
+          };
+          m.map?.dispose();
+          mat.dispose();
+        }
+        const points = obj as THREE.Points;
+        if (points.isPoints && points.geometry) points.geometry.dispose();
+        const sprite = obj as THREE.Sprite;
+        if (sprite.isSprite) {
+          (sprite.material.map as THREE.Texture | null)?.dispose();
+          sprite.material.dispose();
+        }
+      });
       renderer.dispose();
       mount.removeChild(renderer.domElement);
       stateRef.current = null;
@@ -619,10 +649,15 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         );
         const lp = latLonToVec3(ch.lat, ch.lon, RADIUS * 1.12);
         label.position.copy(lp);
-        // 标签世界尺寸：高约 0.15（相对直径 4 的地球），宽按画布比例换算
+        // 标签世界尺寸：高约 0.15（相对直径 4 的地球），宽按画布比例换算。
+        // 亚洲密集区（纬度 5–55、经度 60–145：哈萨克斯坦/蒙古/伊朗/巴基斯坦/
+        // 沙特/印度/泰国/越南等）标签再小一档（0.12），给碰撞淡出留出空间；
+        // 选中频道不受影响。
+        const inAsiaDense = ch.lat >= 5 && ch.lat <= 55 && ch.lon >= 60 && ch.lon <= 145;
+        const labelH = inAsiaDense && !isSel ? 0.12 : 0.15;
         const aspect = labelTex.image.width / 64;
-        const baseW = 0.15 * aspect;
-        const baseH = 0.15;
+        const baseW = labelH * aspect;
+        const baseH = labelH;
         label.scale.set(baseW, baseH, 1);
         // 逐帧朝向淡出用的数据
         label.userData = { channelId: ch.id, lat: ch.lat, lon: ch.lon, baseW, baseH };
@@ -714,16 +749,6 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     st.targetRot = { x: targetX, y: targetY };
     st.lastInteract = performance.now();
   }, [focus, channels]);
-
-  if (glError) {
-    return (
-      <div className="globe-mount globe-error" role="alert">
-        <strong>3D 地球暂不可用</strong>
-        <p>当前浏览器不支持 WebGL 或 GPU 被禁用，新闻列表、频道和头条仍可正常使用。</p>
-        <p className="error-fallback-detail">{glError}</p>
-      </div>
-    );
-  }
 
   return <div ref={mountRef} className="globe-mount" aria-label="3D 地球" />;
 }
