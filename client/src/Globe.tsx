@@ -48,6 +48,27 @@ function fitDistance(aspect: number): number {
   return Math.max(6, Math.min(MAX_DIST, 5.6 / aspect));
 }
 
+/**
+ * 聚焦时长按起止视角的大圆角距离自适应（2026-12-11 修，替代固定 1200ms）。
+ * 公式：duration = clamp(450 + 2.8 × 角距离(度), 450, 1000) 毫秒。
+ * 定标依据：短途（相邻国家约 15–30°）450–530ms，落在复杂动画 400–700ms
+ * 规范内；跨半球（约 160°）约 900ms；对跖点（180°）约 954ms——
+ * 峰值角速度约 285°/s，与旧 1200ms 转 180° 的峰值 225°/s 同量级，
+ * 不会晕；上限 1000ms 兜底（角距离最大 180°，公式值恒 ≤954ms，
+ * 上限平时不触发）。0°（重复点同一国家）取下限 450ms。
+ */
+export function focusDurationFor(startX: number, startY: number, targetX: number, targetY: number): number {
+  // 经度差用最短路径（调用方已把 targetY 折到 startY ± π 内，此处再包一层防呆）
+  let dLon = targetY - startY;
+  dLon = ((dLon + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+  const dLat = targetX - startX;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(startX) * Math.cos(targetX) * Math.sin(dLon / 2) ** 2;
+  const angleDeg = THREE.MathUtils.radToDeg(2 * Math.asin(Math.min(1, Math.sqrt(a))));
+  return Math.round(Math.min(1000, Math.max(450, 450 + 2.8 * angleDeg)));
+}
+
 function latLonToVec3(lat: number, lon: number, r: number): THREE.Vector3 {
   const phi = THREE.MathUtils.degToRad(lat);
   const theta = THREE.MathUtils.degToRad(lon);
@@ -185,9 +206,14 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     labelGroup: THREE.Group;
     arcGroup: THREE.Group;
     issGroup: THREE.Group;
-    /** 聚焦动画（2000ms easeInOutCubic，可被新聚焦/拖动立即打断） */
+    /** 聚焦动画（easeInOutCubic，可被新聚焦/拖动立即打断；
+        2026-12-11 修：时长按角距离自适应（见 focusDurationFor），不再固定 1200ms——
+        固定值一刀切：相邻国家小角度也要等 1.2 秒，拖沓；跨半球 700ms 内转完又会晕。
+        下限 450ms、上限 1000ms，短途快、长途慢。） */
     focusAnim: {
       startX: number; startY: number; targetX: number; targetY: number; startTime: number;
+      /** 本次聚焦的时长（毫秒），聚焦请求时按起止角距离算好，动画循环只读它 */
+      duration: number;
     } | null;
     dragging: boolean;
     lastPointer: { x: number; y: number };
@@ -198,6 +224,13 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     /** 在此时间戳之前不自动旋转：聚焦完成 / 详情卡关闭后保持 20 秒不动 */
     holdUntil: number;
     prevDetailOpen: boolean;
+    /** prefers-reduced-motion：CSS 的 animation:none 管不到 rAF 动画，
+        自转与弧线脉动必须在这里显式停掉（2026-12-11 修）。 */
+    reducedMotion: boolean;
+    /** 脏标记（2026-12-11 修，空闲停渲）：场景静态时跳过 renderer.render，
+        只在旋转/聚焦/拖动/数据变化/缩放时才渲染，省 GPU 与电量。
+        标记/弧线/ISS 重建、缩放、拖动都会把它置 true。 */
+    dirty: boolean;
     raf: number;
   } | null>(null);
   const propsRef = useRef({ channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, onSelect, onEmptyClick, onHover });
@@ -298,7 +331,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       labelGroup,
       arcGroup,
       issGroup,
-      focusAnim: null as { startX: number; startY: number; targetX: number; targetY: number; startTime: number } | null,
+      focusAnim: null as { startX: number; startY: number; targetX: number; targetY: number; startTime: number; duration: number } | null,
       dragging: false,
       lastPointer: { x: 0, y: 0 },
       moved: 0,
@@ -311,6 +344,10 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
           ? performance.now() + 20000
           : 0,
       prevDetailOpen: false,
+      reducedMotion:
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches,
+      dirty: true, // 首帧必须渲染
       raf: 0,
     };
     stateRef.current = st;
@@ -367,6 +404,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         );
         st.pinchDist = d;
         st.lastInteract = performance.now();
+        st.dirty = true; // 缩放改了相机，下一帧必须渲染
         return;
       }
       if (!st.dragging) return;
@@ -382,6 +420,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       );
       st.lastPointer = { x: e.clientX, y: e.clientY };
       st.lastInteract = performance.now();
+      st.dirty = true; // 拖动改了旋转，下一帧必须渲染
     };
     // 屏幕空间点选：标记点与标签点都参与命中，取屏幕上最近的朝向相机的国家。
     // 比射线检测标记精灵更稳：球边标记不再难点的中，且标签文字本身也可点。
@@ -473,6 +512,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         MAX_DIST,
       );
       st.lastInteract = performance.now();
+      st.dirty = true; // 缩放改了相机，下一帧必须渲染
     };
     el.addEventListener("pointerdown", onPointerDown);
     el.addEventListener("pointermove", onPointerMove);
@@ -491,6 +531,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       // 窄屏时保证圆盘宽度放得下（只拉远、不替用户拉近）
       const fit = fitDistance(w / h);
       if (st.camera.position.z < fit) st.camera.position.z = fit;
+      st.dirty = true; // 尺寸变了，下一帧必须渲染
     };
     window.addEventListener("resize", onResize);
 
@@ -583,12 +624,17 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         st.holdUntil = now + 20000;
       }
       st.prevDetailOpen = p.detailOpen;
-      // 聚焦动画：2000ms easeInOutCubic 定时缓动。
+      // 聚焦动画：easeInOutCubic 定时缓动，时长按角距离自适应
+      // （focusDurationFor，450–1000ms，存在 anim.duration 里）。
       // 可打断：新聚焦以当前插值角度为起点重开（见聚焦 effect），
       // 拖动/点击在 pointerdown 当场取消，松手不续播。
+      // 减速模式下直接跳到终点（t=1），不播旋转。
+      // wasFocusing：本帧开始时正在聚焦——即使本帧内动画刚好播完
+      // （focusAnim 置 null），终点那一帧也必须渲染出来，不能跳过。
+      const wasFocusing = st.focusAnim !== null;
       if (st.focusAnim) {
         const anim = st.focusAnim;
-        const t = Math.min(1, (now - anim.startTime) / 2000);
+        const t = st.reducedMotion ? 1 : Math.min(1, (now - anim.startTime) / anim.duration);
         const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
         st.group.rotation.x = anim.startX + (anim.targetX - anim.startX) * e;
         st.group.rotation.y = anim.startY + (anim.targetY - anim.startY) * e;
@@ -604,8 +650,10 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         }
       } else if (
         // 自动旋转：开关开、未拖动、未聚焦动画、详情卡未打开、
-        // 空闲超 3 秒，且不在聚焦/关卡后的 20 秒保持期内
+        // 空闲超 3 秒，且不在聚焦/关卡后的 20 秒保持期内。
+        // 减速模式下不自转（2026-12-11 修）：CSS 的 animation:none 管不到 rAF。
         p.layers.autoRotate &&
+        !st.reducedMotion &&
         !st.dragging &&
         !p.detailOpen &&
         now - st.lastInteract > 3000 &&
@@ -613,13 +661,28 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       ) {
         st.group.rotation.y += dt * 0.03 * (p.rotationSpeed ?? 1);
       }
-      updateLabelFacing();
-      // 弧线微动
-      st.arcGroup.children.forEach((child, i) => {
-        const mat = (child as THREE.Line).material as THREE.LineBasicMaterial;
-        mat.opacity = 0.25 + 0.15 * Math.sin(performance.now() / 700 + i);
-      });
-      st.renderer.render(st.scene, st.camera);
+      // 空闲停渲（2026-12-11 修）：只有本帧在动（聚焦/拖动/自转）
+      // 或场景变脏（数据重建/缩放/尺寸变化）时才更新标签与弧线并渲染；
+      // 静态时跳过整帧 GPU 工作。时间类状态（holdUntil、聚焦插值）
+      // 在上面每帧照常推进，不受此门控影响。
+      const rotating =
+        !st.focusAnim &&
+        p.layers.autoRotate &&
+        !st.reducedMotion &&
+        !st.dragging &&
+        !p.detailOpen &&
+        now - st.lastInteract > 3000 &&
+        now > st.holdUntil;
+      if (wasFocusing || st.dragging || rotating || st.dirty) {
+        updateLabelFacing();
+        // 弧线微动：减速模式下固定 0.3 不脉动
+        st.arcGroup.children.forEach((child, i) => {
+          const mat = (child as THREE.Line).material as THREE.LineBasicMaterial;
+          mat.opacity = st.reducedMotion ? 0.3 : 0.25 + 0.15 * Math.sin(performance.now() / 700 + i);
+        });
+        st.renderer.render(st.scene, st.camera);
+        st.dirty = false;
+      }
     };
     animate();
 
@@ -671,6 +734,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
   useEffect(() => {
     const st = stateRef.current;
     if (!st) return;
+    st.dirty = true; // 场景重建，下一帧必须渲染
     const dotTex = makeGlowTexture("#7dd3fc");
     const newTex = makeGlowTexture("#f0abfc");
     const selTex = makeGlowTexture("#facc15");
@@ -744,6 +808,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
   useEffect(() => {
     const st = stateRef.current;
     if (!st) return;
+    st.dirty = true; // 场景重建，下一帧必须渲染
     for (const child of [...st.arcGroup.children]) {
       const line = child as THREE.Line;
       line.geometry.dispose();
@@ -773,6 +838,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
   useEffect(() => {
     const st = stateRef.current;
     if (!st) return;
+    st.dirty = true; // 场景重建，下一帧必须渲染
     for (const child of [...st.issGroup.children]) {
       const sprite = child as THREE.Sprite;
       sprite.material.map?.dispose();
@@ -829,6 +895,9 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       targetX,
       targetY: startY + dy,
       startTime: performance.now(),
+      // 时长按本次角距离自适应：短途 450–600ms、跨半球约 900ms，
+      // 上限 1000ms（见 focusDurationFor）
+      duration: focusDurationFor(startX, startY, targetX, startY + dy),
     };
     st.lastInteract = performance.now();
   }, [focus, channels]);

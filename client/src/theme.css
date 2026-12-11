@@ -128,7 +128,8 @@ button { font-family: var(--font); }
   transition: background-color var(--pg-dur-micro) var(--pg-ease-out),
     transform var(--pg-dur-micro) var(--pg-ease-press),
     box-shadow var(--pg-dur-micro) var(--pg-ease-out);
-  will-change: transform;
+  /* 2026-12-11 修：删常驻 will-change: transform——全站按钮常驻提升图层
+     是图层浪费；transform 过渡本身不需要它，悬停时浏览器自会处理。 */
 }
 .btn:hover { background: var(--hover); transform: translateY(-1px); }
 .btn:active { transform: translateY(0) scale(0.97); }
@@ -200,9 +201,10 @@ button { font-family: var(--font); }
   width: 288px; flex-shrink: 0;
   border-radius: var(--radius);
   display: flex; flex-direction: column; min-height: 0; overflow: hidden;
-  /* 收起/展开：宽度平滑过渡 280ms，不触发布局跳变以外的重排（宽度本身即布局属性，
-     但侧栏收起是用户主动操作，280ms 一次性过渡可接受；抽屉滑入仍走 transform） */
-  transition: width 0.28s var(--pg-ease-in-out);
+  /* 收起/展开：宽度平滑过渡，不触发布局跳变以外的重排（宽度本身即布局属性，
+     但侧栏收起是用户主动操作，一次性过渡可接受；抽屉滑入仍走 transform）。
+     2026-12-11 修：0.28s 硬编码改为动效令牌 --pg-dur-ui（240ms，仍在普通交互 180–280ms 内）。 */
+  transition: width var(--pg-dur-ui) var(--pg-ease-in-out);
 }
 .sidebar.collapsed { width: 44px; }
 .sidebar-head {
@@ -321,7 +323,7 @@ button { font-family: var(--font); }
     border-color var(--pg-dur-micro) var(--pg-ease-out),
     transform var(--pg-dur-micro) var(--pg-ease-out),
     box-shadow var(--pg-dur-micro) var(--pg-ease-out);
-  will-change: transform;
+  /* 2026-12-11 修：删常驻 will-change: transform，理由同 .btn。 */
 }
 .stream-body { display: block; flex: 1; min-width: 0; }
 .stream-title { display: block; font-size: 13.5px; line-height: 1.45; }
@@ -553,7 +555,8 @@ html[data-theme="dark"] .badge-readable {
   display: inline-block; margin-left: 8px; font-size: 11.5px;
   color: var(--muted); font-weight: 400; white-space: nowrap;
 }
-.broadcast-item .title-failed, .broadcast-item .title-pending { margin-left: 6px; }
+/* 2026-12-11 修：删 .broadcast-item 死规则——播报功能已删除，元素不存在，
+   这条规则自 2026-12-11 合入起就是无害残留。 */
 /* 站内阅读标题里的双语对照：原文小字不抢正文标题的层级 */
 .reader-title .title-orig { font-size: 12.5px; margin-top: 4px; }
 

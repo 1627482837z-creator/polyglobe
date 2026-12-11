@@ -8,8 +8,11 @@
 
 /* ---------- 动效令牌 ---------- */
 :root {
-  /* 时长：微交互 120–200ms / 普通组件 180–300ms /
-     页面过渡 250–450ms / 复杂展示 400–700ms */
+  /* 时长（2026-12-11 动效审查定版，贴合任务书规范）：
+     微交互 100–180ms / 普通交互 180–280ms /
+     页面转场 250–450ms / 复杂动画 400–700ms。
+     例外：地球聚焦跨半个地球的长距离旋转用 1200ms（见 Globe.tsx），
+     超出 700ms 是有意的——700ms 内转 180° 会晕；聚焦可随时被拖动打断。 */
   --pg-dur-micro: 150ms;
   --pg-dur-ui: 240ms;
   --pg-dur-page: 420ms;
@@ -89,6 +92,15 @@
   from { opacity: 0; transform: translateY(3px); }
   to { opacity: 1; transform: translateY(0); }
 }
+/* 淡入（抽屉遮罩、悬停卡、提示横幅等轻量元素共用） */
+@keyframes pg-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes pg-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
 /* 旋转 loading：仅用于刷新按钮的 ↻ 图标，刷新进行中才转，停了就停 */
 @keyframes pg-spin {
   to { transform: rotate(360deg); }
@@ -102,6 +114,15 @@
 .pg-modal-out .modal-backdrop { animation: pg-modal-backdrop-out 180ms var(--pg-ease-out) both; }
 .pg-modal-out .detail-card,
 .pg-modal-out .reader-card { animation: pg-modal-card-out 180ms var(--pg-ease-out) both; }
+/* 移动端弹窗是底部抽屉：之前 pg-sheet-in/out 定义了却从没用上，
+   移动端一直用的桌面版卡片上浮（14px + 缩放），与抽屉形态不符。
+   2026-12-11 修：窄屏改走抽屉上滑 48px，桌面版不变。 */
+@media (max-width: 960px) {
+  .pg-modal-in .detail-card,
+  .pg-modal-in .reader-card { animation: pg-sheet-in var(--pg-dur-page) var(--pg-ease-out) both; }
+  .pg-modal-out .detail-card,
+  .pg-modal-out .reader-card { animation: pg-sheet-out 180ms var(--pg-ease-out) both; }
+}
 
 /* 列表逐项显现：只在挂载时跑一次；--i 由 JSX 传入并钳制 ≤10 */
 .pg-reveal {
@@ -120,6 +141,21 @@
 
 /* 错误横幅：挂载时晃动一次 */
 .notice-error { animation: pg-shake 0.3s var(--pg-ease-out) 1; }
+
+/* 提示横幅入场（2026-12-11 修）：之前 .notice 挂载即现、无任何过渡，
+   翻译提示/空快照提示突然顶出页面。只加淡入，不改布局。
+   .notice-error 保留它自己的晃动动画（两者 transform 冲突，不叠加）。 */
+.notice:not(.notice-error) { animation: pg-fade-up var(--pg-dur-ui) var(--pg-ease-out) both; }
+
+/* 桌面悬停迷你对照入场（2026-12-11 修）：之前瞬间出现。
+   只在挂载时淡入一次；悬停移动时同一节点只改 style，不重播。 */
+.hover-card { animation: pg-fade-in 180ms var(--pg-ease-out) both; }
+
+/* 阅读弹窗正文就绪衔接（2026-12-11 修）：骨架屏→正文之前是瞬间切换。
+   正文段落与脚注轻微淡入，与骨架屏消失衔接；翻译切换时节点复用不重播。 */
+.reader-body p, .reader-body .reader-foot, .reader-body .reader-img {
+  animation: pg-fade-in var(--pg-dur-ui) var(--pg-ease-out) both;
+}
 
 /* HUD 内容切换淡入（inline 元素需 inline-block 才能做 transform） */
 .pg-swap { display: inline-block; animation: pg-swap-in var(--pg-dur-ui) var(--pg-ease-out) both; }
@@ -147,6 +183,12 @@
 
 /* 刷新进行中：按钮里的 ↻ 图标转起来 */
 .pg-spinning { display: inline-block; animation: pg-spin 0.9s linear infinite; }
+
+/* 移动端抽屉遮罩淡入淡出（2026-12-11 修）：之前遮罩挂载即现、关闭即卸，
+   与抽屉 240ms 滑入滑出脱节。进入淡入；退出由 App.tsx 的 useDelayedUnmount
+   保留挂载 180ms 播 pg-fade-out 再卸载。 */
+.drawer-backdrop { animation: pg-fade-in var(--pg-dur-ui) var(--pg-ease-out) both; }
+.drawer-backdrop-out { animation: pg-fade-out 180ms var(--pg-ease-out) both; }
 
 /* ---------- prefers-reduced-motion ----------
    theme.css 已有全局 * { transition: none !important; animation: none !important; }

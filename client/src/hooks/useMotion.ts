@@ -50,11 +50,19 @@ export function useCountUp(value: number, duration = 500): number {
  * useDelayedUnmount — 弹窗退出动画：open 变 false 后仍保留挂载
  * exitMs 毫秒，期间 exiting=true（挂 .pg-modal-out 类播出场动画），
  * 到时才真正卸载。open 重新变 true 时取消退出计时。
+ * 2026-12-11 修：prefers-reduced-motion 下 CSS 动画已被全局清掉，
+ * 再等 180ms 只是无动画的空等，exitMs 直接按 0 处理，关闭立即卸载。
  */
 export function useDelayedUnmount(open: boolean, exitMs = 180) {
   const [mounted, setMounted] = useState(open);
   const [exiting, setExiting] = useState(false);
   const timerRef = useRef<number | undefined>(undefined);
+  const reducedRef = useRef<boolean | undefined>(undefined);
+  if (reducedRef.current === undefined && typeof window !== "undefined") {
+    reducedRef.current =
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+  }
+  const effectiveExitMs = reducedRef.current ? 0 : exitMs;
 
   useEffect(() => {
     window.clearTimeout(timerRef.current);
@@ -68,11 +76,11 @@ export function useDelayedUnmount(open: boolean, exitMs = 180) {
     timerRef.current = window.setTimeout(() => {
       setMounted(false);
       setExiting(false);
-    }, exitMs);
+    }, effectiveExitMs);
     return () => window.clearTimeout(timerRef.current);
     // mounted 只读一次意图：关闭时若本就未挂载则不启动退出计时
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, exitMs]);
+  }, [open, effectiveExitMs]);
 
   return { mounted, exiting };
 }

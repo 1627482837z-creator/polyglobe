@@ -176,6 +176,10 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [mobileLeftOpen, setMobileLeftOpen] = useState(false);
   const [mobileRightOpen, setMobileRightOpen] = useState(false);
+  // 抽屉遮罩延迟卸载（2026-12-11 修）：之前遮罩随抽屉状态条件渲染，
+  // 关抽屉瞬间卸载、遮罩突然消失，而抽屉本身滑出要 240ms，视觉脱节。
+  // 保留挂载 180ms 播 pg-fade-out 再卸载，与抽屉滑出对齐。
+  const drawerBackdrop = useDelayedUnmount(mobileLeftOpen || mobileRightOpen, 180);
   // 桌面悬停迷你对照：国家 id + 标记屏幕坐标（Globe 节流上报，移开传 null）
   const [hover, setHover] = useState<{ id: string; x: number; y: number } | null>(null);
   // 打开详情卡/站内阅读时清掉悬停态，关卡后不残留旧位置的悬停卡
@@ -194,10 +198,17 @@ export default function App() {
   useFocusTrap(detailId !== null, detailWrapRef, reader === null, detailModal.mounted);
   useFocusTrap(reader !== null, readerWrapRef, true, readerModal.mounted);
   const toastTimer = useRef<number | undefined>(undefined);
+  // Toast 序号（2026-12-11 修）：连续两次 Toast 共用同一个 DOM 节点时，
+  // 内容换了但 .toast 的进入动画不重播——第二次 Toast 看起来是“突然换字”。
+  // key 随每次 showToast 递增，强制重新挂载、重播进入动画。
+  const toastIdRef = useRef(0);
+  const [toastId, setToastId] = useState(0);
 
   const showToast = useCallback((msg: string, kind: "info" | "success" | "error" = "info") => {
     window.clearTimeout(toastTimer.current);
     setToastLeaving(false);
+    toastIdRef.current += 1;
+    setToastId(toastIdRef.current);
     setToast({ msg, kind });
     toastTimer.current = window.setTimeout(() => {
       setToastLeaving(true);
@@ -989,10 +1000,11 @@ export default function App() {
         </div>
       )}
 
-      {/* 移动端抽屉遮罩：点遮罩关闭任一抽屉；窄屏时 z-index 62，高于顶栏（60）、低于侧栏抽屉（65） */}
-      {(mobileLeftOpen || mobileRightOpen) && (
+      {/* 移动端抽屉遮罩：点遮罩关闭任一抽屉；窄屏时 z-index 62，高于顶栏（60）、低于侧栏抽屉（65）。
+          2026-12-11 修：延迟卸载播淡出（见 drawerBackdrop），不再关闭瞬间消失。 */}
+      {drawerBackdrop.mounted && (
         <button
-          className="drawer-backdrop"
+          className={`drawer-backdrop${drawerBackdrop.exiting ? " drawer-backdrop-out" : ""}`}
           aria-label="关闭抽屉"
           onClick={() => {
             setMobileLeftOpen(false);
@@ -1243,8 +1255,12 @@ export default function App() {
                 <div className="empty">暂无突发热点，数据积累中</div>
               ) : (
                 <ol className="hot-list">
-                  {hotTopics.map((t) => (
-                    <li key={t.keyword}>
+                  {hotTopics.map((t, idx) => (
+                    <li
+                      key={t.keyword}
+                      className="pg-reveal"
+                      style={{ "--i": Math.min(idx, 10) } as CSSProperties}
+                    >
                       <button
                         type="button"
                         className="hot-item"
@@ -1568,6 +1584,7 @@ export default function App() {
 
       {toast && (
         <div
+          key={toastId}
           className={`toast toast-${toast.kind} ${toastLeaving ? "toast-leaving" : ""}`}
           role="status"
           aria-live="polite"

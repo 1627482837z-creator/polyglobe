@@ -245,7 +245,7 @@ describe("正文翻译走标题链（2026-12-11）", () => {
   test("同语言直返原文，不调接口", async () => {
     globalThis.fetch = (() => {
       throw new Error("同语言不应调接口");
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     const r = await translateArticle(uniqUrl(), ["你好世界"], "zh-Hans", "zh-Hans");
     expect(r.ok).toBe(true);
     expect(r.provider).toBe("none");
@@ -259,7 +259,7 @@ describe("正文翻译走标题链（2026-12-11）", () => {
     expect(r1.ok).toBe(true);
     globalThis.fetch = (() => {
       throw new Error("缓存命中不应调接口");
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     const r2 = await translateArticle(url, ["Hello world"], "zh-Hans", "en");
     expect(r2.ok).toBe(true);
     expect(r2.fromCache).toBe(true);
