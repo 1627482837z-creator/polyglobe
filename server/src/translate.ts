@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { db } from "./db";
 import { normalizeUrl } from "./rss";
+import { decodeEntities } from "./decodeEntities";
 import { articleTranslations, translations } from "./schema";
 
 /**
@@ -379,6 +380,9 @@ export async function translateTitles(
     throw new UnsupportedLanguageError(targetLang);
   }
   const now = Date.now();
+  // 输入先清 HTML 实体：&ldquo; 原样送翻译会原样出现在译文里
+  // （2026-12-11 实测），解成 “ 再翻；回原文时也回干净的原文。
+  items = items.map((it) => ({ ...it, title: decodeEntities(it.title) }));
   const results: TranslateResult[] = [];
   const missed: (TranslateItem & { key: string })[] = [];
   for (const item of items) {
@@ -425,7 +429,7 @@ export async function translateTitles(
         url: item.url,
         key,
         title: item.title,
-        translated: rows[0].translatedText,
+        translated: decodeEntities(rows[0].translatedText),
         fromCache: true,
         ok: true,
       });
@@ -438,7 +442,8 @@ export async function translateTitles(
   let remaining = [...missed];
   const attempted: string[] = [];
 
-  async function saveSuccess(item: TranslateItem & { key: string }, translated: string) {
+  async function saveSuccess(item: TranslateItem & { key: string }, rawTranslated: string) {
+    const translated = decodeEntities(rawTranslated);
     results.push({
       channelId: item.channelId,
       url: item.url,
@@ -638,6 +643,7 @@ export async function translateArticle(
   if (!isSupportedLang(targetLang)) {
     throw new UnsupportedLanguageError(targetLang);
   }
+  paragraphs = paragraphs.map((x) => decodeEntities(x));
   if (sameLang(sourceLang, targetLang)) {
     return { translated: paragraphs, fromCache: false, ok: true, provider: "none" };
   }
@@ -707,9 +713,11 @@ export async function translateArticle(
     };
   }
   const translated = paragraphs.map((_, pi) =>
-    translatedChunks
-      .filter((_, ci) => paraOfChunk[ci] === pi)
-      .join(""),
+    decodeEntities(
+      translatedChunks
+        .filter((_, ci) => paraOfChunk[ci] === pi)
+        .join(""),
+    ),
   );
   await db
     .insert(articleTranslations)

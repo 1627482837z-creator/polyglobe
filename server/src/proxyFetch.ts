@@ -23,6 +23,7 @@
 import net from "node:net";
 import tls from "node:tls";
 import { checkRawHeadSize, MAX_BODY_BYTES, ResponseTooLargeError } from "./limits";
+import { decodeBuffer } from "./charset";
 
 export type ProxyConfig = {
   host: string;
@@ -246,12 +247,14 @@ function parseHeaders(head: string): {
   chunked: boolean;
   contentLength: number | null;
   location: string | null;
+  contentType: string | null;
 } {
   const lines = head.split("\r\n");
   const status = Number(lines[0]?.match(/^HTTP\/1\.[01] (\d+)/)?.[1] ?? 0);
   let chunked = false;
   let contentLength: number | null = null;
   let location: string | null = null;
+  let contentType: string | null = null;
   for (const line of lines.slice(1)) {
     const [k, ...rest] = line.split(":");
     const v = rest.join(":").trim();
@@ -259,25 +262,26 @@ function parseHeaders(head: string): {
     if (key === "transfer-encoding" && /chunked/i.test(v)) chunked = true;
     if (key === "content-length") contentLength = Number(v) || null;
     if (key === "location") location = v;
+    if (key === "content-type") contentType = v;
   }
-  return { status, chunked, contentLength, location };
+  return { status, chunked, contentLength, location, contentType };
 }
 
-/** chunked 传输编码解码。 */
-function decodeChunked(body: Buffer): string {
-  let out = "";
-  let rest = body.toString("latin1");
+/** chunked 传输编码解码，返回原始字节（charset 解码在 decodeBuffer 做）。 */
+function decodeChunked(body: Buffer): Buffer {
+  const parts: Buffer[] = [];
+  let rest = body;
   let guard = 0;
   for (;;) {
     const eol = rest.indexOf("\r\n");
     if (eol === -1) break;
-    const size = parseInt(rest.slice(0, eol).trim(), 16);
+    const size = parseInt(rest.subarray(0, eol).toString("latin1").trim(), 16);
     if (!size) break;
-    out += rest.slice(eol + 2, eol + 2 + size);
-    rest = rest.slice(eol + 2 + size + 2);
+    parts.push(Buffer.from(rest.subarray(eol + 2, eol + 2 + size)));
+    rest = rest.subarray(eol + 2 + size + 2);
     if (++guard > 100000) break;
   }
-  return Buffer.from(out, "latin1").toString("utf8");
+  return Buffer.concat(parts);
 }
 
 /**
@@ -406,7 +410,7 @@ export async function fetchTextViaProxy(
       const text = raw.toString("latin1");
       const sep = text.indexOf("\r\n\r\n");
       if (sep === -1) throw new Error("代理返回的响应没有完整响应头");
-      const { status, chunked, contentLength, location } = parseHeaders(
+      const { status, chunked, contentLength, location, contentType } = parseHeaders(
         text.slice(0, sep),
       );
       if (status >= 300 && status < 400 && location && hop < 3) {
@@ -421,17 +425,20 @@ export async function fetchTextViaProxy(
       if (bodyBuf.length > MAX_BODY_BYTES) {
         throw new ResponseTooLargeError("响应体");
       }
+      // charset 解码与直连共用 decodeBuffer（响应头 → meta → UTF-8，
+      // � 异常时试 gb18030/shift_jis/euc-kr）：旧版这里强制 UTF-8，
+      // 走代理看 GBK/Shift_JIS 站必乱码（2026-12-11 修）。
       if (chunked) {
         const decoded = decodeChunked(bodyBuf);
-        if (Buffer.byteLength(decoded, "utf8") > MAX_BODY_BYTES) {
+        if (decoded.length > MAX_BODY_BYTES) {
           throw new ResponseTooLargeError("响应体");
         }
-        return decoded;
+        return decodeBuffer(decoded, contentType);
       }
       if (contentLength !== null) {
-        return bodyBuf.subarray(0, contentLength).toString("utf8");
+        return decodeBuffer(bodyBuf.subarray(0, contentLength), contentType);
       }
-      return bodyBuf.toString("utf8");
+      return decodeBuffer(bodyBuf, contentType);
     } finally {
       secure.destroy();
     }

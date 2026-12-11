@@ -29,6 +29,7 @@ invalidateProxyCache,
 resolveProxyConfig,
 } from "./proxyFetch";
 import { decodeEntities } from "./decodeEntities";
+import { decodeBuffer } from "./charset";
 import { checkResponseHeaders } from "./limits";
 
 export type UrlFailureCode =
@@ -149,24 +150,8 @@ return false;
 }
 }
 
-function detectCharset(buf: Buffer, contentType: string | null): string {
-const fromHeader = contentType?.match(/charset=([\w-]+)/i)?.[1];
-if (fromHeader) return fromHeader.toLowerCase();
-const head = buf.subarray(0, 4096).toString("latin1");
-const fromMeta =
-head.match(/<meta[^>]+charset=["']?([\w-]+)/i)?.[1]??
-head.match(/charset=([\w-]+)/i)?.[1];
-return (fromMeta?? "utf-8").toLowerCase();
-}
-
-function decodeBuffer(buf: Buffer, contentType: string | null): string {
-const charset = detectCharset(buf, contentType);
-try {
-return new TextDecoder(charset as unknown as "utf-8").decode(buf);
-} catch {
-return new TextDecoder("utf-8").decode(buf);
-}
-}
+// charset 解码统一走 ./charset 的 decodeBuffer（与代理路径共用，
+// meta 嗅探 16KB、� 异常时试东亚编码，2026-12-11）。
 
 function stripTags(s: string): string {
 return decodeEntities(s.replace(/<[^>]*>/g, " "))

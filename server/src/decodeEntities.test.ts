@@ -66,3 +66,15 @@ describe("parseRssItems 也走同一入口（标题双重编码）", () => {
     expect(items[0].title).toBe("\u201c突出位置\u201d做好经济工作");
   });
 });
+
+describe("decodeEntities（完整命名实体，2026-12-11 补全）", () => {
+  test("欧洲语言实体 &eacute; &agrave; &szlig; &rarr; 不再残留", () => {
+    expect(decodeEntities("caf&eacute;")).toBe("café");
+    expect(decodeEntities("&agrave; la carte")).toBe("à la carte");
+    expect(decodeEntities("Stra&szlig;e")).toBe("Straße");
+    expect(decodeEntities("A &rarr; B")).toBe("A → B");
+  });
+  test("双重编码的欧洲实体也解干净", () => {
+    expect(decodeEntities("caf&amp;eacute;")).toBe("café");
+  });
+});

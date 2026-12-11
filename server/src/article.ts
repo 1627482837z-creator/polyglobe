@@ -142,20 +142,74 @@ function isBoilerplate(t: string, title = ""): boolean {
   if (/版权所有|京ICP备|备案号|©|Copyright/i.test(t)) return true;
   if (/^来源：/.test(t)) return true;
   if (/^正在阅读：/.test(t)) return true;
+  // BBC 等站的图注/视频样板（2026-12-11 实测混入正文）
+  if (/^(Image source|Image caption|Media caption|To play this video)\b/i.test(t)) return true;
   if (title && t === title) return true;
   return false;
 }
 
-function cleanParagraphs(raw: string[]): string[] {
+/**
+ * JS/CSS 代码段判定（2026-12-11 乱码杂质修复）：央视播放器脚本、
+ * 中新网畅言评论脚本、人民网 CSS 被当正文段落。必须多特征组合
+ * 判断，单个关键词不误杀——科技文章正文里讨论 window/document
+ * 是正常内容，只有同时出现多个代码形态才判杂质。
+ */
+const CODE_FEATURES: RegExp[] = [
+  /\b(var|let|const)\s+[\w$]+\s*=/, // 变量声明赋值
+  /\bfunction\s*[\w$]*\s*\([^)]*\)\s*\{/, // 函数定义
+  /\b(window|document)\.[\w$]+/, // window./document. 访问
+  /\bplayerParas\b|\bchangyan\b|\b_config\s*=/, // 已知播放器/评论脚本标记
+  /[.#][a-zA-Z][\w-]*[^{}]*\{[^}]*:[^}]*\}/, // CSS 规则 .类名{属性:值}
+  /[\w$]+\s*:\s*["'][^"']*["']\s*[,}]/, // JS 对象字面量键值
+  /=>\s*\{|\baddEventListener\s*\(|\bquerySelector(All)?\s*\(/,
+  /;\s*(var|let|const|if|for|return|window|document)\b/, // 分号后接代码语句
+];
+
+export function isCodeJunk(t: string): boolean {
+  // 多条 CSS 规则连排就是样式表残留，不是正文讨论 CSS
+  const cssRules = t.match(/[.#][a-zA-Z][\w-]*[^{}]*\{[^}]*:[^}]*\}/g);
+  if (cssRules && cssRules.length >= 2) return true;
+  let score = 0;
+  for (const re of CODE_FEATURES) {
+    if (re.test(t)) score++;
+    if (score >= 2) return true;
+  }
+  // 强标记单独出现也算：正文里不会出现播放器参数对象名
+  if (/\bplayerParas\b|window\.changyan/.test(t)) return true;
+  return false;
+}
+
+/** 出现即截断其后全部内容（编辑署名/评论区/脚本配置之后都不是正文）。 */
+const TRUNCATE_RE = /【编辑[:：]|发表评论|\bvar\s+_config\s*=/;
+
+/**
+ * 段落统一清洗出口（正则路径与 Readability 路径共用）：
+ * 实体解码 → 样板/代码杂质过滤 → 截断标记处理 → 去重。
+ * Readability 旧版不走 decodeEntities、不滤代码段，是杂质入口之一。
+ */
+export function cleanTextParagraphs(raw: string[], title = ""): string[] {
   const out: string[] = [];
   for (const p of raw) {
-    const t = stripTags(p);
-    if (isBoilerplate(t)) continue;
+    let t = decodeEntities(p).replace(/\s+/g, " ").trim();
+    const cut = t.search(TRUNCATE_RE);
+    if (cut !== -1) {
+      t = t.slice(0, cut).trim();
+      if (t.length >= 20 && !isBoilerplate(t, title) && !isCodeJunk(t)) {
+        if (out[out.length - 1] !== t) out.push(t.slice(0, 2000));
+      }
+      break; // 截断标记之后全是评论/脚本/署名区，不再收
+    }
+    if (isBoilerplate(t, title)) continue;
+    if (isCodeJunk(t)) continue;
     if (out[out.length - 1] === t) continue;
     out.push(t.slice(0, 2000));
     if (out.length >= 60) break;
   }
   return out;
+}
+
+function cleanParagraphs(raw: string[]): string[] {
+  return cleanTextParagraphs(raw.map((p) => stripTags(p)));
 }
 
 function paragraphsFrom(html: string): string[] {
@@ -317,11 +371,12 @@ function extractContent(
       if (paras.length < 2) paras = splitSentences(parsed.textContent);
       // Readability 常把标题/来源/页脚也当正文：先去样板，再比较字数，
       // 否则 150 字页脚会赢过真正的短正文（见 isBoilerplate）。
-      rParas = paras
-        .filter((x) => !isBoilerplate(x, fallbackTitle))
-        .slice(0, 60)
-        .map((x) => x.slice(0, 2000));
-      rTitle = (parsed.title || "").replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim();
+      // 与正则路径共用清洗出口：实体解码 + 代码/样板杂质过滤 + 截断。
+      rParas = cleanTextParagraphs(paras, fallbackTitle);
+      rTitle = decodeEntities(parsed.title || "")
+        .replace(/\s+/g, " ")
+        .replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "")
+        .trim();
       rImages = extractImages(parsed.content ?? "", finalUrl);
     }
   } catch (err) {
@@ -379,7 +434,7 @@ function extractContent(
     const title = extractPageTitle(html) || fallbackTitle;
     return {
       title: title.replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim() || fallbackTitle,
-      paragraphs: splitSentences(best).slice(0, 10),
+      paragraphs: cleanTextParagraphs(splitSentences(best)).slice(0, 10),
       images: [],
       publishedAt,
     };
