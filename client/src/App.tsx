@@ -1322,6 +1322,11 @@ export default function App() {
                   {` · 可读 ${detailReadableCount} / 共 ${renderDetailChannel.items.length} 篇`}
                   {targetLang !== "orig" && <> · {translateRateText}</>}
                 </div>
+                {renderDetailChannel.supplyLimited && (
+                  <div className="supply-limited-note">
+                    来源供给受限 · {renderDetailChannel.supplyLimited}
+                  </div>
+                )}
                 <div className="detail-sort">
                   <button
                     type="button"

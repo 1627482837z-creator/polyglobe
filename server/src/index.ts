@@ -2,7 +2,7 @@ import cron from "node-cron";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { ArticleError, fetchArticle } from "./article";
-import { CHANNEL_MAP } from "./channels";
+import { CHANNELS, CHANNEL_MAP } from "./channels";
 import { db } from "./db";
 import { getHotTopics, recordView } from "./hot";
 import { resolveArticleUrl } from "./resolveUrl";
@@ -255,10 +255,15 @@ const server = Bun.serve({
       // 用于在 Railway 出口复测审计中被本机代理拦截的源。
       if (pathname === "/api/source-health" && req.method === "GET") {
         const sources = getSourceHealth();
+        // 来源供给受限频道单列：供给上限不是系统故障，不计故障类口径；
+        // 全站可读率数字不因此剔除或调整。
+        const supplyLimitedChannels = CHANNELS.filter((c) => c.supplyLimited).map(
+          (c) => ({ channelId: c.id, supplyLimited: c.supplyLimited }),
+        );
         if (url.searchParams.get("probe") === "pending") {
-          return json({ sources, pendingProbe: await probePendingSources() });
+          return json({ sources, supplyLimitedChannels, pendingProbe: await probePendingSources() });
         }
-        return json({ sources });
+        return json({ sources, supplyLimitedChannels });
       }
       if (pathname === "/api/health" && req.method === "GET") {
         return json({ ok: true, db: dbFileExists(), time: new Date().toISOString() });

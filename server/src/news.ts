@@ -68,6 +68,8 @@ export type ChannelPayload = {
   /** 本频道头条来源：google-news=主源，gdelt=备用源。无数据库列、不做迁移，
    *  由 items 前 10 条（主列表，直连补充在后）第一条的 urlSource 派生。 */
   source: ChannelSource;
+  /** 来源供给受限说明（配置透传，如蒙古英语源）；非故障标记。 */
+  supplyLimited?: string;
   items: NewsItem[];
 };
 
@@ -137,6 +139,7 @@ export async function getGlobeData(since?: string): Promise<GlobeData> {
       newUrls,
       newCount: newUrls.length,
       source: deriveChannelSource(items),
+      ...(ch.supplyLimited ? { supplyLimited: ch.supplyLimited } : {}),
       items,
     };
   });

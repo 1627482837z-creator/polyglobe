@@ -389,6 +389,8 @@ button { font-family: var(--font); }
 .detail-head h2 { margin: 0; font-size: 19px; }
 .detail-sub { font-size: 12px; color: var(--accent-text); font-weight: 700; }
 .detail-meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
+/* 来源供给受限说明：灰色小字，非故障警告样式 */
+.supply-limited-note { font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.5; }
 /* 详情卡头 meta 在玻璃上发虚：给它一层实底，避免半透明玻璃后的亮色透过来冲淡文字 */
 .detail-head { background: var(--solid-1); }
 .detail-list { list-style: none; margin: 0; padding: 8px 10px 14px; overflow-y: auto; }

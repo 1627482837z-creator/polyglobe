@@ -20,6 +20,9 @@ export type ChannelDef = {
   feedUrl: string;
   /** search 频道专用：标题中出现该词（不区分大小写）时丢弃 */
   excludeTitleContains?: string;
+  /** 来源供给受限说明（如蒙古英语源更新慢）：非系统故障，前端灰色明示，
+   *  健康口径不计故障类；不影响可读判定与全站可读率统计。 */
+  supplyLimited?: string;
 };
 
 const edition = (
@@ -77,7 +80,12 @@ export const CHANNELS: ChannelDef[] = [
     feedUrl: "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en",
   },
   edition("cn", "中国", "CHINA", 35, 105, "zh-Hans", "zh-CN", "CN", "zh-Hans"),
-  search("mn", "蒙古", "MONGOLIA", 47, 102, "en", "Mongolia", "inner mongolia"),
+  {
+    ...search("mn", "蒙古", "MONGOLIA", 47, 102, "en", "Mongolia", "inner mongolia"),
+    // 英语策略：News.mn 更新较慢（约 1 篇/天），站内可读少是供给上限，
+    // 不是系统故障；不混蒙古语、不放宽匹配、不误判 Google 中转。
+    supplyLimited: "英语新闻源更新较慢，站内可读较少，其余为 Google 发现链接",
+  },
   search("kz", "哈萨克斯坦", "KAZAKHSTAN", 48, 67, "en", "Kazakhstan"),
   edition("ru", "俄罗斯", "RUSSIA", 61, 95, "ru", "ru", "RU", "ru"),
   edition("jp", "日本", "JAPAN", 37.5, 138, "ja", "ja", "JP", "ja"),
