@@ -40,9 +40,9 @@ describe("配置化直连源（第一阶段第一、二批 + 部分健康第一�
     );
     for (const [channelId, sources] of Object.entries(DIRECT_RSS_SOURCES))
       expect(sources).toHaveLength(
-        ["au", "us", "ru", "it", "ir", "ca", "mx", "ar", "cl", "za"].includes(channelId)
+        ["au", "us", "ru", "it", "ir", "ca", "mx", "ar", "cl"].includes(channelId)
           ? 3
-          : ["fr"].includes(channelId) ? 1 : 2,
+          : ["mn"].includes(channelId) ? 1 : 2,
       );
   });
 

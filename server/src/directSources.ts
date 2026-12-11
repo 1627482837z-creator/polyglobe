@@ -148,6 +148,9 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     // 正文对 Railway 出口均 403，接入会虚标可读，故只接 franceinfo
     // 单源（次轮补满机制可补足 12 条），待正文可达再加第二源
     { id: "franceinfo-rss", name: "franceinfo", url: "https://www.francetvinfo.fr/titres.rss", language: "fr", priority: 1 },
+    // Railway探针2026-12-11：RSS200新鲜、正文抽样2/2可达，作第二源；
+    // Ouest-France/Libération正文抽样0/2不接
+    { id: "20minutes-rss", name: "20 Minutes", url: "https://www.20minutes.fr/feeds/rss-une.xml", language: "fr", priority: 2 },
   ],
   br: [
     { id: "g1-rss", name: "G1", url: "https://g1.globo.com/rss/g1/", language: "pt", priority: 1 },
@@ -253,17 +256,13 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     // 仅约2条可读，达不到70%如实呈现，Google英语兜底明示不可读。
     // iKon 蒙古语不接（老大决定蒙古用英语）。
     { id: "news-mn-en-rss", name: "News.mn（英文，更新较慢）", url: "https://news.mn/en/feed/", language: "en", priority: 1 },
-    // Montsame 英文通讯社本地出口403，条件候选：Railway通则补充，
-    // 不通则熔断跳过不虚标，部署后按正文实测决定去留
-    { id: "montsame-en-rss", name: "Montsame（英文）", url: "https://montsame.mn/en/rss", language: "en", priority: 2 },
+    // Montsame 英文 RSS 线上实测404，不接
   ],
   za: [
     { id: "citizen-za-rss", name: "The Citizen", url: "https://www.citizen.co.za/news/south-africa/feed/", language: "en", priority: 1 },
     // 政府通讯社，滞后约14h，新鲜度分档降权，署名使用
     { id: "sanews-rss", name: "SAnews", url: "https://www.sanews.gov.za/rss.xml", language: "en", priority: 2 },
-    // SABC 证书链问题，条件候选：Railway通则补充，不通熔断跳过，
-    // 不用不安全绕过，部署后按正文实测决定去留
-    { id: "sabc-rss", name: "SABC News", url: "https://www.sabcnews.com/sabcnews/feed/", language: "en", priority: 3 },
+    // SABC 证书链问题线上实测同样失败，不接不用不安全绕过
   ],
   ca: [
     { id: "cbc-rss", name: "CBC", url: "https://www.cbc.ca/webfeed/rss/rss-topstories", language: "en", priority: 1 },
@@ -869,13 +868,7 @@ export async function fetchPeopleHomepage(limit = 5): Promise<DirectItem[]> {
  * 复测。fr/br 六源已于 2026-12-11 复测通过并接入配置，白名单清空；
  * 后续待复测源（如 za 的 SABC）按需加回。结果缓存 10 分钟。
  */
-export const PENDING_PROBE_SOURCES: { channelId: string; name: string; url: string }[] = [
-  // fr 第二源候选：本地出口全被代理拦截，必须 Railway 出口复测 RSS+正文
-  { channelId: "fr", name: "20 Minutes", url: "https://www.20minutes.fr/feeds/rss-une.xml" },
-  { channelId: "fr", name: "actu.fr", url: "https://actu.fr/rss.xml" },
-  { channelId: "fr", name: "Ouest-France", url: "https://www.ouest-france.fr/rss/une" },
-  { channelId: "fr", name: "Libération", url: "https://www.liberation.fr/arc/outboundfeeds/rss/?outputType=xml" },
-];
+export const PENDING_PROBE_SOURCES: { channelId: string; name: string; url: string }[] = [];
 
 export type ProbeResult = {
   channelId: string;
