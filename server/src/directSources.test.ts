@@ -39,7 +39,7 @@ describe("配置化直连源（第一阶段第一、二批）", () => {
       ["au", "br", "de", "es", "fr", "id", "in", "kr", "nz", "pk", "pl", "th", "tr", "us", "vn"],
     );
     for (const [channelId, sources] of Object.entries(DIRECT_RSS_SOURCES))
-      expect(sources).toHaveLength(["au", "us", "fr"].includes(channelId) ? 3 : 2);
+      expect(sources).toHaveLength(["au", "us"].includes(channelId) ? 3 : channelId === "fr" ? 1 : 2);
   });
 
   test("配置校验能抓出坏配置", () => {
