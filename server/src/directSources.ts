@@ -184,10 +184,14 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     { id: "asahi-rss", name: "朝日新聞", url: "https://rss.asahi.com/rss/asahi/newsheadlines.rdf", language: "ja", priority: 2 },
   ],
   ir: [
-    // 伊朗源在海外出口稳定性须监控（制裁/地理封锁风险），Google 兜底保留；
-    // IRNA 正文 JS 等待页不可读、Press TV 本机断连，均不接
-    { id: "tehran-times-rss", name: "Tehran Times", url: "https://www.tehrantimes.com/rss", language: "en", priority: 1 },
-    { id: "mehr-en-rss", name: "Mehr News", url: "https://en.mehrnews.com/rss", language: "en", priority: 2 },
+    // 线上实测（2026-12-11）：Tehran Times/Mehr/IRNA/Fars 对 Railway
+    // 出口全部超时（制裁/地理封锁），Press TV 证书过期、Iran
+    // International 正文 JS 渲染不可读。故以 BBC 波斯语（伦敦出口、
+    // 正文实测可读）为主源并明示语言，伊朗本土源降为兜底保留，
+    // 可达性恢复后自动补充；Google 发现层兜底不变。live 直播条过滤。
+    { id: "bbc-persian-rss", name: "BBC فارسی（波斯语）", url: "https://feeds.bbci.co.uk/persian/rss.xml", language: "fa", priority: 1, excludeUrlContains: ["/persian/live/"] },
+    { id: "tehran-times-rss", name: "Tehran Times", url: "https://www.tehrantimes.com/rss", language: "en", priority: 2 },
+    { id: "mehr-en-rss", name: "Mehr News", url: "https://en.mehrnews.com/rss", language: "en", priority: 3 },
   ],
   sa: [
     // 阿语优先：Asharq 为泛阿拉伯媒体（本土阿语源 Al Arabiya/Sabq 反爬、
