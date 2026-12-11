@@ -41,12 +41,8 @@ import { decodeEntities } from "./decodeEntities";
 import { fetchText, parseRssItems } from "./rss";
 import type { NewsItem } from "./schema";
 
-export type DirectSourceId =
-  | "cctv-jsonp"
-  | "xinhua-home"
-  | "people-home"
-  | "chinanews-rss"
-  | "bbc-rss";
+/** 直连源 id：旧源为固定字符串，配置化 RSS 源用配置里的 id（如 "yonhap-rss"）。 */
+export type DirectSourceId = string;
 
 export type DirectItem = NewsItem & {
   /** 真实原文 URL（与 url 相同，url 不再是 Google News 跳转链接） */
@@ -59,6 +55,243 @@ export type DirectItem = NewsItem & {
 
 export const MAX_PER_SOURCE = 5;
 export const MAX_SUPPLEMENT_PER_CHANNEL = 12;
+
+/**
+ * 通用数据源体系（2026-12-11 第一阶段，老大批准分批接入）：
+ * 新频道直连源只加配置、不写逐国代码。每频道 2-3 个官方 RSS，
+ * 字段：id / 媒体名 / URL / 语言 / 优先级（小者先追加）。
+ * 接入标准（审计 2026-12-11 实测）：官方 RSS、HTTP 200、最新条目新鲜、
+ * 正文抽样可读；robots 禁止或硬付费墙源不接（如 NHK xml Disallow、
+ * NYT/WSJ），计量墙信号源排序靠后并靠健康记录监控衰减。
+ *
+ * 第一批（健康档 16 中风险最低 8 频道，每频道推荐前 2 源）：
+ * kr/pk/id/au/tr/de/pl/us。cn/global/gb 维持既有直连不变。
+ * 未接（下一批）：健康档其余 in/th/vn/nz/es；部分健康 14
+ * （kz/ru/jp/ir/sa/eg/it/ua/ng/ke/ca/mx/ar/cl）；严重不足 mn/za/br/fr
+ * 不接（fr/br 先经 /api/source-health?probe=pending 在 Railway 出口复测）。
+ */
+export type DirectRssSourceConfig = {
+  id: string;
+  /** 媒体名（展示与标题匹配同源判断用） */
+  name: string;
+  url: string;
+  language: string;
+  priority: number;
+};
+
+export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
+  kr: [
+    { id: "yonhap-rss", name: "Yonhap", url: "https://www.yna.co.kr/rss/news.xml", language: "ko", priority: 1 },
+    // Hankyoreh feed 无 pubDate，发布时间以抓取时间近似，新鲜度靠条目数/正文成功率监控
+    { id: "hankyoreh-rss", name: "Hankyoreh", url: "https://www.hani.co.kr/rss/", language: "ko", priority: 2 },
+  ],
+  pk: [
+    { id: "dawn-rss", name: "Dawn", url: "https://www.dawn.com/feeds/home", language: "en", priority: 1 },
+    { id: "express-tribune-rss", name: "Express Tribune", url: "https://tribune.com.pk/feed/home", language: "en", priority: 2 },
+  ],
+  id: [
+    { id: "antara-rss", name: "ANTARA", url: "https://www.antaranews.com/rss/terkini.xml", language: "id", priority: 1 },
+    { id: "detik-rss", name: "detikNews", url: "https://news.detik.com/rss", language: "id", priority: 2 },
+  ],
+  au: [
+    { id: "abc-au-rss", name: "ABC News", url: "https://www.abc.net.au/news/feed/45910/rss.xml", language: "en", priority: 1 },
+    { id: "guardian-au-rss", name: "The Guardian Australia", url: "https://www.theguardian.com/australia-news/rss", language: "en", priority: 2 },
+  ],
+  tr: [
+    { id: "trt-haber-rss", name: "TRT Haber", url: "https://www.trthaber.com/sondakika.rss", language: "tr", priority: 1 },
+    { id: "anadolu-rss", name: "Anadolu Ajansı", url: "https://www.aa.com.tr/tr/rss/default?cat=guncel", language: "tr", priority: 2 },
+  ],
+  de: [
+    { id: "tagesschau-rss", name: "tagesschau", url: "https://www.tagesschau.de/xml/rss2", language: "de", priority: 1 },
+    // DW 为 RDF 格式，日期在 dc:date（rss.ts 已兼容）
+    { id: "dw-de-rss", name: "DW Deutsch", url: "https://rss.dw.com/rdf/rss-de-all", language: "de", priority: 2 },
+  ],
+  pl: [
+    { id: "onet-rss", name: "Onet Wiadomości", url: "https://wiadomosci.onet.pl/.feed", language: "pl", priority: 1 },
+    { id: "interia-rss", name: "Interia Fakty", url: "https://fakty.interia.pl/feed", language: "pl", priority: 2 },
+  ],
+  us: [
+    { id: "npr-rss", name: "NPR", url: "https://feeds.npr.org/1001/rss.xml", language: "en", priority: 1 },
+    { id: "pbs-rss", name: "PBS NewsHour", url: "https://www.pbs.org/newshour/feeds/rss/headlines", language: "en", priority: 2 },
+  ],
+};
+
+export function hasDirectRssConfig(channelId: string): boolean {
+  return (DIRECT_RSS_SOURCES[channelId]?.length ?? 0) > 0;
+}
+
+/** 配置校验（纯函数，供测试与启动自检）：返回问题列表，空 = 通过。 */
+export function validateDirectRssConfig(
+  config: Record<string, DirectRssSourceConfig[]> = DIRECT_RSS_SOURCES,
+): string[] {
+  const problems: string[] = [];
+  const ids = new Set<string>();
+  for (const [channelId, sources] of Object.entries(config)) {
+    if (sources.length < 1 || sources.length > 3)
+      problems.push(`${channelId}: 每频道应配置 1-3 个源，实际 ${sources.length}`);
+    const priorities = new Set<number>();
+    for (const src of sources) {
+      if (!src.id || ids.has(src.id)) problems.push(`${channelId}: 源 id 缺失或重复 ${src.id}`);
+      ids.add(src.id);
+      if (!src.name.trim()) problems.push(`${channelId}/${src.id}: 媒体名为空`);
+      if (!src.language.trim()) problems.push(`${channelId}/${src.id}: 语言为空`);
+      try {
+        const u = new URL(src.url);
+        if (u.protocol !== "https:") problems.push(`${channelId}/${src.id}: URL 须为 https`);
+      } catch {
+        problems.push(`${channelId}/${src.id}: URL 无效 ${src.url}`);
+      }
+      if (priorities.has(src.priority))
+        problems.push(`${channelId}: 优先级重复 ${src.priority}`);
+      priorities.add(src.priority);
+    }
+  }
+  return problems;
+}
+
+/** 新鲜度分档：验收目标最新条目 <6h；>48h 降权（排到新鲜源之后）；>7 天停用本轮。 */
+export type FreshnessTier = "fresh" | "aging" | "stale" | "dead";
+export const FRESH_MS = 6 * 3600_000;
+export const STALE_MS = 48 * 3600_000;
+export const DEAD_MS = 7 * 24 * 3600_000;
+/** 单条候选年龄上限：超过 72 小时的条目不进候选池，避免旧闻被追加成头条。 */
+export const MAX_ITEM_AGE_MS = 72 * 3600_000;
+
+export function classifyFreshness(latestMs: number, nowMs: number): FreshnessTier {
+  const age = nowMs - latestMs;
+  if (!Number.isFinite(latestMs) || age > DEAD_MS) return "dead";
+  if (age > STALE_MS) return "stale";
+  if (age > FRESH_MS) return "aging";
+  return "fresh";
+}
+
+/**
+ * 源健康记录（内存版，进程重启清零；/api/source-health 可读）。
+ * 每源记录最近一次拉取的 HTTP 状态、条目数、最新条目时间、新鲜度分档、
+ * 连续失败与熔断状态，以及站内阅读正文抓取的成功率（按媒体名累计）。
+ */
+export type SourceHealth = {
+  channelId: string;
+  sourceLabel: string;
+  sourceName: string;
+  url: string | null;
+  language: string | null;
+  lastCheckedAt: string | null;
+  lastHttpStatus: number | null;
+  itemCount: number;
+  latestPublishedAt: string | null;
+  freshness: FreshnessTier | null;
+  consecutiveFailures: number;
+  lastError: string | null;
+  circuitOpenUntil: string | null;
+  articleAttempts: number;
+  articleSuccesses: number;
+  articleSuccessRate: number | null;
+};
+
+const healthByLabel = new Map<string, SourceHealth>();
+
+function healthEntry(
+  channelId: string,
+  label: string,
+  name: string,
+  url: string | null,
+  language: string | null,
+): SourceHealth {
+  let h = healthByLabel.get(label);
+  if (!h) {
+    h = {
+      channelId, sourceLabel: label, sourceName: name, url, language,
+      lastCheckedAt: null, lastHttpStatus: null, itemCount: 0,
+      latestPublishedAt: null, freshness: null, consecutiveFailures: 0,
+      lastError: null, circuitOpenUntil: null,
+      articleAttempts: 0, articleSuccesses: 0, articleSuccessRate: null,
+    };
+    healthByLabel.set(label, h);
+  }
+  return h;
+}
+
+export function getSourceHealth(): SourceHealth[] {
+  return [...healthByLabel.values()].sort(
+    (a, b) => a.channelId.localeCompare(b.channelId) || a.sourceLabel.localeCompare(b.sourceLabel),
+  );
+}
+
+/** 站内阅读正文抓取结果回填（index.ts /api/article 调用，按媒体名匹配）。 */
+export function recordArticleOutcome(sourceName: string | undefined, ok: boolean): void {
+  if (!sourceName) return;
+  for (const h of healthByLabel.values()) {
+    if (h.sourceName === sourceName) {
+      h.articleAttempts++;
+      if (ok) h.articleSuccesses++;
+      h.articleSuccessRate = h.articleAttempts
+        ? Math.round((h.articleSuccesses / h.articleAttempts) * 1000) / 1000
+        : null;
+    }
+  }
+}
+
+/** 测试用：清空健康记录与熔断状态。 */
+export function resetSourceHealthForTest(): void {
+  healthByLabel.clear();
+  circuitByLabel.clear();
+}
+
+/** 熔断：连续失败 3 次后停用 2 小时；单次失败指数退避（1/2/4…分钟，上限 30 分钟）。
+ * 退避/熔断期间该源本轮跳过，频道靠其余直连源 + Google 发现层兜底。 */
+export const CIRCUIT_FAILURE_THRESHOLD = 3;
+export const CIRCUIT_OPEN_MS = 2 * 3600_000;
+const circuitByLabel = new Map<string, { failures: number; nextRetryAt: number; openUntil: number }>();
+
+export function circuitState(label: string, nowMs: number): "closed" | "backoff" | "open" {
+  const c = circuitByLabel.get(label);
+  if (!c) return "closed";
+  if (nowMs < c.openUntil) return "open";
+  if (nowMs < c.nextRetryAt) return "backoff";
+  return "closed";
+}
+
+function recordCircuitFailure(label: string, nowMs: number): void {
+  const c = circuitByLabel.get(label) ?? { failures: 0, nextRetryAt: 0, openUntil: 0 };
+  c.failures++;
+  const backoff = Math.min(30 * 60_000, 60_000 * 2 ** (c.failures - 1));
+  c.nextRetryAt = nowMs + backoff;
+  if (c.failures >= CIRCUIT_FAILURE_THRESHOLD) c.openUntil = nowMs + CIRCUIT_OPEN_MS;
+  circuitByLabel.set(label, c);
+}
+
+function recordCircuitSuccess(label: string): void {
+  circuitByLabel.delete(label);
+}
+
+/** 直连源全局并发上限：34 频道刷新时不把源站打爆（与频道级并发 6 叠加后仍封顶）。 */
+export const MAX_DIRECT_CONCURRENCY = 4;
+let directInFlight = 0;
+const directWaiters: (() => void)[] = [];
+async function withDirectSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (directInFlight >= MAX_DIRECT_CONCURRENCY) {
+    await new Promise<void>((resolve) => directWaiters.push(resolve));
+  }
+  directInFlight++;
+  try {
+    return await fn();
+  } finally {
+    directInFlight--;
+    directWaiters.shift()?.();
+  }
+}
+
+/** 单源超时：fetchText 自身 20 秒，这里 12 秒先行放弃本轮（底层请求自然结束，不重试）。 */
+export const DIRECT_SOURCE_TIMEOUT_MS = 12_000;
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error(`直连源 ${label} 超时（${ms}ms）`)), ms),
+    ),
+  ]);
+}
 
 function cleanTitle(t: string): string {
   return decodeEntities(t).replace(/\s+/g, " ").trim();
@@ -184,10 +417,37 @@ async function fetchRssSource(
   return out;
 }
 
-type SupplementSpec = {
+export type SupplementSpec = {
   run: (limit: number) => Promise<DirectItem[]>;
   label: string;
+  /** 媒体名（健康记录与正文成功率回填用）；旧源缺省用 label */
+  name?: string;
+  url?: string;
+  language?: string;
+  priority?: number;
 };
+
+/** 配置化 RSS 源 → 补充源规格（新频道只加 DIRECT_RSS_SOURCES 配置）。 */
+function configSpecs(channelId: string): SupplementSpec[] {
+  return [...(DIRECT_RSS_SOURCES[channelId] ?? [])]
+    .sort((a, b) => a.priority - b.priority)
+    .map((cfg) => ({
+      label: cfg.id,
+      name: cfg.name,
+      url: cfg.url,
+      language: cfg.language,
+      priority: cfg.priority,
+      run: (limit: number) => fetchRssSource(cfg.url, cfg.name, cfg.id, limit),
+    }));
+}
+
+function specsForChannel(channelId: string): SupplementSpec[] {
+  const legacy = (SUPPLEMENTS[channelId] ?? []).map((spec, i) => ({
+    ...spec,
+    priority: spec.priority ?? i + 1,
+  }));
+  return [...legacy, ...configSpecs(channelId)];
+}
 
 /** 标题匹配用的候选池上限（每源）：央视 JSONP 本身 80 条，BBC/中新 RSS
  *  30 条上下，首页源按文章 URL 形态过滤后也不会超过这个数。 */
@@ -278,28 +538,85 @@ export type DirectCandidate = {
   sourceLabel: string;
 };
 
-/** 各源拉取的公共实现：单个源失败只记日志、不拖垮频道刷新。 */
-async function fetchDirectRaw(
+/**
+ * 各源拉取的公共实现：单源失败/超时/熔断只跳过该源，频道靠其余直连源
+ * 与 Google 发现层兜底，绝不拖垮频道刷新。拉取结果写入源健康记录；
+ * 新鲜度过滤：单条 >72h 丢弃，源最新条目 >48h 降权（排后），>7 天停用本轮。
+ * 导出供单元测试注入规格验证降级/熔断/新鲜度。
+ */
+export async function fetchCandidatesFromSpecs(
   channelId: string,
+  specs: SupplementSpec[],
   perSourceLimit: number,
+  nowMs: number = Date.now(),
 ): Promise<DirectCandidate[]> {
-  const specs = SUPPLEMENTS[channelId] ?? [];
-  if (specs.length === 0) return [];
   const settled = await Promise.allSettled(
-    specs.map((s) => s.run(perSourceLimit)),
-  );
-  const out: DirectCandidate[] = [];
-  settled.forEach((r, i) => {
-    if (r.status === "fulfilled") {
-      for (const item of r.value) {
-        out.push({ item, sourceLabel: specs[i].label });
+    specs.map(async (spec) => {
+      const health = healthEntry(
+        channelId, spec.label, spec.name ?? spec.label,
+        spec.url ?? null, spec.language ?? null,
+      );
+      if (circuitState(spec.label, nowMs) !== "closed") {
+        health.lastCheckedAt = new Date(nowMs).toISOString();
+        health.lastError = `熔断/退避中（${circuitState(spec.label, nowMs)}），本轮跳过`;
+        return { spec, items: [] as DirectItem[], tier: "dead" as FreshnessTier };
       }
-    } else {
+      try {
+        const items = await withDirectSlot(() =>
+          withTimeout(spec.run(perSourceLimit), DIRECT_SOURCE_TIMEOUT_MS, spec.label),
+        );
+        const latestMs = items.reduce(
+          (m, it) => Math.max(m, Date.parse(it.publishedAt) || 0), 0,
+        );
+        const tier = items.length ? classifyFreshness(latestMs, nowMs) : "dead";
+        health.lastCheckedAt = new Date(nowMs).toISOString();
+        health.lastHttpStatus = 200;
+        health.itemCount = items.length;
+        health.latestPublishedAt = latestMs ? new Date(latestMs).toISOString() : null;
+        health.freshness = tier;
+        health.consecutiveFailures = 0;
+        health.lastError = null;
+        health.circuitOpenUntil = null;
+        recordCircuitSuccess(spec.label);
+        // 停用：最新条目超过 7 天（僵尸 feed）本轮一条不用；单条过旧同样丢弃
+        const usable = tier === "dead"
+          ? []
+          : items.filter((it) => nowMs - (Date.parse(it.publishedAt) || nowMs) <= MAX_ITEM_AGE_MS);
+        return { spec, items: usable, tier };
+      } catch (err) {
+        const msg = (err as Error).message;
+        recordCircuitFailure(spec.label, nowMs);
+        const c = circuitByLabel.get(spec.label);
+        health.lastCheckedAt = new Date(nowMs).toISOString();
+        const httpMatch = msg.match(/HTTP (\d{3})/);
+        health.lastHttpStatus = httpMatch ? Number(httpMatch[1]) : null;
+        health.itemCount = 0;
+        health.consecutiveFailures = c?.failures ?? 1;
+        health.lastError = msg;
+        health.circuitOpenUntil =
+          c && c.openUntil > nowMs ? new Date(c.openUntil).toISOString() : null;
+        throw err;
+      }
+    }),
+  );
+  const groups: { spec: SupplementSpec; items: DirectItem[]; tier: FreshnessTier }[] = [];
+  settled.forEach((r, i) => {
+    if (r.status === "fulfilled") groups.push(r.value);
+    else
       console.warn(
         `[direct] ${channelId} 补充源 ${specs[i].label} 失败：${(r.reason as Error).message}`,
       );
-    }
   });
+  // 降权：stale 源排到 fresh/aging 之后；同档按配置优先级
+  const tierRank = (t: FreshnessTier) => (t === "stale" ? 1 : 0);
+  groups.sort(
+    (a, b) =>
+      tierRank(a.tier) - tierRank(b.tier) ||
+      (a.spec.priority ?? 99) - (b.spec.priority ?? 99),
+  );
+  const out: DirectCandidate[] = [];
+  for (const g of groups)
+    for (const item of g.items) out.push({ item, sourceLabel: g.spec.label });
   const seen = new Set<string>();
   return out.filter((c) => {
     const k = c.item.url.toLowerCase();
@@ -307,6 +624,15 @@ async function fetchDirectRaw(
     seen.add(k);
     return true;
   });
+}
+
+async function fetchDirectRaw(
+  channelId: string,
+  perSourceLimit: number,
+): Promise<DirectCandidate[]> {
+  const specs = specsForChannel(channelId);
+  if (specs.length === 0) return [];
+  return fetchCandidatesFromSpecs(channelId, specs, perSourceLimit);
 }
 
 /**
@@ -343,4 +669,67 @@ export async function fetchPeopleHomepage(limit = 5): Promise<DirectItem[]> {
     "https://www.people.com.cn/",
     limit,
   );
+}
+
+/**
+ * 待复测源探针（fr/br，审计标注本机出口拦截、未验证）：只对固定白名单
+ * 官方 RSS 做只读拉取统计，不并入任何频道、不抓正文。部署后经
+ * /api/source-health?probe=pending 在 Railway 出口复测，下一批再定接入。
+ * Le Monde/Folha 等付费墙源不探。结果缓存 10 分钟，防滥用打源站。
+ */
+export const PENDING_PROBE_SOURCES: { channelId: string; name: string; url: string }[] = [
+  { channelId: "fr", name: "France 24", url: "https://www.france24.com/fr/rss" },
+  { channelId: "fr", name: "franceinfo", url: "https://www.francetvinfo.fr/titres.rss" },
+  { channelId: "fr", name: "RFI", url: "https://www.rfi.fr/fr/rss" },
+  { channelId: "br", name: "G1", url: "https://g1.globo.com/rss/g1/" },
+  { channelId: "br", name: "Agência Brasil", url: "https://agenciabrasil.ebc.com.br/rss/ultimasnoticias/feed.xml" },
+  { channelId: "br", name: "BBC News Brasil", url: "https://feeds.bbci.co.uk/portuguese/rss.xml" },
+];
+
+export type ProbeResult = {
+  channelId: string;
+  name: string;
+  url: string;
+  ok: boolean;
+  httpStatus: number | null;
+  itemCount: number;
+  latestPublishedAt: string | null;
+  freshness: FreshnessTier | null;
+  error: string | null;
+};
+
+let probeCache: { at: number; results: ProbeResult[] } | null = null;
+
+export async function probePendingSources(nowMs: number = Date.now()): Promise<ProbeResult[]> {
+  if (probeCache && nowMs - probeCache.at < 10 * 60_000) return probeCache.results;
+  const results = await Promise.all(
+    PENDING_PROBE_SOURCES.map(async (src): Promise<ProbeResult> => {
+      try {
+        const xml = await withDirectSlot(() =>
+          withTimeout(fetchText(src.url), DIRECT_SOURCE_TIMEOUT_MS, src.name),
+        );
+        const items = parseRssItems(xml);
+        const latestMs = items.reduce(
+          (m, it) => Math.max(m, Date.parse(it.publishedAt) || 0), 0,
+        );
+        return {
+          ...src, ok: items.length > 0, httpStatus: 200,
+          itemCount: items.length,
+          latestPublishedAt: latestMs ? new Date(latestMs).toISOString() : null,
+          freshness: items.length ? classifyFreshness(latestMs, nowMs) : null,
+          error: items.length ? null : "RSS 可达但 0 条",
+        };
+      } catch (err) {
+        const msg = (err as Error).message;
+        const httpMatch = msg.match(/HTTP (\d{3})/);
+        return {
+          ...src, ok: false,
+          httpStatus: httpMatch ? Number(httpMatch[1]) : null,
+          itemCount: 0, latestPublishedAt: null, freshness: null, error: msg,
+        };
+      }
+    }),
+  );
+  probeCache = { at: nowMs, results };
+  return results;
 }

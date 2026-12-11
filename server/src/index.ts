@@ -8,6 +8,7 @@ import { getHotTopics, recordView } from "./hot";
 import { resolveArticleUrl } from "./resolveUrl";
 import { getGlobeData, loadSeedSnapshot, markChannelRead, refreshNews, hasAnySnapshot } from "./news";
 import { describeProxy, resolveProxyConfig } from "./rss";
+import { getSourceHealth, probePendingSources, recordArticleOutcome } from "./directSources";
 import { getIssPosition, refreshTleCache } from "./tle";
 import { SUPPORTED_LANGS, UnsupportedLanguageError, translateArticle, translateTitles } from "./translate";
 import { dbFileExists, runMigrations } from "./db";
@@ -170,8 +171,10 @@ const server = Bun.serve({
             title: url.searchParams.get("title") ?? undefined,
             source: url.searchParams.get("source") ?? undefined,
           });
+          recordArticleOutcome(url.searchParams.get("source") ?? undefined, true);
           return json(data);
         } catch (err) {
+          recordArticleOutcome(url.searchParams.get("source") ?? undefined, false);
           if (err instanceof ArticleError) {
             return json(
               { error: err.message, code: err.code ?? null },
@@ -246,6 +249,16 @@ const server = Bun.serve({
       if (pathname === "/api/iss-position" && req.method === "GET") {
         const pos = await getIssPosition();
         return json(pos, pos.available ? 200 : 503);
+      }
+      // 直连源健康记录（只读诊断）：每源 HTTP/条目/最新时间/新鲜度/熔断/正文成功率。
+      // ?probe=pending 时附带 fr/br 待复测源的只读探针（固定白名单，不并入频道），
+      // 用于在 Railway 出口复测审计中被本机代理拦截的源。
+      if (pathname === "/api/source-health" && req.method === "GET") {
+        const sources = getSourceHealth();
+        if (url.searchParams.get("probe") === "pending") {
+          return json({ sources, pendingProbe: await probePendingSources() });
+        }
+        return json({ sources });
       }
       if (pathname === "/api/health" && req.method === "GET") {
         return json({ ok: true, db: dbFileExists(), time: new Date().toISOString() });

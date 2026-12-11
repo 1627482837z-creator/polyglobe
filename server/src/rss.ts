@@ -103,9 +103,13 @@ function parseRss(xml: string): NewsItem[] {
       suffix && titleRaw.endsWith(suffix)
         ? titleRaw.slice(0, -suffix.length).trim()
         : titleRaw;
-    const pubDate = pickTag(block, "pubDate");
-    const publishedAt = pubDate
-      ? new Date(pubDate).toISOString()
+    // pubDate 为主，RDF 源（如 DW）日期在 dc:date；无日期或日期不可解析
+    // （如 Hankyoreh 无 pubDate、个别源本地化日期串）时以抓取时间近似，
+    // 绝不因一条坏日期让整个 feed 解析抛错。
+    const pubDate = pickTag(block, "pubDate") ?? pickTag(block, "dc:date");
+    const parsed = pubDate ? Date.parse(pubDate) : NaN;
+    const publishedAt = Number.isFinite(parsed)
+      ? new Date(parsed).toISOString()
       : new Date().toISOString();
     items.push({ rank: 0, title, url: link, source, publishedAt });
   }

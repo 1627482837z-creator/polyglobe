@@ -8,6 +8,7 @@ import {
   MAX_PER_SOURCE,
   MAX_SUPPLEMENT_PER_CHANNEL,
   fetchDirectCandidates,
+  hasDirectRssConfig,
   type DirectCandidate,
 } from "./directSources";
 import { fetchGdeltTop10 } from "./gdelt";
@@ -231,9 +232,21 @@ export function matchDirectLink(
  * 2）再追加：没匹配上的候选按旧规则追加到末尾——每源 5 条、每频道 12 条、
  *    频道总共 22 条封顶；已补链的候选不再追加，同一篇文章不出现两次。
  */
+export type MergeOptions = {
+  /**
+   * 直连优先构成（第一阶段配置化频道）：直连供给充足（可用直连 ≥6 条）时，
+   * 列表 = Google 发现层前 5 条（标题匹配补链照常）+ 直连追加最多 12 条
+   * （每源 6 条），总数 ≤17，可读率下限约 70%。直连供给不足时自动回退
+   * 旧构成（Google 10 + 直连追加），Google 发现层始终兜底。
+   * cn/global/gb 不启用，构成与旧行为完全一致。
+   */
+  directFirst?: boolean;
+};
+
 export function mergeSupplements(
   items: NewsItem[],
   candidates: DirectCandidate[],
+  opts: MergeOptions = {},
 ): NewsItem[] {
   const usedUrls = new Set<string>();
   const out: NewsItem[] = items.map((it) => {
@@ -250,28 +263,38 @@ export function mergeSupplements(
       articleReadable: true,
     };
   });
-  const seenUrls = new Set(out.map((i) => normalizeUrl(i.url)));
+  // 直连优先判定：先数可用直连（未被匹配占用、与现有条目不重复的候选）
+  const usableDirect = candidates.filter(
+    (c) => !usedUrls.has(normalizeUrl(c.item.url)),
+  ).length;
+  const directFirst = Boolean(opts.directFirst) && usableDirect >= 6;
+  const base = directFirst ? out.slice(0, 5) : out;
+  const perSourceCap = directFirst ? 6 : MAX_PER_SOURCE;
+  const supplementCap = directFirst ? 12 : MAX_SUPPLEMENT_PER_CHANNEL;
+  const totalCap = directFirst ? 17 : 22;
+  const seenUrls = new Set(base.map((i) => normalizeUrl(i.url)));
   const seenTitles = new Set(
-    out.map((i) => normalizeTitleForMatch(i.title)).filter((t) => t.length > 0),
+    base.map((i) => normalizeTitleForMatch(i.title)).filter((t) => t.length > 0),
   );
   const perSourceCount = new Map<string, number>();
   let appended = 0;
+  const result = [...base];
   for (const c of candidates) {
-    if (out.length >= 22) break;
-    if (appended >= MAX_SUPPLEMENT_PER_CHANNEL) break;
+    if (result.length >= totalCap) break;
+    if (appended >= supplementCap) break;
     if (usedUrls.has(normalizeUrl(c.item.url))) continue;
     if (seenUrls.has(normalizeUrl(c.item.url))) continue;
     const nt = normalizeTitleForMatch(c.item.title);
     if (nt && seenTitles.has(nt)) continue;
     const n = (perSourceCount.get(c.sourceLabel) ?? 0) + 1;
-    if (n > MAX_PER_SOURCE) continue;
+    if (n > perSourceCap) continue;
     perSourceCount.set(c.sourceLabel, n);
     seenUrls.add(normalizeUrl(c.item.url));
     if (nt) seenTitles.add(nt);
     appended++;
-    out.push({ ...c.item, rank: out.length + 1 });
+    result.push({ ...c.item, rank: result.length + 1 });
   }
-  return out;
+  return result;
 }
 
 /**
@@ -407,7 +430,7 @@ async function refreshNewsInner(startedAt: number): Promise<{
         // 都走同一套补充逻辑。
         try {
           const candidates = await fetchDirectCandidates(ch.id);
-          items = mergeSupplements(items, candidates);
+          items = mergeSupplements(items, candidates, { directFirst: hasDirectRssConfig(ch.id) });
         } catch (err) {
           console.warn(
             `[news] ${ch.id} 直连源补充失败（不影响 Google News 条目）：${(err as Error).message}`,
