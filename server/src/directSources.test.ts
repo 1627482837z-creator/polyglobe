@@ -40,9 +40,9 @@ describe("配置化直连源（第一阶段第一、二批 + 部分健康第一�
     );
     for (const [channelId, sources] of Object.entries(DIRECT_RSS_SOURCES))
       expect(sources).toHaveLength(
-        ["au", "us", "ru", "it", "ir", "ua", "ca", "mx", "ar", "cl"].includes(channelId)
+        ["au", "us", "ru", "it", "ir", "ca", "mx", "ar", "cl"].includes(channelId)
           ? 3
-          : channelId === "fr" ? 1 : 2,
+          : ["fr", "ke"].includes(channelId) ? 1 : 2,
       );
   });
 
@@ -51,16 +51,20 @@ describe("配置化直连源（第一阶段第一、二批 + 部分健康第一�
       .toEqual(["/astrologia/"]);
     // 乌克兰乌语优先，英文源明示补充
     expect(DIRECT_RSS_SOURCES.ua[0].language).toBe("uk");
-    expect(DIRECT_RSS_SOURCES.ua[2].language).toBe("en");
-    expect(DIRECT_RSS_SOURCES.ua[2].name).toContain("英文补充");
+    expect(DIRECT_RSS_SOURCES.ua[1].language).toBe("en");
+    expect(DIRECT_RSS_SOURCES.ua[1].name).toContain("英文补充");
     // 墨西哥 BBC Mundo 为国际补充，名称明示
     expect(DIRECT_RSS_SOURCES.mx[2].name).toContain("国际补充");
-    // 正文 403 的 Channels TV/Nation/Capital 不接
-    const urls = [...DIRECT_RSS_SOURCES.ng, ...DIRECT_RSS_SOURCES.ke]
+    // 正文 403 的 Channels TV/Nation/Capital 不接；线上实测正文对
+    // Railway 出口 403 的 Pravda/Standard 同样不接，ke 为 KBC 单源
+    const urls = [...DIRECT_RSS_SOURCES.ng, ...DIRECT_RSS_SOURCES.ke, ...DIRECT_RSS_SOURCES.ua]
       .map((s) => s.url).join();
     expect(urls).not.toContain("channelstv");
     expect(urls).not.toContain("nation.africa");
     expect(urls).not.toContain("capitalfm");
+    expect(urls).not.toContain("pravda.com.ua");
+    expect(urls).not.toContain("standardmedia");
+    expect(DIRECT_RSS_SOURCES.ke).toHaveLength(1);
   });
 
   test("部分健康第一批兼容项：ANSA 广告/Masry 信息图过滤、沙特英文标注、NHK 不接", () => {

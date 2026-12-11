@@ -82,11 +82,12 @@ export const MAX_SUPPLEMENT_PER_CHANNEL = 12;
  * 部分健康第二批（2026-12-11，老大确认继续）：ua/ng/ke/ca/mx/ar/cl
  * 共 7 频道，每频道审计推荐 2-3 源。兼容项：SinEmbargo 西语日期
  * （rss.ts parseSpanishFeedDate）、Clarín 占星条目按 excludeUrlContains
- * 过滤、计量墙信号源（Standard/Globe and Mail/La Nación/Clarín/
- * La Tercera）排序靠后靠健康记录 articleSuccessRate 监控衰减、
+ * 过滤、计量墙信号源（Globe and Mail/La Nación/Clarín/La Tercera）
+ * 排序靠后靠健康记录 articleSuccessRate 监控衰减、
  * Kyiv Independent 英文/BBC Mundo 国际补充名称明示、乌克兰战时
  * 保留 Google 发现层兜底（架构默认）。正文 403 源（Channels TV/
- * Nation/Capital）不接不虚标。
+ * Nation/Capital，及线上实测正文对 Railway 出口 403 的
+ * Українська правда/The Standard）不接不虚标，ke 因此为 KBC 单源。
  * 未接：严重不足 mn（先定语言）/za（待复测 SABC）；th/fr/ir 遗留不扩大。
  */
 export type DirectRssSourceConfig = {
@@ -221,11 +222,12 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
   // —— 部分健康第二批（2026-12-11）——
   ua: [
     // 战时源更新分钟级；公共广播 Suspilne 反爬 403 不接，
-    // Google 发现层保留兜底应对战时断连
+    // Google 发现层保留兜底应对战时断连。Українська правда 的 RSS
+    // 虽 200，正文对 Railway 出口系统性 403（2026-12-11 线上实测
+    // 7 篇全 blocked），接入会虚标可读，故不接
     { id: "ukrinform-rss", name: "Укрінформ", url: "https://www.ukrinform.ua/rss/block-lastnews", language: "uk", priority: 1 },
-    { id: "pravda-ua-rss", name: "Українська правда", url: "https://www.pravda.com.ua/rss/", language: "uk", priority: 2 },
     // 英文补充，名称明示，不冒充乌语源
-    { id: "kyiv-independent-rss", name: "Kyiv Independent（英文补充）", url: "https://kyivindependent.com/news-archive/rss", language: "en", priority: 3 },
+    { id: "kyiv-independent-rss", name: "Kyiv Independent（英文补充）", url: "https://kyivindependent.com/news-archive/rss", language: "en", priority: 2 },
   ],
   ng: [
     { id: "premium-times-rss", name: "Premium Times", url: "https://www.premiumtimesng.com/feed", language: "en", priority: 1 },
@@ -233,9 +235,11 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     // Channels TV RSS 有效但正文 403，不接不虚标
   ],
   ke: [
+    // 单源：The Standard RSS 虽 200，正文对 Railway 出口系统性 403
+    // （2026-12-11 线上实测 5 篇全 blocked），Nation/Capital 正文
+    // 同样 403，均不接不虚标；KBC 单源靠次轮补满机制补足条目，
+    // 待正文可达的第二源出现再加
     { id: "kbc-rss", name: "KBC", url: "https://www.kbc.co.ke/feed/", language: "en", priority: 1 },
-    // 计量墙信号，排序靠后，健康记录监控衰减；Nation/Capital 正文 403 不接
-    { id: "standard-ke-rss", name: "The Standard", url: "https://www.standardmedia.co.ke/rss/headlines.php", language: "en", priority: 2 },
   ],
   ca: [
     { id: "cbc-rss", name: "CBC", url: "https://www.cbc.ca/webfeed/rss/rss-topstories", language: "en", priority: 1 },
