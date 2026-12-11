@@ -112,6 +112,131 @@ function isTranslationErrorText(text: string): boolean {
   return TRANSLATION_ERROR_TEXT.test(text);
 }
 
+
+/**
+ * 译文质量校验（2026-12-11 修复缓存污染）。
+ *
+ * 背景：BBC 波斯语正文经免费接口返回了满篇重复的“巴扎尔/巴德/巴里”
+ * 夹杂俄文/孟加拉文片段的垃圾译文，旧校验只查非空与错误文案，
+ * 把它判成功、写缓存、计入成功率，之后再点永远读缓存。
+ *
+ * 这里只拦明显垃圾，不做语言学判断，阈值宁可宽松：
+ * - 异常文字系统占比过高（如中文译文里大段西里尔/阿拉伯/希伯来文）
+ * - 目标文字占比过低（长文本译成中文却几乎没有汉字）
+ * - 字符 n-gram 重复率过高 / 同字连排 / 同词刷屏（接口复读机）
+ * - 长度与原文严重不成比例、整段原样返回原文、替换符乱码
+ * 短标题（<40 字）基本只查文字系统，避免误杀人名、比分、城市列表
+ * 这类天然重复的合法标题。校验不过 = 该提供方失败，留给下一家；
+ * 全部不过 = 诚实回原文（ok=false），不写缓存、不计成功。
+ */
+const SCRIPT_PATTERNS: [string, RegExp][] = [
+  ["Han", /\p{Script=Han}/u],
+  ["Latin", /\p{Script=Latin}/u],
+  ["Cyrillic", /\p{Script=Cyrillic}/u],
+  ["Arabic", /\p{Script=Arabic}/u],
+  ["Hebrew", /\p{Script=Hebrew}/u],
+  ["Bengali", /\p{Script=Bengali}/u],
+  ["Devanagari", /\p{Script=Devanagari}/u],
+  ["Thai", /\p{Script=Thai}/u],
+  ["Hangul", /\p{Script=Hangul}/u],
+  ["Hiragana", /\p{Script=Hiragana}/u],
+  ["Katakana", /\p{Script=Katakana}/u],
+  ["Greek", /\p{Script=Greek}/u],
+  ["Armenian", /\p{Script=Armenian}/u],
+  ["Georgian", /\p{Script=Georgian}/u],
+];
+const LETTER = /\p{L}/u;
+
+export function isPlausibleTranslation(
+  source: string,
+  translated: string,
+  targetLang: string,
+): boolean {
+  const text = translated.trim();
+  if (!text || isTranslationErrorText(text)) return false;
+  // 替换符/控制字符是解码或接口乱码的明确信号
+  if ((text.match(/\uFFFD/g) ?? []).length >= 3) return false;
+
+  const letters = [...text].filter((c) => LETTER.test(c));
+  const sourceLetters = [...source].filter((c) => LETTER.test(c)).length;
+  if (letters.length === 0) {
+    // 纯数字/符号（如比分、日期）原样返回是合法的
+    return sourceLetters === 0;
+  }
+  const scriptCount = new Map<string, number>();
+  for (const c of letters) {
+    for (const [name, re] of SCRIPT_PATTERNS) {
+      if (re.test(c)) {
+        scriptCount.set(name, (scriptCount.get(name) ?? 0) + 1);
+        break;
+      }
+    }
+  }
+  const han = scriptCount.get("Han") ?? 0;
+  const latin = scriptCount.get("Latin") ?? 0;
+  const expected = targetLang === "zh-Hans" ? han + latin : latin;
+  const unexpected = letters.length - expected;
+  // 中文译文可含英文人名/品牌，英文译文应以拉丁字母为主；
+  // 其它文字系统成段出现说明接口串话或没翻。
+  if (unexpected >= 8 && unexpected / letters.length > 0.12) return false;
+  if (letters.length >= 30 && sourceLetters >= 40) {
+    if (targetLang === "zh-Hans" && han / letters.length < 0.2) return false;
+    if (targetLang === "en" && latin / letters.length < 0.7) return false;
+  }
+
+  const normalize = (t: string) =>
+    [...t.toLowerCase()].filter((c) => LETTER.test(c)).join("");
+  const norm = normalize(text);
+  const normSource = normalize(source);
+  // 长文本整段原样返回 = 没翻（短专名原样保留不算）
+  if (normSource.length >= 20 && norm === normSource) return false;
+  // 长度严重不成比例：截断残篇或复读膨胀
+  if (sourceLetters >= 50) {
+    const ratio = text.length / Math.max(1, source.trim().length);
+    if (ratio > 3.5 || ratio < 0.1) return false;
+  }
+  if (sourceLetters >= 100 && letters.length < sourceLetters * 0.08) return false;
+
+  // 同字连排（巴巴巴巴…/и и и и…）：合法文本极少连排 10 个同字
+  if (/(.)\1{9,}/u.test(norm)) return false;
+
+  if (norm.length >= 40) {
+    // 词级刷屏（按分隔符切词的语言/带顿号分隔的垃圾译文）
+    const tokens = text
+      .toLowerCase()
+      .split(/[^\p{L}]+/u)
+      .filter((t) => t.length >= 2);
+    if (tokens.length >= 15) {
+      const freq = new Map<string, number>();
+      for (const t of tokens) freq.set(t, (freq.get(t) ?? 0) + 1);
+      const top = Math.max(...freq.values());
+      if (top >= 10 && top / tokens.length >= 0.3) return false;
+    }
+    // 字符三元组复读：如“巴扎尔”在一段里出现十几次
+    const trigrams = new Map<string, number>();
+    for (let i = 0; i + 3 <= norm.length; i++) {
+      const g = norm.slice(i, i + 3);
+      trigrams.set(g, (trigrams.get(g) ?? 0) + 1);
+    }
+    const topTrigram = Math.max(...trigrams.values());
+    if (topTrigram >= 10 && (topTrigram * 3) / norm.length >= 0.2) return false;
+  }
+  if (norm.length >= 50) {
+    // 二元组多样性：正常中文段落 distinct/total 多在 0.6 以上，
+    // 复读垃圾会跌到 0.4 以下；同时要求最高频二元组确实刷屏，
+    // 避免误杀主题词集中的合法段落。
+    const bigrams = new Map<string, number>();
+    for (let i = 0; i + 2 <= norm.length; i++) {
+      const g = norm.slice(i, i + 2);
+      bigrams.set(g, (bigrams.get(g) ?? 0) + 1);
+    }
+    const total = norm.length - 1;
+    const topBigram = Math.max(...bigrams.values());
+    if (bigrams.size / total < 0.4 && topBigram >= 8) return false;
+  }
+  return true;
+}
+
 /** 比较两种语言是否相同（zh / zh-Hans / zh-CN 视为同一种）。 */
 function sameLang(a: string, b: string): boolean {
   const norm = (c: string) => (c === "zh-Hans" || c === "zh" ? "zh-CN" : c);
@@ -359,10 +484,17 @@ export type TranslateStats = {
 
 // 本小时翻译成功率计数（内存版，服务重启清零）。
 // 只计真正走了提供方链路的条数（missed），缓存命中与同语言直达不计，
-// 避免靠缓存刷高成功率。文章正文翻译（translateArticle）不计入标题成功率。
+// 避免靠缓存刷高成功率。成功只计通过质量校验的译文：接口返回垃圾
+// 译文算失败。文章正文翻译按“每篇 1 次尝试”计入（成功=整篇过校验），
+// 避免长文章的块数淹没标题样本，也避免正文翻车时页面还显示 100%。
 let statsHour = -1;
 let statsAttempted = 0;
 let statsSucceeded = 0;
+function recordStats(attempted: number, succeeded: number, now: number): void {
+  rollStatsHour(now);
+  statsAttempted += attempted;
+  statsSucceeded += succeeded;
+}
 function rollStatsHour(now: number): void {
   const hour = Math.floor(now / 3_600_000);
   if (hour !== statsHour) {
@@ -416,8 +548,10 @@ export async function translateTitles(
         ),
       );
     if (rows[0]) {
-      // 旧缓存里可能存有 MyMemory 错误文案脏数据：删掉并当作未命中重新翻译
-      if (isTranslationErrorText(rows[0].translatedText)) {
+      // 旧缓存可能存有错误文案或垃圾译文（质量校验上线前写入的）：
+      // 读取时按当前原文复检，不过就删掉并当作未命中重新翻译，
+      // 不用整表清空，合法缓存不受影响。
+      if (!isPlausibleTranslation(item.title, rows[0].translatedText, targetLang)) {
         await db
           .delete(translations)
           .where(
@@ -466,7 +600,10 @@ export async function translateTitles(
         translatedText: translated,
         createdAt: now,
       })
-      .onConflictDoNothing();
+      .onConflictDoUpdate({
+        target: [translations.itemKey, translations.lang],
+        set: { translatedText: translated, createdAt: now },
+      });
   }
 
   /** 逐条提供方（Google / MyMemory）：并发 4，成功的从 remaining 里去掉。 */
@@ -483,7 +620,8 @@ export async function translateTitles(
           item.sourceLang ?? "en",
           targetLang,
         ).catch(() => null);
-        if (translated) {
+        // 质量校验不过视为该提供方失败，留给下一家，不缓存不计成功
+        if (translated && isPlausibleTranslation(item.title, translated, targetLang)) {
           succeeded.add(item.key);
           await saveSuccess(item, translated);
         }
@@ -508,6 +646,7 @@ export async function translateTitles(
       ).catch(() => null);
       if (batch) {
         for (let j = 0; j < chunk.length; j++) {
+          if (!isPlausibleTranslation(chunk[j].title, batch[j], targetLang)) continue;
           succeeded.add(chunk[j].key);
           await saveSuccess(chunk[j], batch[j]);
         }
@@ -559,9 +698,7 @@ export async function translateTitles(
       (order.get(`${b.channelId}|${b.url}`) ?? 0),
   );
   // 计数：missed 是本批真正尝试的条数，remaining 是全部提供方都失败的条数
-  rollStatsHour(now); // 跨小时先清零再计数
-  statsAttempted += missed.length;
-  statsSucceeded += missed.length - remaining.length;
+  recordStats(missed.length, missed.length - remaining.length, now);
   return {
     results,
     provider: chain.join(" > ") || "none",
@@ -598,7 +735,9 @@ export function splitIntoChunks(
       paraOfChunk.push(pi);
       continue;
     }
-    const sentences = para.split(/(?<=[。！？；.!?])\s*/).filter(Boolean);
+    // 断句标点含波斯语/阿拉伯语的 ؟ ؛ ۔（BBC 波斯语正文靠它们断句，
+    // 旧正则不认，整段只能硬切，容易从词中间切断喂给翻译接口）
+    const sentences = para.split(/(?<=[。！？；.!?؟؛۔])\s*/).filter(Boolean);
     let cur = "";
     const flush = () => {
       if (cur) {
@@ -610,8 +749,25 @@ export function splitIntoChunks(
     for (const s of sentences) {
       if (s.length > maxLen) {
         flush();
-        for (let i = 0; i < s.length; i += maxLen) {
-          chunks.push(s.slice(i, i + maxLen));
+        // 超长单句优先在词边界切（空格/阿拉伯逗号），不从词中间硬切；
+        // 无空格的中文等语言找不到边界时才硬切。切点保留分隔符，
+        // 同段块拼回去仍是原文。
+        let rest = s;
+        while (rest.length > maxLen) {
+          const window = rest.slice(0, maxLen);
+          const cut = Math.max(
+            window.lastIndexOf(" "),
+            window.lastIndexOf("،"),
+            window.lastIndexOf(","),
+            window.lastIndexOf("、"),
+          );
+          const at = cut >= maxLen * 0.6 ? cut + 1 : maxLen;
+          chunks.push(rest.slice(0, at));
+          paraOfChunk.push(pi);
+          rest = rest.slice(at);
+        }
+        if (rest) {
+          chunks.push(rest);
           paraOfChunk.push(pi);
         }
         continue;
@@ -665,6 +821,7 @@ export async function translateArticle(
       ),
     );
   if (rows[0]) {
+    let cached: string[] | null = null;
     try {
       const parsed = JSON.parse(rows[0].translatedJson) as unknown;
       if (
@@ -672,16 +829,31 @@ export async function translateArticle(
         parsed.length === paragraphs.length &&
         parsed.every((x) => typeof x === "string")
       ) {
-        return {
-          translated: parsed as string[],
-          fromCache: true,
-          ok: true,
-          provider: "cache",
-        };
+        cached = parsed as string[];
       }
     } catch {
       /* 缓存损坏当作未命中，重新翻译后覆盖 */
     }
+    // 质量校验上线前写入的垃圾译文（如 BBC 波斯语那篇）读取时复检：
+    // 逐段对照原文 + 整篇对照，任一不过就删掉该条并重新翻译，
+    // 合法缓存继续命中，不整表清空。
+    if (
+      cached &&
+      cached.every(
+        (t, i) => !paragraphs[i].trim() || isPlausibleTranslation(paragraphs[i], t, targetLang),
+      ) &&
+      isPlausibleTranslation(paragraphs.join("\n"), cached.join("\n"), targetLang)
+    ) {
+      return { translated: cached, fromCache: true, ok: true, provider: "cache" };
+    }
+    await db
+      .delete(articleTranslations)
+      .where(
+        and(
+          eq(articleTranslations.articleKey, key),
+          eq(articleTranslations.lang, targetLang),
+        ),
+      );
   }
 
   const { chunks, paraOfChunk } = splitIntoChunks(paragraphs);
@@ -695,8 +867,10 @@ export async function translateArticle(
   const attempted: string[] = [];
   const out: (string | null)[] = new Array(chunks.length).fill(null);
   const remainingIdx = () => out.flatMap((v, i) => (v === null ? [i] : []));
-  const validChunk = (t: string | null | undefined): t is string =>
-    typeof t === "string" && Boolean(t.trim()) && !isTranslationErrorText(t);
+  // 逐块质量校验：垃圾译文视为该提供方失败，留给下一家；
+  // 全部提供方都不过则整篇回原文，不缓存、不计成功。
+  const validChunk = (t: string | null | undefined, source: string): t is string =>
+    typeof t === "string" && isPlausibleTranslation(source, t, targetLang);
 
   /** 逐条提供方（Google / MyMemory）：并发 4，只翻未命中的块。 */
   async function tryPerItemArticle(
@@ -707,7 +881,7 @@ export async function translateArticle(
       while (queue.length > 0) {
         const i = queue.shift()!;
         const t = await fn(chunks[i], sourceLang, targetLang).catch(() => null);
-        if (validChunk(t)) out[i] = t;
+        if (validChunk(t, chunks[i])) out[i] = t;
       }
     });
     await Promise.all(workers);
@@ -728,7 +902,7 @@ export async function translateArticle(
       ).catch(() => null);
       if (!batch || batch.length !== group.length) continue;
       group.forEach((ci, j) => {
-        if (validChunk(batch[j])) out[ci] = batch[j];
+        if (validChunk(batch[j], chunks[ci])) out[ci] = batch[j];
       });
     }
   }
@@ -744,6 +918,7 @@ export async function translateArticle(
   const chainLabel = chain.join(" > ") || "none";
   const translatedChunks = out.every((x) => x !== null) ? (out as string[]) : null;
   if (!translatedChunks) {
+    recordStats(1, 0, now);
     return {
       translated: paragraphs,
       fromCache: false,
@@ -759,6 +934,18 @@ export async function translateArticle(
         .join(""),
     ),
   );
+  // 整篇再校验一次：逐块都过但拼起来复读/串话的也不缓存不算成功
+  if (!isPlausibleTranslation(paragraphs.join("\n"), translated.join("\n"), targetLang)) {
+    recordStats(1, 0, now);
+    return {
+      translated: paragraphs,
+      fromCache: false,
+      ok: false,
+      provider: chainLabel,
+      warning: `正文翻译质量校验未通过（已试：${attempted.join(" > ") || "无"}），已显示原文，未缓存垃圾译文`,
+    };
+  }
+  recordStats(1, 1, now);
   await db
     .insert(articleTranslations)
     .values({
@@ -767,6 +954,9 @@ export async function translateArticle(
       translatedJson: JSON.stringify(translated),
       createdAt: now,
     })
-    .onConflictDoNothing();
+    .onConflictDoUpdate({
+      target: [articleTranslations.articleKey, articleTranslations.lang],
+      set: { translatedJson: JSON.stringify(translated), createdAt: now },
+    });
   return { translated, fromCache: false, ok: true, provider: chainLabel };
 }
