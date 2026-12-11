@@ -349,6 +349,114 @@ describe("译文质量校验（2026-12-11 缓存污染修复）", () => {
   });
 });
 
+describe("翻译校验误杀修复（2026-12-11 央视中→英）", () => {
+  // 央视风格中文原文 129 字 → 正常英文译文 637 字母，比值 4.94、
+  // 二元组 distinct/total 0.360：旧规则（上限 3.5、二元组 < 0.4）两条
+  // 都会误杀，新规则必须放行；英文垃圾仍要拦住。
+  const zhPara =
+    "中央经济工作会议12月10日在北京举行。会议总结了今年经济工作，分析了当前经济形势，部署了明年经济工作。会议指出，我国经济运行总体平稳，稳中有进，高质量发展扎实推进，新质生产力加快培育，改革开放不断深化，民生保障持续加强，经济社会发展主要目标任务将顺利完成。";
+  const enPara =
+    "The Central Economic Work Conference was held in Beijing on December 10. The meeting reviewed this year's economic work, analyzed the current economic situation, and set out the tasks for next year's economic work. The conference noted that China's economy has remained generally stable with steady progress, high-quality development has advanced steadily, new quality productive forces have been cultivated at a faster pace, reform and opening up have continued to deepen, and people's livelihoods have been further safeguarded. The main targets and tasks for economic and social development this year will be accomplished as scheduled.";
+
+  test("中→英正常长译文（比值约 4.9）不误杀", () => {
+    expect(isPlausibleTranslation(zhPara, enPara, "en")).toBe(true);
+  });
+
+  test("中→英长英文整篇不误杀", () => {
+    expect(isPlausibleTranslation(zhPara.repeat(3), enPara.repeat(3), "en")).toBe(true);
+  });
+
+  test("英文复读垃圾仍被拦住", () => {
+    const garbageEn = ("blah blah blah blah blah blah blah blah blah blah ").repeat(6).trim();
+    expect(isPlausibleTranslation(zhPara, garbageEn, "en")).toBe(false);
+  });
+
+  const realFetch = globalThis.fetch;
+  let savedKeys: Record<string, string | undefined> = {};
+  let n = 2000;
+  const uniqUrl = () => `https://example.com/article-misfire/${++n}`;
+
+  beforeEach(() => {
+    savedKeys = {
+      TRANSLATION_API_KEY: process.env.TRANSLATION_API_KEY,
+      TRANSLATION_AZURE_KEY: process.env.TRANSLATION_AZURE_KEY,
+      TRANSLATION_AZURE_REGION: process.env.TRANSLATION_AZURE_REGION,
+      TRANSLATION_PROVIDER: process.env.TRANSLATION_PROVIDER,
+    };
+    delete process.env.TRANSLATION_API_KEY;
+    delete process.env.TRANSLATION_AZURE_KEY;
+    delete process.env.TRANSLATION_AZURE_REGION;
+    process.env.TRANSLATION_PROVIDER = "auto";
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    for (const [k, v] of Object.entries(savedKeys)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  function stubChain(opts: {
+    google?: "ok" | "fail" | "garbage";
+    mymemory?: "ok" | "fail" | "wrong-script";
+  }) {
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("translate.googleapis.com")) {
+        if (opts.google === "fail") return new Response("Sorry, automated queries", { status: 403 });
+        const text = opts.google === "garbage" ? ("blah ".repeat(60).trim()) : enPara;
+        return new Response(JSON.stringify([[[text, "orig"]]]), { status: 200 });
+      }
+      if (url.includes("api.mymemory.translated.net")) {
+        if (opts.mymemory === "fail") {
+          return new Response(
+            JSON.stringify({
+              responseData: { translatedText: "" },
+              responseStatus: 200,
+              quotaFinished: true,
+            }),
+            { status: 200 },
+          );
+        }
+        const text =
+          opts.mymemory === "wrong-script"
+            ? "这根本不是英文译文，而是一段中文，长度足够长，应当被质量校验拦下来。"
+            : enPara;
+        return new Response(
+          JSON.stringify({ responseData: { translatedText: text }, responseStatus: 200 }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`桩 fetch 未覆盖的地址：${url}`);
+    }) as typeof fetch;
+  }
+
+  test("正文走链路：Google 返回正常长英文译文整篇 ok=true", async () => {
+    stubChain({ google: "ok", mymemory: "ok" });
+    const r = await translateArticle(uniqUrl(), [zhPara], "en", "zh-Hans");
+    expect(r.ok).toBe(true);
+    expect(r.translated).toEqual([enPara]);
+    expect(r.provider).toContain("google");
+  });
+
+  test("校验拦下时 warning 写质量校验未通过，不写额度不足", async () => {
+    stubChain({ google: "garbage", mymemory: "wrong-script" });
+    const r = await translateArticle(uniqUrl(), [zhPara], "en", "zh-Hans");
+    expect(r.ok).toBe(false);
+    expect(r.warning).toMatch(/质量校验未通过/);
+    expect(r.warning).not.toMatch(/额度不足/);
+  });
+
+  test("提供方都失败时 warning 仍写额度不足/服务不可用", async () => {
+    stubChain({ google: "fail", mymemory: "fail" });
+    const r = await translateArticle(uniqUrl(), [zhPara], "en", "zh-Hans");
+    expect(r.ok).toBe(false);
+    expect(r.warning).toMatch(/额度不足或服务不可用/);
+    expect(r.warning).not.toMatch(/质量校验未通过/);
+  });
+});
+
 describe("垃圾译文不缓存、毒缓存自愈（2026-12-11）", () => {
   const realFetch = globalThis.fetch;
   let savedKeys: Record<string, string | undefined> = {};

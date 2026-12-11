@@ -193,7 +193,14 @@ export function isPlausibleTranslation(
   // 长度严重不成比例：截断残篇或复读膨胀
   if (sourceLetters >= 50) {
     const ratio = text.length / Math.max(1, source.trim().length);
-    if (ratio > 3.5 || ratio < 0.1) return false;
+    // 方向相关上限：中文源 → 拉丁文目标正常膨胀 3–4.5 倍（每汉字约
+    // 2–3 个英文字母加空格），实测正常中→英译文比值 3.96–4.21，
+    // 旧的 3.5 上限卡住的正是正常译文（2026-12-11 央视中→英误杀）。
+    // 其它方向（英→中译文变短、同系语言）保持 3.5。
+    const sourceHan = [...source].filter((c) => /\p{Script=Han}/u.test(c)).length;
+    const maxRatio =
+      sourceHan / Math.max(1, sourceLetters) > 0.5 && targetLang !== "zh-Hans" ? 5.0 : 3.5;
+    if (ratio > maxRatio || ratio < 0.1) return false;
   }
   if (sourceLetters >= 100 && letters.length < sourceLetters * 0.08) return false;
 
@@ -221,10 +228,13 @@ export function isPlausibleTranslation(
     const topTrigram = Math.max(...trigrams.values());
     if (topTrigram >= 10 && (topTrigram * 3) / norm.length >= 0.2) return false;
   }
-  if (norm.length >= 50) {
-    // 二元组多样性：正常中文段落 distinct/total 多在 0.6 以上，
-    // 复读垃圾会跌到 0.4 以下；同时要求最高频二元组确实刷屏，
-    // 避免误杀主题词集中的合法段落。
+  // 二元组多样性：只对中文目标生效。正常中文段落 distinct/total 多在
+  // 0.6 以上，复读垃圾会跌到 0.4 以下；同时要求最高频二元组确实刷屏，
+  // 避免误杀主题词集中的合法段落。拉丁文目标跳过这一条：拉丁字母的
+  // 二元组最多只有 26×26=676 种，任何稍长的正常英文比值都必然往 0.3
+  // 附近走（实测正常英文长译文 0.335），不是复读（2026-12-11 误杀）。
+  // 英文复读仍由上面的三元组复读与同词刷屏检查拦。
+  if (norm.length >= 50 && targetLang === "zh-Hans") {
     const bigrams = new Map<string, number>();
     for (let i = 0; i + 2 <= norm.length; i++) {
       const g = norm.slice(i, i + 2);
@@ -580,6 +590,9 @@ export async function translateTitles(
   const chain = resolveChain();
   let remaining = [...missed];
   const attempted: string[] = [];
+  // 至少一条拿到过提供方返回的译文、却被质量校验拦下：失败原因不是
+  // 额度/服务不可用，warning 要分开写（与正文 translateArticle 同理）。
+  let validationRejected = false;
 
   async function saveSuccess(item: TranslateItem & { key: string }, rawTranslated: string) {
     const translated = decodeEntities(rawTranslated);
@@ -624,6 +637,8 @@ export async function translateTitles(
         if (translated && isPlausibleTranslation(item.title, translated, targetLang)) {
           succeeded.add(item.key);
           await saveSuccess(item, translated);
+        } else if (translated) {
+          validationRejected = true;
         }
       }
     });
@@ -646,7 +661,10 @@ export async function translateTitles(
       ).catch(() => null);
       if (batch) {
         for (let j = 0; j < chunk.length; j++) {
-          if (!isPlausibleTranslation(chunk[j].title, batch[j], targetLang)) continue;
+          if (!isPlausibleTranslation(chunk[j].title, batch[j], targetLang)) {
+            if (typeof batch[j] === "string" && batch[j].trim()) validationRejected = true;
+            continue;
+          }
           succeeded.add(chunk[j].key);
           await saveSuccess(chunk[j], batch[j]);
         }
@@ -685,8 +703,12 @@ export async function translateTitles(
     const azureHint = isAzureConfigured()
       ? ""
       : "（未配 Azure 保底：配 TRANSLATION_AZURE_KEY + TRANSLATION_AZURE_REGION 可走微软官方 F0 免费层，每月 200 万字符）";
+    // 校验拦下的失败单独说明，别只写“免费翻译全部失败”误导排查。
+    const validationHint = validationRejected
+      ? "；其中部分译文未通过质量校验，未缓存"
+      : "";
     warning =
-      `免费翻译全部失败，部分标题已返回原文（已试：${attempted.join(" > ") || "无"}${azureHint}；` +
+      `免费翻译全部失败，部分标题已返回原文（已试：${attempted.join(" > ") || "无"}${azureHint}${validationHint}；` +
       `也可配置 TRANSLATION_API_KEY 走 LLM 翻译）`;
   }
 
@@ -869,8 +891,16 @@ export async function translateArticle(
   const remainingIdx = () => out.flatMap((v, i) => (v === null ? [i] : []));
   // 逐块质量校验：垃圾译文视为该提供方失败，留给下一家；
   // 全部提供方都不过则整篇回原文，不缓存、不计成功。
-  const validChunk = (t: string | null | undefined, source: string): t is string =>
-    typeof t === "string" && isPlausibleTranslation(source, t, targetLang);
+  // validationRejected：至少一块拿到过提供方返回的译文、却被质量校验
+  // 拦下——这时失败原因不是额度/服务不可用，warning 要分开写，
+  // 否则下次还会查错方向（2026-12-11 央视中→英误杀教训）。
+  let validationRejected = false;
+  const validChunk = (t: string | null | undefined, source: string): t is string => {
+    if (typeof t !== "string") return false;
+    if (isPlausibleTranslation(source, t, targetLang)) return true;
+    validationRejected = true;
+    return false;
+  };
 
   /** 逐条提供方（Google / MyMemory）：并发 4，只翻未命中的块。 */
   async function tryPerItemArticle(
@@ -919,12 +949,16 @@ export async function translateArticle(
   const translatedChunks = out.every((x) => x !== null) ? (out as string[]) : null;
   if (!translatedChunks) {
     recordStats(1, 0, now);
+    // 校验拦下的失败单独报“质量校验未通过”，别再写“免费额度不足”：
+    // 提供方可能根本没失败，是校验把好译文拦了，文案要区分开。
     return {
       translated: paragraphs,
       fromCache: false,
       ok: false,
       provider: chainLabel,
-      warning: `正文翻译失败（已试：${attempted.join(" > ") || "无"}；免费额度不足或服务不可用），已显示原文`,
+      warning: validationRejected
+        ? `正文翻译质量校验未通过（已试：${attempted.join(" > ") || "无"}），已显示原文，未缓存垃圾译文`
+        : `正文翻译失败（已试：${attempted.join(" > ") || "无"}；免费额度不足或服务不可用），已显示原文`,
     };
   }
   const translated = paragraphs.map((_, pi) =>
