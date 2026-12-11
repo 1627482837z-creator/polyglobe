@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { normalizeUrl, parseRssItems } from "./rss";
+import { normalizeUrl, parseArabicFeedDate, parseFeedDate, parseRssItems } from "./rss";
 
 describe("normalizeUrl", () => {
   test("统一 https、小写 host、去 www.、去末尾斜杠、去 fragment", () => {
@@ -51,5 +51,30 @@ describe("parseRssItems", () => {
   test("空 XML 返回空数组", () => {
     expect(parseRssItems("")).toEqual([]);
     expect(parseRssItems("<rss></rss>")).toEqual([]);
+  });
+});
+
+describe("阿拉伯语日期（Youm7）", () => {
+  test("ص 上午 / م 下午，开罗冬时 +02", () => {
+    // 2026-12-11 04:00 开罗 = 02:00 UTC
+    expect(new Date(parseArabicFeedDate("الجمعة، 11 ديسمبر 2026 04:00 ص")).toISOString())
+      .toBe("2026-12-11T02:00:00.000Z");
+    // 2026-12-10 22:18 开罗 = 20:18 UTC
+    expect(new Date(parseArabicFeedDate("الخميس، 10 ديسمبر 2026 10:18 م")).toISOString())
+      .toBe("2026-12-10T20:18:00.000Z");
+    // 12:05 ص = 00:05
+    expect(new Date(parseArabicFeedDate("الجمعة، 11 ديسمبر 2026 12:05 ص")).toISOString())
+      .toBe("2026-12-10T22:05:00.000Z");
+  });
+  test("parseFeedDate 标准格式优先，坏串返回 NaN 不抛错", () => {
+    expect(parseFeedDate("Fri, 11 Dec 2026 02:00:00 GMT"))
+      .toBe(Date.parse("Fri, 11 Dec 2026 02:00:00 GMT"));
+    expect(Number.isNaN(parseFeedDate("不是日期"))).toBe(true);
+  });
+  test("Youm7 形态条目 publishedAt 为真实时间而非抓取时间", () => {
+    const xml = `<rss><channel><item><title>عنوان الخبر هنا طويل بما يكفي</title><link><![CDATA[https://www.youm7.com/story/2026/12/11/x/1]]></link><pubDate>الجمعة، 11 ديسمبر 2026 04:00 ص</pubDate></item></channel></rss>`;
+    const items = parseRssItems(xml);
+    expect(items).toHaveLength(1);
+    expect(items[0].publishedAt).toBe("2026-12-11T02:00:00.000Z");
   });
 });

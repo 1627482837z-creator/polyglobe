@@ -1,5 +1,5 @@
 import { describe, expect, test} from "bun:test";
-import { cleanTextParagraphs, extractArticleRegex, isCodeJunk} from "./article";
+import { cleanTextParagraphs, extractArticleRegex, extractStructuredBody, isCodeJunk} from "./article";
 
 // 2026-12-11 乱码杂质回归：线上实测央视混播放器 JS、中新网混畅言
 // 评论 JS、BBC 混图片说明样板。修法是正文出口统一过滤，见 article.ts。
@@ -69,5 +69,23 @@ const out = cleanTextParagraphs([
 ]);
 expect(out).toHaveLength(1);
 expect(out[0]).toContain("\u201c引号段落\u201d");
+});
+});
+
+describe("结构化正文兜底（RIA 类 div/JSON-LD）", () => {
+test("div.article__text 段落块可提取（无 <p>）", () => {
+const html = `<html><body><div class="article__text">Это первый абзац новости, достаточно длинный для прохождения фильтра длины абзаца в извлечении.</div><div class="article__text">Это второй абзац с подробностями события и комментариями официальных лиц и очевидцев происшествия.</div></body></html>`;
+const out = extractStructuredBody(html);
+expect(out).toHaveLength(2);
+expect(out[0]).toContain("первый абзац");
+});
+test("JSON-LD articleBody 可提取", () => {
+const body = "First paragraph of the structured article body with enough detail about the event and reactions.\\nSecond paragraph continues with background information and what happens next according to officials.";
+const html = `<html><head><script type="application/ld+json">${JSON.stringify({"@type":"NewsArticle",articleBody:body.replace(/\\n/g,"\n")})}</script></head><body></body></html>`;
+const out = extractStructuredBody(html);
+expect(out.join("")).toContain("First paragraph");
+});
+test("无结构化正文返回空数组不编造", () => {
+expect(extractStructuredBody("<html><body><p>短</p></body></html>")).toEqual([]);
 });
 });

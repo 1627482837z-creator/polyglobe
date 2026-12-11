@@ -71,8 +71,16 @@ export const MAX_SUPPLEMENT_PER_CHANNEL = 12;
  * + 健康档剩余 in/th/vn/nz/es，每频道审计推荐前 2 源；
  * us/au 各补第三源（ABC News/SMH，审计备选，Guardian AU/NPR
  * 对 Railway 出口 403 时兜底）。
- * 未接（下一批）：部分健康 14（kz/ru/jp/ir/sa/eg/it/ua/ng/ke/ca/mx/ar/cl）；
- * 严重不足 mn（先定语言）/za（待复测 SABC）。
+ * 部分健康第一批（2026-12-11，老大确认“部分健康批次照做”）：
+ * kz/ru/jp/ir/sa/eg/it 共 7 频道，每频道审计推荐 2-3 源。
+ * 兼容项：Youm7 阿语日期（rss.ts parseArabicFeedDate）、RIA 正文在
+ * div/JSON-LD（article.ts 结构化兜底）、ANSA /native/ 广告与
+ * Al-Masry 信息图按 excludeUrlContains 过滤、计量墙信号源（朝日等）
+ * 排序靠后靠健康记录 articleSuccessRate 监控衰减、沙特阿语优先
+ * 英文源标注补充、伊朗/俄罗斯保留 Google 发现层兜底（架构默认）。
+ * NHK robots 对 xml 路径 Disallow 不接；硬付费墙/正文 403 源不接不虚标。
+ * 未接（下一批）：部分健康第二批 ua/ng/ke/ca/mx/ar/cl；
+ * 严重不足 mn（先定语言）/za（待复测 SABC）；th/fr 遗留不扩大。
  */
 export type DirectRssSourceConfig = {
   id: string;
@@ -81,6 +89,8 @@ export type DirectRssSourceConfig = {
   url: string;
   language: string;
   priority: number;
+  /** URL 含任一子串的条目不进候选池（广告/信息图等非正文条目） */
+  excludeUrlContains?: string[];
 };
 
 export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
@@ -154,6 +164,49 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     // El País 计量付费墙风险，排序靠后，健康记录监控可读率衰减
     { id: "el-pais-rss", name: "El País", url: "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada", language: "es", priority: 2 },
   ],
+  // —— 部分健康第一批（2026-12-11）——
+  kz: [
+    { id: "tengrinews-en-rss", name: "Tengrinews", url: "https://en.tengrinews.kz/news.rss", language: "en", priority: 1 },
+    { id: "astana-times-rss", name: "The Astana Times", url: "https://astanatimes.com/feed/", language: "en", priority: 2 },
+  ],
+  ru: [
+    // 俄罗斯源稳定性靠熔断/健康记录监控，Google 发现层保留兜底
+    { id: "interfax-rss", name: "Интерфакс", url: "https://www.interfax.ru/rss.asp", language: "ru", priority: 1 },
+    { id: "meduza-rss", name: "Meduza", url: "https://meduza.io/rss/all", language: "ru", priority: 2 },
+    // RIA 正文在 div.article__text / JSON-LD，无 <p>，靠 Readability +
+    // article.ts 结构化兜底提取；TASS 正文存根页不接
+    { id: "ria-rss", name: "РИА Новости", url: "https://ria.ru/export/rss2/archive/index.xml", language: "ru", priority: 3 },
+  ],
+  jp: [
+    { id: "mainichi-rss", name: "毎日新聞", url: "https://mainichi.jp/rss/etc/mainichi-flash.rss", language: "ja", priority: 1 },
+    // NHK robots 对 xml 路径 Disallow 不接；朝日审计时正文超时，
+    // 2026-12-11 复测 3 篇正文可读（计量墙信号，排序靠后、健康监控衰减）
+    { id: "asahi-rss", name: "朝日新聞", url: "https://rss.asahi.com/rss/asahi/newsheadlines.rdf", language: "ja", priority: 2 },
+  ],
+  ir: [
+    // 伊朗源在海外出口稳定性须监控（制裁/地理封锁风险），Google 兜底保留；
+    // IRNA 正文 JS 等待页不可读、Press TV 本机断连，均不接
+    { id: "tehran-times-rss", name: "Tehran Times", url: "https://www.tehrantimes.com/rss", language: "en", priority: 1 },
+    { id: "mehr-en-rss", name: "Mehr News", url: "https://en.mehrnews.com/rss", language: "en", priority: 2 },
+  ],
+  sa: [
+    // 阿语优先：Asharq 为泛阿拉伯媒体（本土阿语源 Al Arabiya/Sabq 反爬、
+    // SPA 无官方 RSS）；Arab News 为英文补充，名称明示，不冒充阿语源
+    { id: "asharq-rss", name: "الشرق الأوسط", url: "https://aawsat.com/feed", language: "ar", priority: 1 },
+    { id: "arab-news-rss", name: "Arab News（英文补充）", url: "https://www.arabnews.com/rss.xml", language: "en", priority: 2 },
+  ],
+  eg: [
+    // Youm7 pubDate 为阿拉伯语字符串，rss.ts parseArabicFeedDate 解析
+    { id: "youm7-rss", name: "اليوم السابع", url: "https://www.youm7.com/rss/SectionRss?SectionID=65", language: "ar", priority: 1 },
+    // 信息图条目正文 403，过滤后只留 details 正文条目
+    { id: "almasryalyoum-rss", name: "المصري اليوم", url: "https://www.almasryalyoum.com/rss/rssfeeds", language: "ar", priority: 2, excludeUrlContains: ["/news/infographics/"] },
+  ],
+  it: [
+    { id: "rainews-rss", name: "RaiNews", url: "https://www.rainews.it/rss/tutti", language: "it", priority: 1 },
+    { id: "repubblica-rss", name: "la Repubblica", url: "https://www.repubblica.it/rss/homepage/rss2.0.xml", language: "it", priority: 2 },
+    // ANSA feed 混 native 广告文，过滤 /native/；新鲜度滞后靠分档降权
+    { id: "ansa-rss", name: "ANSA", url: "https://www.ansa.it/sito/ansait_rss.xml", language: "it", priority: 3, excludeUrlContains: ["/native/"] },
+  ],
 };
 
 export function hasDirectRssConfig(channelId: string): boolean {
@@ -184,6 +237,9 @@ export function validateDirectRssConfig(
       if (priorities.has(src.priority))
         problems.push(`${channelId}: 优先级重复 ${src.priority}`);
       priorities.add(src.priority);
+      for (const pat of src.excludeUrlContains ?? [])
+        if (!pat.trim())
+          problems.push(`${channelId}/${src.id}: excludeUrlContains 含空串`);
     }
   }
   return problems;
@@ -445,11 +501,15 @@ async function fetchRssSource(
   source: string,
   urlSource: DirectSourceId,
   limit: number,
+  excludeUrlContains: string[] = [],
 ): Promise<DirectItem[]> {
   const xml = await fetchText(feedUrl);
   const items = parseRssItems(xml);
   const out: DirectItem[] = [];
   for (const it of items) {
+    // 广告/信息图等非正文条目（ANSA /native/、Al-Masry infographics）
+    // 不进候选池，避免虚标可读
+    if (excludeUrlContains.some((pat) => it.url.includes(pat))) continue;
     const d = toDirectItem(it.title, it.url, source, it.publishedAt, urlSource);
     if (d) out.push(d);
     if (out.length >= limit) break;
@@ -477,7 +537,8 @@ function configSpecs(channelId: string): SupplementSpec[] {
       url: cfg.url,
       language: cfg.language,
       priority: cfg.priority,
-      run: (limit: number) => fetchRssSource(cfg.url, cfg.name, cfg.id, limit),
+      run: (limit: number) =>
+        fetchRssSource(cfg.url, cfg.name, cfg.id, limit, cfg.excludeUrlContains ?? []),
     }));
 }
 

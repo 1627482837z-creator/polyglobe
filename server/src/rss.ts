@@ -89,6 +89,43 @@ export function parseRssItems(xml: string): NewsItem[] {
   return parseRss(xml);
 }
 
+/**
+ * 阿拉伯语本地化日期（Youm7 实测格式，2026-12-11）：
+ * “الجمعة، 11 ديسمبر 2026 04:00 ص” / “الخميس، 10 ديسمبر 2026 10:18 م”，
+ * ص=上午、م=下午，埃及月名（يناير…ديسمبر），时区开罗（冬 +02、夏令时约 +03）。
+ * Date.parse 解不了这种串，旧逻辑会以抓取时间近似——新鲜度判断随之失真，
+ * 故单独解析。阿拉伯-印度数字（٠١٢٣…）一并归一。解不了返回 NaN。
+ */
+const ARABIC_MONTHS: Record<string, number> = {
+  "يناير": 0, "فبراير": 1, "مارس": 2, "أبريل": 3, "ابريل": 3,
+  "مايو": 4, "يونيو": 5, "يوليو": 6, "أغسطس": 7, "اغسطس": 7,
+  "سبتمبر": 8, "أكتوبر": 9, "اكتوبر": 9, "نوفمبر": 10, "ديسمبر": 11,
+};
+
+export function parseArabicFeedDate(raw: string): number {
+  const s = raw.replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
+  const m = s.match(/(\d{1,2})\s+(\S+)\s+(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([صم])?/);
+  if (!m) return NaN;
+  const month = ARABIC_MONTHS[m[2]];
+  if (month === undefined) return NaN;
+  let hour = Number(m[4]);
+  if (m[7] === "م" && hour < 12) hour += 12;
+  if (m[7] === "ص" && hour === 12) hour = 0;
+  // 开罗夏令时近似：5-9 月 +03，其余 +02（4 月底/10 月底切换周误差 1 小时，
+  // 只影响新鲜度分档边界，不影响条目取舍）
+  const offsetH = month >= 4 && month <= 8 ? 3 : 2;
+  return Date.UTC(
+    Number(m[3]), month, Number(m[1]), hour - offsetH,
+    Number(m[5]), Number(m[6] ?? 0),
+  );
+}
+
+/** feed 日期统一入口：标准格式走 Date.parse，失败再试阿拉伯语本地化格式。 */
+export function parseFeedDate(raw: string): number {
+  const std = Date.parse(raw);
+  return Number.isFinite(std) ? std : parseArabicFeedDate(raw);
+}
+
 function parseRss(xml: string): NewsItem[] {
   const items: NewsItem[] = [];
   const blocks = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) ?? [];
@@ -107,7 +144,7 @@ function parseRss(xml: string): NewsItem[] {
     // （如 Hankyoreh 无 pubDate、个别源本地化日期串）时以抓取时间近似，
     // 绝不因一条坏日期让整个 feed 解析抛错。
     const pubDate = pickTag(block, "pubDate") ?? pickTag(block, "dc:date");
-    const parsed = pubDate ? Date.parse(pubDate) : NaN;
+    const parsed = pubDate ? parseFeedDate(pubDate) : NaN;
     const publishedAt = Number.isFinite(parsed)
       ? new Date(parsed).toISOString()
       : new Date().toISOString();

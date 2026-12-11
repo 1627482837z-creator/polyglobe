@@ -319,6 +319,42 @@ function extractImages(contentHtml: string, baseUrl: string): { src: string; alt
 }
 
 /**
+ * 结构化正文兜底（2026-12-11 RIA 兼容）：RIA 等站正文不在 <p> 里，
+ * 而在 div.article__text 段落块与 JSON-LD articleBody。Readability
+ * 通常能提 div 正文，此兜底在其失败/太短时接住，不编造、不绕墙：
+ * 1) JSON-LD articleBody（NewsArticle 等结构化数据）；
+ * 2) class 含 article__text / article-text 的 div 块文本。
+ */
+export function extractStructuredBody(html: string): string[] {
+  for (const m of html.matchAll(
+    /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi,
+  )) {
+    try {
+      const data = JSON.parse(m[1].trim()) as unknown;
+      const nodes = Array.isArray(data) ? data : [data];
+      for (const node of nodes) {
+        const body = (node as { articleBody?: unknown })?.articleBody;
+        if (typeof body === "string" && body.trim().length >= 60) {
+          const paras = cleanTextParagraphs(
+            body.split(/\n+/).map((x) => x.trim()).filter(Boolean),
+          );
+          if (paras.join("").length >= 60) return paras;
+        }
+      }
+    } catch {
+      /* JSON-LD 解析失败跳过，继续下一块 */
+    }
+  }
+  const blocks = [
+    ...html.matchAll(
+      /<div[^>]+class=["'][^"']*article(?:__text|-text)[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi,
+    ),
+  ].map((m) => stripTags(m[1]));
+  const paras = cleanTextParagraphs(blocks.filter((b) => b.length >= 20));
+  return paras.join("").length >= 60 ? paras : [];
+}
+
+/**
  * 正文提取（多级降级，取两者中正文更长的）：
  * 1. Readability + linkedom；2. 正则提取器（直接读 <p>，央视把正文 <p>
  *    写在 script 字符串里时只有它能提到）；两者都跑，取总字数多的那个
@@ -392,11 +428,15 @@ function extractContent(
   } catch {
     /* 走三级 */
   }
-  // 取两者中正文总字数多的；都不够 60 字才走三级短讯兜底。
+  // 取三者中正文总字数多的（结构化兜底接 RIA 类 div/JSON-LD 正文）；
+  // 都不够 60 字才走三级短讯兜底。
+  const sParas = extractStructuredBody(html);
   const rChars = rParas.join("").length;
   const xChars = xParas.join("").length;
-  if (Math.max(rChars, xChars) >= 60) {
-    const useR = rChars >= xChars;
+  const sChars = sParas.join("").length;
+  if (Math.max(rChars, xChars, sChars) >= 60) {
+    const useR = rChars >= xChars && rChars >= sChars;
+    const useS = !useR && sChars >= xChars;
     let images = useR ? rImages : [];
     if (images.length === 0) {
       const og = html.match(
@@ -413,7 +453,7 @@ function extractContent(
     const title = (useR ? rTitle : xTitle) || fallbackTitle;
     return {
       title: title.replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim() || fallbackTitle,
-      paragraphs: (useR ? rParas : xParas).map((x) => x.slice(0, 2000)),
+      paragraphs: (useR ? rParas : useS ? sParas : xParas).map((x) => x.slice(0, 2000)),
       images,
       publishedAt,
     };
