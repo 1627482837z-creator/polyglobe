@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { normalizeUrl, parseArabicFeedDate, parseFeedDate, parseRssItems, parseSpanishFeedDate } from "./rss";
+import { normalizeUrl, parseArabicFeedDate, parseFeedDate, parseRssItems } from "./rss";
 
 describe("normalizeUrl", () => {
   test("统一 https、小写 host、去 www.、去末尾斜杠、去 fragment", () => {
@@ -70,16 +70,6 @@ describe("阿拉伯语日期（Youm7）", () => {
     expect(parseFeedDate("Fri, 11 Dec 2026 02:00:00 GMT"))
       .toBe(Date.parse("Fri, 11 Dec 2026 02:00:00 GMT"));
     expect(Number.isNaN(parseFeedDate("不是日期"))).toBe(true);
-  });
-  test("西班牙语日期（SinEmbargo）：Dic/Abr 月缩写与时区偏移", () => {
-    expect(new Date(parseSpanishFeedDate("Jue, 10 Dic 2026 20:06:40 +0000")).toISOString())
-      .toBe("2026-12-10T20:06:40.000Z");
-    expect(new Date(parseSpanishFeedDate("Vie, 03 Abr 2026 08:00:00 -0600")).toISOString())
-      .toBe("2026-04-03T14:00:00.000Z");
-    expect(Number.isNaN(parseSpanishFeedDate("10 Xyz 2026 20:06:40 +0000"))).toBe(true);
-    // parseFeedDate 兜底链能解西语串
-    expect(parseFeedDate("Jue, 10 Dic 2026 20:06:40 +0000"))
-      .toBe(Date.UTC(2026, 11, 10, 20, 6, 40));
   });
   test("Youm7 形态条目 publishedAt 为真实时间而非抓取时间", () => {
     const xml = `<rss><channel><item><title>عنوان الخبر هنا طويل بما يكفي</title><link><![CDATA[https://www.youm7.com/story/2026/12/11/x/1]]></link><pubDate>الجمعة، 11 ديسمبر 2026 04:00 ص</pubDate></item></channel></rss>`;

@@ -85,20 +85,8 @@ function pickTag(block: string, tag: string): string | null {
   return m ? decodeEntities(m[1]).trim() : null;
 }
 
-export function parseRssItems(
-  xml: string,
-  opts: { includeBody?: boolean } = {},
-): NewsItem[] {
-  return parseRss(xml, opts.includeBody ?? false);
-}
-
-/** 原样取标签内容：只剥 CDATA，不解码实体（正文 HTML 交给清洗链处理）。 */
-function pickRawTag(block: string, tag: string): string | null {
-  const m = block.match(
-    new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, "i"),
-  );
-  if (!m) return null;
-  return m[1].replace(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/, "$1").trim();
+export function parseRssItems(xml: string): NewsItem[] {
+  return parseRss(xml);
 }
 
 /**
@@ -132,47 +120,13 @@ export function parseArabicFeedDate(raw: string): number {
   );
 }
 
-/**
- * 西班牙语本地化日期（SinEmbargo 实测格式，2026-12-11）：
- * “Jue, 10 Dic 2026 20:06:40 +0000”，星期/月份为西语缩写，
- * Date.parse 解不了（Dic/Abr/Ago 等非英文月缩写）。只认
- * “日 月缩写 年 时:分:秒 [时区]”形态，时区缺省按 UTC。解不了返回 NaN。
- */
-const SPANISH_MONTHS: Record<string, number> = {
-  ene: 0, feb: 1, mar: 2, abr: 3, may: 4, jun: 5,
-  jul: 6, ago: 7, sep: 8, sept: 8, oct: 9, nov: 10, dic: 11,
-};
-
-export function parseSpanishFeedDate(raw: string): number {
-  const m = raw.match(
-    /(\d{1,2})\s+([A-Za-z]{3,4})\.?\s+(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([+-]\d{2}:?\d{2}|GMT|UTC)?/i,
-  );
-  if (!m) return NaN;
-  const month = SPANISH_MONTHS[m[2].toLowerCase()];
-  if (month === undefined) return NaN;
-  let offsetMs = 0;
-  const tz = m[7]?.toUpperCase();
-  if (tz && tz !== "GMT" && tz !== "UTC") {
-    const tm = tz.match(/^([+-])(\d{2}):?(\d{2})$/);
-    if (!tm) return NaN;
-    offsetMs = (tm[1] === "-" ? -1 : 1) *
-      (Number(tm[2]) * 60 + Number(tm[3])) * 60_000;
-  }
-  return Date.UTC(
-    Number(m[3]), month, Number(m[1]),
-    Number(m[4]), Number(m[5]), Number(m[6] ?? 0),
-  ) - offsetMs;
-}
-
-/** feed 日期统一入口：标准格式走 Date.parse，失败再试阿语/西语本地化格式。 */
+/** feed 日期统一入口：标准格式走 Date.parse，失败再试阿拉伯语本地化格式。 */
 export function parseFeedDate(raw: string): number {
   const std = Date.parse(raw);
-  if (Number.isFinite(std)) return std;
-  const ar = parseArabicFeedDate(raw);
-  return Number.isFinite(ar) ? ar : parseSpanishFeedDate(raw);
+  return Number.isFinite(std) ? std : parseArabicFeedDate(raw);
 }
 
-function parseRss(xml: string, includeBody = false): NewsItem[] {
+function parseRss(xml: string): NewsItem[] {
   const items: NewsItem[] = [];
   const blocks = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) ?? [];
   for (const block of blocks) {
@@ -194,15 +148,7 @@ function parseRss(xml: string, includeBody = false): NewsItem[] {
     const publishedAt = Number.isFinite(parsed)
       ? new Date(parsed).toISOString()
       : new Date().toISOString();
-    const item: NewsItem = { rank: 0, title, url: link, source, publishedAt };
-    if (includeBody) {
-      // 只认 content:encoded / Atom content 全文，description 永不作正文
-      const body = pickRawTag(block, "content:encoded") ?? pickRawTag(block, "content");
-      if (body) item.feedBodyHtml = body;
-      const desc = pickTag(block, "description");
-      if (desc) item.feedDescriptionLength = desc.replace(/<[^>]*>/g, " ").trim().length;
-    }
-    items.push(item);
+    items.push({ rank: 0, title, url: link, source, publishedAt });
   }
   return items;
 }

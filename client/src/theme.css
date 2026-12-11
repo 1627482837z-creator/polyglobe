@@ -1,5 +1,5 @@
 /* POLYGLOBE 3D · 情报图层 — 主题样式
-   玻璃拟态克制使用：只用于顶层面板（顶栏、侧栏、播报区、详情卡），
+   玻璃拟态克制使用：只用于顶层面板（顶栏、侧栏、详情卡），
    文字密集区（列表、流、卡片内文）用实底，保证可读性。
    注意：color-scheme 是液态玻璃判断明暗的依据——引擎取最近的不透明
    背景色，而页面背景是渐变图（background-color 全透明），最终回落到
@@ -72,7 +72,7 @@ button { font-family: var(--font); }
 .app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
 
 /* ---------- 入场动画（2026-12-10 加：演示第一眼） ----------
-   地球舞台轻微放大淡入，顶栏/播报区上浮淡入，左右栏只淡入不位移——
+   地球舞台轻微放大淡入，顶栏上浮淡入，左右栏只淡入不位移——
    侧栏在手机端靠 transform 做抽屉滑入，动 transform 会顶掉抽屉状态，所以不碰它。
    prefers-reduced-motion 下全局已有 animation: none 的兜底。 */
 @keyframes pg-stage-in {
@@ -90,7 +90,6 @@ button { font-family: var(--font); }
 .topbar { animation: pg-fade-up var(--pg-dur-page) var(--pg-ease-out) both; }
 .stage { animation: pg-stage-in var(--pg-dur-show) var(--pg-ease-out) both; }
 .sidebar.left, .sidebar.right { animation: pg-fade var(--pg-dur-page) var(--pg-ease-out) 0.08s both; }
-.broadcast { animation: pg-fade-up var(--pg-dur-page) var(--pg-ease-out) 0.1s both; }
 
 /* 玻璃只用于顶层面板 */
 .glass {
@@ -177,7 +176,6 @@ button { font-family: var(--font); }
 .error-fallback strong, .globe-error strong { color: var(--text); font-size: 14px; }
 .error-fallback-detail { font-size: 11.5px; word-break: break-all; margin: 0; }
 .globe-error, .globe-loading { justify-content: center; height: 100%; }
-.broadcast-paused { font-size: 11.5px; color: var(--muted); font-weight: 400; margin-left: 6px; white-space: normal; }
 
 /* 移动端抽屉遮罩：仅窄屏显示，点空白处关闭抽屉（2026-12-10 移动端移植合入）。
    本地渲染为 <button>（可键盘操作），故保留 border/padding/cursor 复位；
@@ -356,21 +354,6 @@ button { font-family: var(--font); }
 .hot-reason { flex-basis: 100%; font-size: 11.5px; color: var(--muted); }
 .hot-meta { flex-basis: 100%; font-size: 11px; color: var(--muted); }
 
-/* ---------- 播报区 ---------- */
-.broadcast {
-  margin: 0 12px 12px; padding: 10px 12px; border-radius: var(--radius);
-  display: flex; flex-direction: column; gap: 8px;
-}
-.broadcast-chips {
-  display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px;
-  /* 首尾各留 4px 内边距 + 滚动内边距，静止时首尾芯片不再半截
-     （此前左侧只剩“坦 新”、右侧“印度”只露一半）。两侧渐隐提示可滚动。 */
-  padding-inline: 4px;
-  scroll-padding-inline: 4px;
-  scrollbar-width: thin;
-  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 4%, #000 92%, transparent 100%);
-  mask-image: linear-gradient(90deg, transparent 0, #000 4%, #000 92%, transparent 100%);
-}
 .chip {
   border: 1px solid var(--glass-border); background: var(--solid-1); color: var(--text);
   padding: 5px 10px; border-radius: 999px; font-size: 12.5px; cursor: pointer; white-space: nowrap;
@@ -384,15 +367,6 @@ button { font-family: var(--font); }
 .chip.active { background: #0369a1; color: #fff; border-color: #0369a1; }
 .chip.active .dot-new { background: #fff; color: #b91c1c; }
 .chip.danger { color: #fca5a5; }
-.broadcast-list { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.broadcast-title { font-weight: 700; font-size: 14px; white-space: nowrap; }
-.broadcast-item {
-  background: none; border: none; color: var(--text); font-size: 13px; cursor: pointer;
-  text-align: left; padding: 2px 0; max-width: 46ch;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  transition: color var(--pg-dur-micro) var(--pg-ease-out);
-}
-.broadcast-item:hover { color: var(--accent); text-decoration: underline; }
 
 /* ---------- 详情卡 ----------
    移动端卡死修复（2026-12-10）：遮罩 z-index 提到 80，高于顶栏（60），
@@ -511,7 +485,6 @@ html[data-theme="dark"] .badge-readable {
   .iss-chip { font-size: 11px; padding: 5px 8px; }
   .icon-btn { width: 36px; height: 36px; min-width: 36px; }
   .mobile-btn-label { font-size: 12px; margin-left: 2px; }
-  .broadcast { margin: 0 8px 8px; }
   .mobile-only { display: inline-flex; align-items: center; justify-content: center; }
   .sidebar {
     position: fixed; top: 0; bottom: 0; z-index: 65; width: min(320px, 86vw);
@@ -519,7 +492,7 @@ html[data-theme="dark"] .badge-readable {
     border-radius: 0 var(--radius) var(--radius) 0;
     /* 抽屉 z-index 65：高于顶栏（60），打开时搜索框/图层/收起按钮不再被
        顶栏卡片盖住；低于站内阅读弹窗（70）。关闭时彻底隐藏且不可点：
-       离屏的抽屉不再遮挡内容，也不再透出“自动播报”等幽灵文字。
+       离屏的抽屉不再遮挡内容，也不再透出幽灵文字。
        复测基线（线上站 2026-12-10 19:59-20:02）第 1、2 项。 */
     visibility: hidden; pointer-events: none;
     /* 顶部留安全区，避免刘海/状态栏盖住搜索框 */
@@ -532,7 +505,7 @@ html[data-theme="dark"] .badge-readable {
   .sidebar.collapsed { width: min(320px, 86vw); }
   .stage { min-height: 44vh; }
   .hud-hint { display: none; }
-  /* HUD 移到舞台顶部（P1-4）：原来贴底会被播报区遮住一半 */
+  /* HUD 移到舞台顶部（P1-4）：原来贴底会被遮住一半 */
   .hud { font-size: 12px; padding: 6px 10px; top: 12px; bottom: auto; }
   .hud-legend { font-size: 11px; gap: 8px; }
   .modal-backdrop { align-items: flex-end; padding: 0; }
@@ -545,21 +518,15 @@ html[data-theme="dark"] .badge-readable {
     width: 100%; max-height: 80vh; max-height: 80dvh;
     border-radius: var(--radius) var(--radius) 0 0;
   }
-  /* 底部 Top 10 标题：移动端允许换行到两行，不再单行“…”截断前半句 */
-  .broadcast-item {
-    max-width: 92vw; white-space: normal;
-    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
-    overflow: hidden; line-height: 1.5;
-  }
   /* 触摸目标不小于 36px；输入框 16px 防止 iOS 聚焦时自动放大 */
   .icon-btn { width: 36px; height: 36px; }
   .search-box input { font-size: 16px; }
-  /* Toast 改放顶部，不再盖住底部播报第 3、4 条标题 */
+  /* Toast 改放顶部，不再盖住底部内容 */
   .toast { bottom: auto; top: 76px; }
 }
 
 @media (max-width: 640px) {
-  /* 保持 960px 断点的顶部 Toast，不再回到底部盖住播报区 */
+  /* 保持 960px 断点的顶部 Toast，不再回到底部 */
   .toast { bottom: auto; top: 70px; }
 }
 

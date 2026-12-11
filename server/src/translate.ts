@@ -26,30 +26,21 @@ import { articleTranslations, translations } from "./schema";
  * 不支持的语言诚实报错；全部提供方失败时逐条回原文（ok=false，不缓存）。
  */
 
-/** 下拉框提供的 17 种目标语言（与原项目一致）。 */
+/** 下拉框提供的目标语言（2026-12-11 收窄：只支持中文和英语）。 */
 export const SUPPORTED_LANGS = [
-  { code: "en", name: "English" },
   { code: "zh-Hans", name: "简体中文" },
-  { code: "ja", name: "日本語" },
-  { code: "ko", name: "한국어" },
-  { code: "es", name: "Español" },
-  { code: "fr", name: "Français" },
-  { code: "de", name: "Deutsch" },
-  { code: "it", name: "Italiano" },
-  { code: "pt", name: "Português" },
-  { code: "ru", name: "Русский" },
-  { code: "ar", name: "العربية" },
-  { code: "tr", name: "Türkçe" },
-  { code: "th", name: "ไทย" },
-  { code: "vi", name: "Tiếng Việt" },
-  { code: "id", name: "Bahasa Indonesia" },
-  { code: "pl", name: "Polski" },
-  { code: "uk", name: "Українська" },
+  { code: "en", name: "English" },
 ] as const;
 
 export type SupportedLang = (typeof SUPPORTED_LANGS)[number]["code"];
 
-/** 原项目已知不支持的语言：后端拒绝，诚实报错，不假装译了。 */
+/**
+ * 已知不支持的语言：后端拒绝，诚实报错，不假装译了。
+ * 2026-12-11 收窄后，原 17 种里的其余 15 种也进这里，文案明确说
+ * 是已下线、不是未知语言；hi/fa/ur/mn 本就未支持，保留原口径。
+ * 注意：这里只限制目标语言（targetLang）。源语言（sourceLang）
+ * 仍可以是任意频道语言（如日语新闻译成英文），不受此限。
+ */
 export const UNSUPPORTED_LANGS: Record<string, string> = {
   hi: "印地语（hi）暂不支持翻译",
   fa: "波斯语（fa）暂不支持翻译",
@@ -57,13 +48,28 @@ export const UNSUPPORTED_LANGS: Record<string, string> = {
   mn: "蒙古语（mn）暂不支持翻译",
   zh: "请使用 zh-Hans（简体中文），zh 不被接受",
   "zh-CN": "请使用 zh-Hans（简体中文），zh-CN 不被接受",
+  ja: "日语（ja）已下线，仅支持中文（zh-Hans）和英语（en）",
+  ko: "韩语（ko）已下线，仅支持中文（zh-Hans）和英语（en）",
+  es: "西班牙语（es）已下线，仅支持中文（zh-Hans）和英语（en）",
+  fr: "法语（fr）已下线，仅支持中文（zh-Hans）和英语（en）",
+  de: "德语（de）已下线，仅支持中文（zh-Hans）和英语（en）",
+  it: "意大利语（it）已下线，仅支持中文（zh-Hans）和英语（en）",
+  pt: "葡萄牙语（pt）已下线，仅支持中文（zh-Hans）和英语（en）",
+  ru: "俄语（ru）已下线，仅支持中文（zh-Hans）和英语（en）",
+  ar: "阿拉伯语（ar）已下线，仅支持中文（zh-Hans）和英语（en）",
+  tr: "土耳其语（tr）已下线，仅支持中文（zh-Hans）和英语（en）",
+  th: "泰语（th）已下线，仅支持中文（zh-Hans）和英语（en）",
+  vi: "越南语（vi）已下线，仅支持中文（zh-Hans）和英语（en）",
+  id: "印尼语（id）已下线，仅支持中文（zh-Hans）和英语（en）",
+  pl: "波兰语（pl）已下线，仅支持中文（zh-Hans）和英语（en）",
+  uk: "乌克兰语（uk）已下线，仅支持中文（zh-Hans）和英语（en）",
 };
 
 export class UnsupportedLanguageError extends Error {
   constructor(lang: string) {
     super(
       UNSUPPORTED_LANGS[lang] ??
-        `语言 ${lang} 不在支持列表中（支持 17 种：${SUPPORTED_LANGS.map((l) => l.code).join(", ")}）`,
+        `语言 ${lang} 不在支持列表中（仅支持 ${SUPPORTED_LANGS.map((l) => l.code).join("、")}）`,
     );
     this.name = "UnsupportedLanguageError";
   }
@@ -387,7 +393,7 @@ export async function translateTitles(
   const missed: (TranslateItem & { key: string })[] = [];
   for (const item of items) {
     const key = itemKey(item.channelId, item.url);
-    // 源语言与目标语言相同（如日语新闻译成日语）时不调接口：直接返回原文，
+    // 源语言与目标语言相同（如中文新闻译成中文）时不调接口：直接返回原文，
     // 既省额度，也避免 MyMemory 对同语言返回错误文案。
     if (sameLang(item.sourceLang ?? "en", targetLang)) {
       results.push({

@@ -5,7 +5,12 @@
  * 由 curl + 浏览器实测覆盖。
  */
 import { describe, expect, test } from "bun:test";
-import { articleKey, splitIntoChunks } from "./translate";
+import {
+  UnsupportedLanguageError,
+  articleKey,
+  isSupportedLang,
+  splitIntoChunks,
+} from "./translate";
 
 describe("splitIntoChunks", () => {
   test("短段落不切块", () => {
@@ -53,5 +58,51 @@ describe("articleKey", () => {
     expect(articleKey("https://example.com/news/1")).not.toBe(
       articleKey("https://example.com/news/2"),
     );
+  });
+});
+
+describe("语言收窄：只支持中文和英语（2026-12-11）", () => {
+  test("zh-Hans 和 en 是支持的目标语言", () => {
+    expect(isSupportedLang("zh-Hans")).toBe(true);
+    expect(isSupportedLang("en")).toBe(true);
+  });
+
+  test("原 17 种里的其余 15 种都不再支持", () => {
+    for (const lang of [
+      "ja", "ko", "es", "fr", "de", "it", "pt", "ru",
+      "ar", "tr", "th", "vi", "id", "pl", "uk",
+    ]) {
+      expect(isSupportedLang(lang)).toBe(false);
+    }
+  });
+
+  test("hi/fa/ur/mn 本就未支持，仍拒绝", () => {
+    for (const lang of ["hi", "fa", "ur", "mn"]) {
+      expect(isSupportedLang(lang)).toBe(false);
+    }
+  });
+
+  test("下线语言的报错文案明确说已下线、只支持中英", () => {
+    expect(() => {
+      throw new UnsupportedLanguageError("ja");
+    }).toThrow(/已下线.*仅支持中文.*英语/);
+    expect(() => {
+      throw new UnsupportedLanguageError("fr");
+    }).toThrow(/已下线/);
+  });
+
+  test("未知语言的报错文案列出仅有的两种", () => {
+    expect(() => {
+      throw new UnsupportedLanguageError("xx");
+    }).toThrow(/仅支持 zh-Hans、en/);
+  });
+
+  test("zh / zh-CN 仍提示用 zh-Hans", () => {
+    expect(() => {
+      throw new UnsupportedLanguageError("zh");
+    }).toThrow(/zh-Hans/);
+    expect(() => {
+      throw new UnsupportedLanguageError("zh-CN");
+    }).toThrow(/zh-Hans/);
   });
 });

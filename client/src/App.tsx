@@ -36,54 +36,24 @@ const LS_PREFS = "pg-prefs";
 const LS_SEARCH_HISTORY = "pg-search-history";
 const LS_SCROLL = "pg-scroll";
 
+// 2026-12-11 收窄：首页翻译语言只剩中文和英语（+ 原文）。
 const LANGS: { code: string; name: string }[] = [
   { code: "orig", name: "原文" },
   { code: "zh-Hans", name: "简体中文" },
   { code: "en", name: "English" },
-  { code: "ja", name: "日本語" },
-  { code: "ko", name: "한국어" },
-  { code: "es", name: "Español" },
-  { code: "fr", name: "Français" },
-  { code: "de", name: "Deutsch" },
-  { code: "it", name: "Italiano" },
-  { code: "pt", name: "Português" },
-  { code: "ru", name: "Русский" },
-  { code: "ar", name: "العربية" },
-  { code: "tr", name: "Türkçe" },
-  { code: "th", name: "ไทย" },
-  { code: "vi", name: "Tiếng Việt" },
-  { code: "id", name: "Bahasa Indonesia" },
-  { code: "pl", name: "Polski" },
-  { code: "uk", name: "Українська" },
 ];
 
 // ---------- 语言 → 该语言国家的频道 ----------
 // 选翻译语言时，页面同步切换到该语言国家的头条（详情卡）。
-// 一对多时取最具代表性的一个：en→美国，pt→巴西（无葡萄牙频道），ar→沙特。
+// zh-Hans→中国，en→美国。
 const LANG_TO_CHANNEL: Record<string, string> = {
   "zh-Hans": "cn",
   en: "us",
-  ja: "jp",
-  ko: "kr",
-  es: "es",
-  fr: "fr",
-  de: "de",
-  it: "it",
-  pt: "br",
-  ru: "ru",
-  ar: "sa",
-  tr: "tr",
-  th: "th",
-  vi: "vn",
-  id: "id",
-  pl: "pl",
-  uk: "ua",
 };
 
 type Prefs = {
   layers: GlobeLayers;
   rotationSpeed: number;
-  autoBroadcast: boolean;
   targetLang: string;
   selectedId: string | null;
   leftCollapsed: boolean;
@@ -93,7 +63,6 @@ type Prefs = {
 const DEFAULT_PREFS: Prefs = {
   layers: { markers: true, labels: true, arcs: true, iss: true, autoRotate: true },
   rotationSpeed: 1,
-  autoBroadcast: true,
   targetLang: "orig",
   selectedId: "global",
   leftCollapsed: false,
@@ -104,7 +73,15 @@ function loadPrefs(): Prefs {
   try {
     const raw = localStorage.getItem(LS_PREFS);
     if (!raw) return DEFAULT_PREFS;
-    return { ...DEFAULT_PREFS, ...JSON.parse(raw), layers: { ...DEFAULT_PREFS.layers, ...(JSON.parse(raw).layers ?? {}) } };
+    const parsed = JSON.parse(raw);
+    const prefs = { ...DEFAULT_PREFS, ...parsed, layers: { ...DEFAULT_PREFS.layers, ...(parsed.layers ?? {}) } };
+    // 2026-12-11 收窄：旧偏好里可能还存着已下线的语言（如 ja），
+    // 下拉框里已没有它，留着会导致 select 值对不上、翻译请求被 400，
+    // 统一落回“原文”。
+    if (!["orig", "zh-Hans", "en"].includes(prefs.targetLang)) {
+      prefs.targetLang = "orig";
+    }
+    return prefs;
   } catch {
     return DEFAULT_PREFS;
   }
@@ -185,7 +162,6 @@ export default function App() {
   // 最后一次的内容，退出动画期间仍按它渲染。
   const lastDetailChannelRef = useRef<Channel | null>(null);
   const lastReaderRef = useRef<typeof reader>(null);
-  const [broadcastIdx, setBroadcastIdx] = useState(0);
   const [query, setQuery] = useState("");
   const [searchHistory, setSearchHistory] = useState<string[]>(() => {
     try {
@@ -194,10 +170,6 @@ export default function App() {
       return [];
     }
   });
-  // 手动选台后暂停自动播报：60 秒内不轮换，60 秒后恢复。时间戳放 ref，
-  // 避免每次渲染都重建轮换定时器（2026-12-10 移动端移植合入）。
-  const broadcastHoldUntilRef = useRef(0);
-  const [broadcastPaused, setBroadcastPaused] = useState(false);
   // Toast：带成功/失败态（kind）与退出动画（先播 180ms 出场再卸载）
   const [toast, setToast] = useState<{ msg: string; kind: "info" | "success" | "error" } | null>(null);
   const [toastLeaving, setToastLeaving] = useState(false);
@@ -312,51 +284,12 @@ export default function App() {
     );
   }, [prefs.selectedId, detailId]);
 
-  // ---------- 播报轮换（9 秒一切换国家） ----------
-  // 同步修复（2026-12-10 移动端移植）：轮换不再只改 broadcastIdx，而是改
-  // selectedId，地球、HUD、底部播报三处都以 selectedId 为准，不再各走各的。
-  // 手动选台后 60 秒内暂停轮换，过期后恢复。
-  const prefsRef = useRef(prefs);
-  prefsRef.current = prefs;
-  const channelsRef = useRef(channels);
-  channelsRef.current = channels;
-  useEffect(() => {
-    if (!prefs.autoBroadcast || channels.length === 0) return;
-    setBroadcastPaused(Date.now() < broadcastHoldUntilRef.current);
-    const t = window.setInterval(() => {
-      if (Date.now() < broadcastHoldUntilRef.current) {
-        setBroadcastPaused(true);
-        return;
-      }
-      setBroadcastPaused(false);
-      const list = channelsRef.current;
-      if (list.length === 0) return;
-      const cur = list.findIndex((c) => c.id === prefsRef.current.selectedId);
-      const next = list[(cur + 1) % list.length];
-      if (!next) return;
-      setBroadcastIdx(list.findIndex((c) => c.id === next.id));
-      setFocus({ id: next.id, nonce: Date.now() });
-      updatePrefs({ selectedId: next.id });
-    }, 9000);
-    return () => window.clearInterval(t);
-  }, [prefs.autoBroadcast, channels.length, updatePrefs]);
-  // 播报频道 = 选中频道（唯一事实来源），不再用独立的 broadcastIdx 派生。
-  // broadcastIdx 仅保留为“上一次轮换位置”的同步记录，供芯片点击等复用。
-  const selectedChannelForBroadcast =
-    channels.find((c) => c.id === prefs.selectedId) ?? channels[0];
-  const broadcastChannel = selectedChannelForBroadcast;
-
   // ---------- 选择国家：只选中 + 转过去，不开详情卡 ----------
-  // 用户手动选台：同步 broadcastIdx，并暂停自动播报 60 秒。
+  // 2026-12-11 播报功能已删除：不再有 9 秒自动轮换，选台只改 selectedId，
+  // 地球聚焦到该国，20 秒后自动旋转恢复（Globe.tsx 的聚焦后保持逻辑）。
   const selectChannel = useCallback(
-    (id: string, opts?: { pauseBroadcast?: boolean }) => {
-      const idx = channels.findIndex((c) => c.id === id);
-      if (idx >= 0) setBroadcastIdx(idx);
-      if (opts?.pauseBroadcast !== false) {
-        broadcastHoldUntilRef.current = Date.now() + 60_000;
-        setBroadcastPaused(true);
-      }
-      // 移动端选完频道就收起抽屉，避免抽屉继续盖住地球和播报区。
+    (id: string) => {
+      // 移动端选完频道就收起抽屉，避免抽屉继续盖住地球。
       if (typeof window !== "undefined" && window.innerWidth <= 960) {
         setMobileLeftOpen(false);
         setMobileRightOpen(false);
@@ -364,7 +297,7 @@ export default function App() {
       updatePrefs({ selectedId: id });
       setFocus({ id, nonce: Date.now() });
     },
-    [channels, updatePrefs],
+    [updatePrefs],
   );
 
   // 移动端抽屉的“收起”：应关闭抽屉，而不是把抽屉折成桌面版 44px 窄条
@@ -391,12 +324,7 @@ export default function App() {
       // 移动端卡死修复：打开详情自动关抽屉，不让抽屉留在详情卡下面堆叠
       setMobileLeftOpen(false);
       setMobileRightOpen(false);
-      // 打开详情卡也是手动选台：同步播报位置并暂停自动播报 60 秒，
-      // 避免阅读中途底部播报把选中频道轮换走（2026-12-10 移动端移植合入）。
-      const idx = channels.findIndex((c) => c.id === id);
-      if (idx >= 0) setBroadcastIdx(idx);
-      broadcastHoldUntilRef.current = Date.now() + 60_000;
-      setBroadcastPaused(true);
+      // 打开详情卡也是手动选台：只改选中频道与聚焦，不再有播报轮换打断阅读。
       updatePrefs({ selectedId: id });
       setFocus({ id, nonce: Date.now() });
       try {
@@ -604,13 +532,16 @@ export default function App() {
   const globalChannel = channels.find((c) => c.id === "global");
 
   // ---------- 翻译（标题：只翻当前可见页面） ----------
-  // 作用域（2026-12-10 收窄）：只翻当前可见的三处标题——全球流 + 正在播报的
-  // 频道 + 打开的详情卡；不翻其他频道、不翻没打开的文章正文。
-  // 触发点只有选语言（effect 只跟 targetLang）：播报每 9 秒轮换、开/关/切
-  // 详情卡都不会再触发——以前 effect 跟着播报频道走，轮换一次就重调一次，
-  // 几分钟就把 34 个频道 340 条全翻了。分批：单次上限 50 条，全球流 22 +
-  // 播报 10 + 详情 22 = 54 条时拆成两调（32 + 22），以前是 54 条一次调、
-  // 直接 400 整批失败（选中文跳中国详情时必现）。
+  // 作用域（2026-12-10 收窄，2026-12-11 删播报后剩两处）：只翻当前可见的
+  // 两处标题——全球流 + 打开的详情卡；不翻其他频道、不翻没打开的文章正文。
+  // 触发点（2026-12-11 详情卡不翻译修复）：选语言 + 打开/切换详情卡。
+  // 只跟 targetLang 时，选完语言再打开蒙古等频道详情卡不会再触发，详情
+  // 标题一直显示原文（showTitle 回落到 it.title）——就是这次报的 bug。
+  // 所以 effect 只跟 [targetLang, 详情频道 id]；开详情只补翻该详情卡里
+  // 还没翻过的标题（按 translations 去重，已翻过的不重调），选语言时才全量
+  // 翻当前可见两处。分批：单次上限 50 条，全球流 22 + 详情 22 = 44 条，
+  // 一次调完；以前是 54 条一次调、直接 400 整批失败
+  // （选中文跳中国详情时必现）。
   const translateItems = useCallback(
     (items: NewsItem[], channelId: string, lang: string) =>
       items.map((it) => ({
@@ -621,17 +552,18 @@ export default function App() {
       })),
     [],
   );
-  // 逐条翻译状态（可见失败）：pending 翻译中 / ok 成功（双语对照）/
+  // 逐条翻译状态（远程交互优化，可见失败）：pending 翻译中 / ok 成功（双语对照）/
   // failed 失败（原文大字 + 灰色“翻译暂不可用”），不再悄悄回原文。
-  // 未入队条目（播报轮换到的新频道等）不在表里，渲染原文不加标记——
-  // 远程收窄语义保留：播报轮换不触发翻译；只有选语言时的可见三处、
-  // 用户打开的详情卡、桌面悬停的第一条会入队。
+  // 本地增量触发保留：区分选语言（全量）vs 开/切详情卡（只补翻未翻过的标题），
+  // ref 记上一次 effect 跑过的语言与详情频道。
   type TransState =
     | { status: "pending" }
     | { status: "ok"; text: string }
     | { status: "failed" };
   const [translations, setTranslations] = useState<Record<string, TransState>>({});
   const translationsRef = useRef<Record<string, TransState>>({});
+  const lastTranslateLangRef = useRef<string>("orig");
+  const lastTranslateDetailRef = useRef<string | null>(null);
   // 本小时翻译成功率（服务端计数，缓存命中不计分母，重启清零）
   const [translateStats, setTranslateStats] = useState<TranslateStats | null>(null);
   const targetLangRef = useRef(targetLang);
@@ -682,8 +614,9 @@ export default function App() {
     setTranslations({});
   }, [targetLang]);
 
-  // 每次渲染记下当前可见的三处标题；翻译 effect 只在选语言时读它，不跟它走
-  // （否则播报轮换会像以前一样每 9 秒重调一次）。
+  // 每次渲染记下当前可见的两处标题；翻译 effect 只在选语言 / 开详情时读它。
+  // 注意详情区用 detailChannel（detailId 派生），不用 renderDetailChannel：
+  // 后者在退出动画 180ms 内还留着上一次的内容，用它会在关卡时多翻一次。
   const visibleForTranslateRef = useRef<
     { channelId: string; url: string; title: string; sourceLang: string }[][]
   >([]);
@@ -696,17 +629,37 @@ export default function App() {
     }[][] = [];
     if (globalChannel)
       areas.push(translateItems(globalChannel.items, "global", globalChannel.lang));
-    if (broadcastChannel && broadcastChannel.id !== "global")
-      areas.push(
-        translateItems(broadcastChannel.items, broadcastChannel.id, broadcastChannel.lang),
-      );
     if (detailChannel)
       areas.push(translateItems(detailChannel.items, detailChannel.id, detailChannel.lang));
     visibleForTranslateRef.current = areas;
   }
 
+  // 详情频道 id（字符串，非 detailChannel 对象）：5 分钟轮询会替换 channels
+  // 数组、对象身份变但 id 不变，用 id 做依赖才不会因数据刷新误触发。
+  const detailChannelId = detailChannel?.id ?? null;
   useEffect(() => {
-    if (targetLang === "orig") return;
+    if (targetLang === "orig") {
+      lastTranslateLangRef.current = "orig";
+      lastTranslateDetailRef.current = detailChannelId;
+      return;
+    }
+    const langChanged = lastTranslateLangRef.current !== targetLang;
+    const detailChanged = lastTranslateDetailRef.current !== detailChannelId;
+    lastTranslateLangRef.current = targetLang;
+    lastTranslateDetailRef.current = detailChannelId;
+    if (!langChanged && !detailChanged) return;
+    // 选语言：全量翻当前可见两处（全球流 + 详情卡）；
+    // 只开/切详情：只翻该详情卡的标题，全球流不动。
+    const areas = langChanged
+      ? visibleForTranslateRef.current
+      : detailChannel
+        ? [translateItems(detailChannel.items, detailChannel.id, detailChannel.lang)]
+        : [];
+    // 增量去重：只翻还没翻过的 URL。选语言时旧映射是上一种语言的，作废、
+    // 全量重翻；开详情时只补翻新标题，已翻过的不重调（服务端也有缓存兜底）。
+    const known = langChanged ? {} : translationsRef.current;
+    const missing = areas.flat().filter((it) => !(it.url in known));
+    if (missing.length === 0) return;
     // 按区域打包成每批 ≤50 条的调用（同频道不拆批；单频道本身不会超 50）
     const batches: {
       channelId: string;
@@ -714,11 +667,8 @@ export default function App() {
       title: string;
       sourceLang: string;
     }[][] = [];
-    for (const area of visibleForTranslateRef.current) {
-      if (area.length === 0) continue;
-      const last = batches[batches.length - 1];
-      if (last && last.length + area.length <= 50) last.push(...area);
-      else batches.push([...area]);
+    for (let i = 0; i < missing.length; i += 50) {
+      batches.push(missing.slice(i, i + 50));
     }
     if (batches.length === 0) return;
     const lang = targetLang;
@@ -730,9 +680,9 @@ export default function App() {
     Promise.all(batches.map((items) => translateTitles(items, lang)))
       .then((rs) => applyTranslateResults(lang, rs))
       .catch(() => applyTranslateFailure(lang, allItems));
-    // 只跟 targetLang：切频道、播报轮换都不触发（见上面注释）。
+    // 只跟 [targetLang, 详情频道 id]：数据刷新、关详情都不触发。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [targetLang]);
+  }, [targetLang, detailChannelId]);
 
   // 打开详情卡时翻译该卡未译条目（用户主动打开的可见区域，含站内阅读入口）：
   // 已有状态（pending/ok/failed）的条目不重复请求，失败本轮不重试省额度。
@@ -853,8 +803,8 @@ export default function App() {
   // R-03：NEW 标记只看服务端（c.hasNew 由服务端 newUrls 决定），
   // 前端不再用 clearedNew 覆盖——读后刷新出新内容，NEW 会重新出现。
   // 2026-12-10：NEW 只给全球新闻（id === "global"），其他频道即使
-  // 服务端返回旧数据，前端也不显示。地球光晕、频道列表、播报区、
-  // HUD 都走这个函数，所以一处设门就全站生效。
+  // 服务端返回旧数据，前端也不显示。地球光晕、频道列表、HUD
+  // 都走这个函数，所以一处设门就全站生效。
   const effectiveHasNew = useCallback(
     (c: Channel) => c.id === "global" && c.hasNew,
     [],
@@ -973,7 +923,7 @@ export default function App() {
             value={targetLang}
             onChange={(e) => handleLanguageChange(e.target.value)}
             aria-label="翻译语言"
-            title="只翻译当前可见的标题（全球流 + 播报频道 + 详情卡），同时切换到该语言国家的头条；播报轮换、切频道不自动翻译"
+            title="只翻译当前可见的标题（全球流 + 详情卡），同时切换到该语言国家的头条；切频道不自动翻译"
           >
             {LANGS.map((l) => (
               <option key={l.code} value={l.code}>
@@ -1119,14 +1069,6 @@ export default function App() {
                     {label}
                   </label>
                 ))}
-                <label className="toggle">
-                  <input
-                    type="checkbox"
-                    checked={prefs.autoBroadcast}
-                    onChange={(e) => updatePrefs({ autoBroadcast: e.target.checked })}
-                  />
-                  自动播报（9 秒）
-                </label>
                 <label className="toggle">
                   <span>转速</span>
                   <select
@@ -1287,7 +1229,7 @@ export default function App() {
           )}
           {/* ---------- 热点发现：放右侧栏全球头条流下方 ----------
               选这里的理由：和全球头条同一主题区，不新开一页、不占地球
-              舞台、不改播报轮换；右侧栏本来就是“看什么热”的位置，
+              舞台；右侧栏本来就是“看什么热”的位置，
               左侧频道列表是按国家找新闻，放热点会打乱找国家的流程。 */}
           {!prefs.rightCollapsed && (
             <div className="hot-topics">
@@ -1326,45 +1268,7 @@ export default function App() {
         </GlassCard>
       </div>
 
-      {/* ---------- 底部播报区（液态玻璃） ---------- */}
-      <GlassCard className="broadcast rounded-[14px]" role="contentinfo">
-        <div className="broadcast-chips">
-          {channels.map((c, i) => (
-            <button
-              key={c.id}
-              className={`chip pg-reveal ${broadcastChannel?.id === c.id ? "active" : ""}`}
-              style={{ "--i": Math.min(i, 10) } as CSSProperties}
-              onClick={() => {
-                selectChannel(c.id);
-              }}
-            >
-              {c.name}
-              {effectiveHasNew(c) && <span className="dot-new">新</span>}
-            </button>
-          ))}
-        </div>
-        <div className="broadcast-list">
-          {broadcastChannel && (
-            <>
-              <span className="broadcast-title">
-                {broadcastChannel.name} Top 10
-                {newBadge(broadcastChannel)}
-                {prefs.autoBroadcast && broadcastPaused && (
-                  <span className="broadcast-paused">自动播报已暂停（手动选台，60 秒后恢复）</span>
-                )}
-              </span>
-              {broadcastChannel.items.slice(0, 5).map((it) => (
-                <button key={it.url} className="broadcast-item" onClick={() => openDetail(broadcastChannel.id)}>
-                  {it.rank}. {renderTitle(it, "inline")}
-                </button>
-              ))}
-              <button className="btn small" onClick={() => broadcastChannel && openDetail(broadcastChannel.id)}>
-                查看 {broadcastChannel.name} 头条
-              </button>
-            </>
-          )}
-        </div>
-      </GlassCard>
+
 
       {/* ---------- 桌面悬停迷你对照（不挡点击，边缘自动翻转，只一张） ----------
           pointer-events:none，点击穿透到地球标记，仍走原有
@@ -1537,7 +1441,7 @@ export default function App() {
                     ? ` · 原文发表于 ${fmtTime(renderReader.article.publishedAt)}`
                     : ""}
                   {renderReader.article
-                    ? ` · 正文抓取于 ${fmtTime(renderReader.article.fetchedAt)}${renderReader.article.viaFeed ? " · 正文来自 RSS 全文" : ""}`
+                    ? ` · 正文抓取于 ${fmtTime(renderReader.article.fetchedAt)}`
                     : ""}
                   {targetLang !== "orig" && <> · {translateRateText}</>}
                 </div>

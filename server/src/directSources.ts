@@ -79,16 +79,8 @@ export const MAX_SUPPLEMENT_PER_CHANNEL = 12;
  * 排序靠后靠健康记录 articleSuccessRate 监控衰减、沙特阿语优先
  * 英文源标注补充、伊朗/俄罗斯保留 Google 发现层兜底（架构默认）。
  * NHK robots 对 xml 路径 Disallow 不接；硬付费墙/正文 403 源不接不虚标。
- * 部分健康第二批（2026-12-11，老大确认继续）：ua/ng/ke/ca/mx/ar/cl
- * 共 7 频道，每频道审计推荐 2-3 源。兼容项：SinEmbargo 西语日期
- * （rss.ts parseSpanishFeedDate）、Clarín 占星条目按 excludeUrlContains
- * 过滤、计量墙信号源（Globe and Mail/La Nación/Clarín/La Tercera）
- * 排序靠后靠健康记录 articleSuccessRate 监控衰减、
- * Kyiv Independent 英文/BBC Mundo 国际补充名称明示、乌克兰战时
- * 保留 Google 发现层兜底（架构默认）。正文 403 源（Channels TV/
- * Nation/Capital，及线上实测正文对 Railway 出口 403 的
- * Українська правда/The Standard）不接不虚标，ke 因此为 KBC 单源。
- * 未接：严重不足 mn（先定语言）/za（待复测 SABC）；th/fr/ir 遗留不扩大。
+ * 未接（下一批）：部分健康第二批 ua/ng/ke/ca/mx/ar/cl；
+ * 严重不足 mn（先定语言）/za（待复测 SABC）；th/fr 遗留不扩大。
  */
 export type DirectRssSourceConfig = {
   id: string;
@@ -99,9 +91,6 @@ export type DirectRssSourceConfig = {
   priority: number;
   /** URL 含任一子串的条目不进候选池（广告/信息图等非正文条目） */
   excludeUrlContains?: string[];
-  /** 正文页对生产出口不可达、但 feed 带 content:encoded 全文：启用 feed 正文兜底，
-   * 无合格全文条目 readable 降为 false，不虚标（th Matichon） */
-  feedBodyFallback?: boolean;
 };
 
 export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
@@ -148,9 +137,6 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     // 正文对 Railway 出口均 403，接入会虚标可读，故只接 franceinfo
     // 单源（次轮补满机制可补足 12 条），待正文可达再加第二源
     { id: "franceinfo-rss", name: "franceinfo", url: "https://www.francetvinfo.fr/titres.rss", language: "fr", priority: 1 },
-    // Railway探针2026-12-11：RSS200新鲜、正文抽样2/2可达，作第二源；
-    // Ouest-France/Libération正文抽样0/2不接
-    { id: "20minutes-rss", name: "20 Minutes", url: "https://www.20minutes.fr/feeds/rss-une.xml", language: "fr", priority: 2 },
   ],
   br: [
     { id: "g1-rss", name: "G1", url: "https://g1.globo.com/rss/g1/", language: "pt", priority: 1 },
@@ -161,8 +147,7 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     { id: "the-hindu-rss", name: "The Hindu", url: "https://www.thehindu.com/news/national/feeder/default.rss", language: "en", priority: 2 },
   ],
   th: [
-    // 正文页对 Railway 出口 403，feed 带 content:encoded 全文，启用兜底
-    { id: "matichon-rss", name: "Matichon", url: "https://www.matichon.co.th/feed", language: "th", priority: 1, feedBodyFallback: true },
+    { id: "matichon-rss", name: "Matichon", url: "https://www.matichon.co.th/feed", language: "th", priority: 1 },
     { id: "thairath-rss", name: "Thairath", url: "https://www.thairath.co.th/rss/news", language: "th", priority: 2 },
   ],
   vn: [
@@ -225,71 +210,6 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     { id: "repubblica-rss", name: "la Repubblica", url: "https://www.repubblica.it/rss/homepage/rss2.0.xml", language: "it", priority: 2 },
     // ANSA feed 混 native 广告文，过滤 /native/；新鲜度滞后靠分档降权
     { id: "ansa-rss", name: "ANSA", url: "https://www.ansa.it/sito/ansait_rss.xml", language: "it", priority: 3, excludeUrlContains: ["/native/"] },
-  ],
-  // —— 部分健康第二批（2026-12-11）——
-  ua: [
-    // 战时源更新分钟级；公共广播 Suspilne 反爬 403 不接，
-    // Google 发现层保留兜底应对战时断连。Українська правда 的 RSS
-    // 虽 200，正文对 Railway 出口系统性 403（2026-12-11 线上实测
-    // 7 篇全 blocked），接入会虚标可读，故不接
-    { id: "ukrinform-rss", name: "Укрінформ", url: "https://www.ukrinform.ua/rss/block-lastnews", language: "uk", priority: 1 },
-    // 英文补充，名称明示，不冒充乌语源
-    { id: "kyiv-independent-rss", name: "Kyiv Independent（英文补充）", url: "https://kyivindependent.com/news-archive/rss", language: "en", priority: 2 },
-  ],
-  ng: [
-    { id: "premium-times-rss", name: "Premium Times", url: "https://www.premiumtimesng.com/feed", language: "en", priority: 1 },
-    { id: "punch-rss", name: "Punch", url: "https://punchng.com/feed/", language: "en", priority: 2 },
-    // Channels TV RSS 有效但正文 403，不接不虚标
-  ],
-  ke: [
-    // 单源：The Standard RSS 虽 200，正文对 Railway 出口系统性 403
-    // （2026-12-11 线上实测 5 篇全 blocked），Nation/Capital 正文
-    // 同样 403，均不接不虚标；KBC 单源靠次轮补满机制补足条目，
-    // 待正文可达的第二源出现再加
-    { id: "kbc-rss", name: "KBC", url: "https://www.kbc.co.ke/feed/", language: "en", priority: 1 },
-    // 2026-12-11 新发现：Citizen Digital 官方 feed，正文抽样可读
-    { id: "citizen-digital-rss", name: "Citizen Digital", url: "https://citizen.digital/feed.xml", language: "en", priority: 2 },
-  ],
-  // —— 遗留处理（2026-12-11，老大批准；蒙古用英语）——
-  mn: [
-    // 英语供给硬上限：News.mn 英文约1条/天、滞后约20h，72h新鲜度过滤后
-    // 仅约2条可读，达不到70%如实呈现，Google英语兜底明示不可读。
-    // iKon 蒙古语不接（老大决定蒙古用英语）。
-    { id: "news-mn-en-rss", name: "News.mn（英文，更新较慢）", url: "https://news.mn/en/feed/", language: "en", priority: 1 },
-    // Montsame 英文 RSS 线上实测404，不接
-  ],
-  za: [
-    { id: "citizen-za-rss", name: "The Citizen", url: "https://www.citizen.co.za/news/south-africa/feed/", language: "en", priority: 1 },
-    // 政府通讯社，滞后约14h，新鲜度分档降权，署名使用
-    { id: "sanews-rss", name: "SAnews", url: "https://www.sanews.gov.za/rss.xml", language: "en", priority: 2 },
-    // SABC 证书链问题线上实测同样失败，不接不用不安全绕过
-  ],
-  ca: [
-    { id: "cbc-rss", name: "CBC", url: "https://www.cbc.ca/webfeed/rss/rss-topstories", language: "en", priority: 1 },
-    { id: "global-news-rss", name: "Global News", url: "https://globalnews.ca/feed/", language: "en", priority: 2 },
-    // 计量付费墙信号，排序靠后，健康记录监控衰减
-    { id: "globe-and-mail-rss", name: "The Globe and Mail", url: "https://www.theglobeandmail.com/arc/outboundfeeds/rss/category/canada/?outputType=xml", language: "en", priority: 3 },
-  ],
-  mx: [
-    { id: "el-financiero-rss", name: "El Financiero", url: "https://www.elfinanciero.com.mx/rss/", language: "es", priority: 1 },
-    // pubDate 为西语格式（Jue, 10 Dic 2026…），rss.ts parseSpanishFeedDate 解析
-    { id: "sinembargo-rss", name: "SinEmbargo", url: "https://www.sinembargo.mx/feed", language: "es", priority: 2 },
-    // 国际补充（非墨西哥本地源），名称明示
-    { id: "bbc-mundo-rss", name: "BBC News Mundo（国际补充）", url: "https://feeds.bbci.co.uk/mundo/rss.xml", language: "es", priority: 3 },
-  ],
-  ar: [
-    { id: "infobae-rss", name: "Infobae", url: "https://www.infobae.com/arc/outboundfeeds/rss/?outputType=xml", language: "es", priority: 1 },
-    // 计量付费墙信号，排序靠后，健康记录监控衰减
-    { id: "la-nacion-rss", name: "La Nación", url: "https://www.lanacion.com.ar/arc/outboundfeeds/rss/?outputType=xml", language: "es", priority: 2 },
-    // 计量墙信号 + feed 混占星条目，过滤 /astrologia/
-    { id: "clarin-rss", name: "Clarín", url: "https://www.clarin.com/rss/lo-ultimo/", language: "es", priority: 3, excludeUrlContains: ["/astrologia/"] },
-  ],
-  cl: [
-    { id: "biobiochile-rss", name: "BioBioChile", url: "https://www.biobiochile.cl/static/feed-rss", language: "es", priority: 1 },
-    // 计量付费墙信号，排序靠后，健康记录监控衰减
-    { id: "la-tercera-rss", name: "La Tercera", url: "https://www.latercera.com/arc/outboundfeeds/rss/?outputType=xml", language: "es", priority: 2 },
-    // 调查媒体更新较慢，新鲜度分档自动降权
-    { id: "ciper-rss", name: "CIPER Chile", url: "https://www.ciperchile.cl/feed/", language: "es", priority: 3 },
   ],
 };
 
@@ -483,7 +403,6 @@ function toDirectItem(
   source: string,
   publishedAt: string,
   urlSource: DirectSourceId,
-  feed?: { html?: string; descriptionLength?: number; fallback?: boolean },
 ): DirectItem | null {
   const t = cleanTitle(title);
   if (t.length < 6 || !url.startsWith("http")) return null;
@@ -509,9 +428,6 @@ function toDirectItem(
     id: abs,
     readerStatus: "readable",
     articleReadable: true,
-    ...(feed?.fallback ? { feedBodyFallback: true } : {}),
-    ...(feed?.html ? { feedBodyHtml: feed.html } : {}),
-    ...(feed?.descriptionLength ? { feedDescriptionLength: feed.descriptionLength } : {}),
   };
 }
 
@@ -590,17 +506,15 @@ async function fetchRssSource(
   urlSource: DirectSourceId,
   limit: number,
   excludeUrlContains: string[] = [],
-  feedBodyFallback = false,
 ): Promise<DirectItem[]> {
   const xml = await fetchText(feedUrl);
-  const items = parseRssItems(xml, { includeBody: feedBodyFallback });
+  const items = parseRssItems(xml);
   const out: DirectItem[] = [];
   for (const it of items) {
     // 广告/信息图等非正文条目（ANSA /native/、Al-Masry infographics）
     // 不进候选池，避免虚标可读
     if (excludeUrlContains.some((pat) => it.url.includes(pat))) continue;
-    const d = toDirectItem(it.title, it.url, source, it.publishedAt, urlSource,
-      feedBodyFallback ? { html: it.feedBodyHtml, descriptionLength: it.feedDescriptionLength, fallback: true } : undefined);
+    const d = toDirectItem(it.title, it.url, source, it.publishedAt, urlSource);
     if (d) out.push(d);
     if (out.length >= limit) break;
   }
@@ -628,7 +542,7 @@ function configSpecs(channelId: string): SupplementSpec[] {
       language: cfg.language,
       priority: cfg.priority,
       run: (limit: number) =>
-        fetchRssSource(cfg.url, cfg.name, cfg.id, limit, cfg.excludeUrlContains ?? [], cfg.feedBodyFallback ?? false),
+        fetchRssSource(cfg.url, cfg.name, cfg.id, limit, cfg.excludeUrlContains ?? []),
     }));
 }
 
@@ -880,8 +794,6 @@ export type ProbeResult = {
   latestPublishedAt: string | null;
   freshness: FreshnessTier | null;
   error: string | null;
-  /** 正文抽样（前2篇）：Railway出口正文可达才算可接，RSS通不算 */
-  articleSample?: { tried: number; ok: number; minParagraphChars: number };
 };
 
 let probeCache: { at: number; results: ProbeResult[] } | null = null;
@@ -898,27 +810,12 @@ export async function probePendingSources(nowMs: number = Date.now()): Promise<P
         const latestMs = items.reduce(
           (m, it) => Math.max(m, Date.parse(it.publishedAt) || 0), 0,
         );
-        let articleSample: ProbeResult["articleSample"];
-        if (items.length > 0) {
-          let okCount = 0; let minChars = 0;
-          for (const it of items.slice(0, 2)) {
-            try {
-              const html = await withTimeout(fetchText(it.url), DIRECT_SOURCE_TIMEOUT_MS, src.name);
-              const chars = [...html.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)]
-                .map((m) => m[1].replace(/<[^>]*>/g, " ").trim().length)
-                .filter((n) => n >= 20).reduce((a, b) => a + b, 0);
-              if (chars >= 300) { okCount++; minChars = minChars ? Math.min(minChars, chars) : chars; }
-            } catch { /* 正文不可达，计失败 */ }
-          }
-          articleSample = { tried: Math.min(2, items.length), ok: okCount, minParagraphChars: minChars };
-        }
         return {
           ...src, ok: items.length > 0, httpStatus: 200,
           itemCount: items.length,
           latestPublishedAt: latestMs ? new Date(latestMs).toISOString() : null,
           freshness: items.length ? classifyFreshness(latestMs, nowMs) : null,
           error: items.length ? null : "RSS 可达但 0 条",
-          articleSample,
         };
       } catch (err) {
         const msg = (err as Error).message;

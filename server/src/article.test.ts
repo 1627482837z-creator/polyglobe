@@ -89,18 +89,3 @@ test("无结构化正文返回空数组不编造", () => {
 expect(extractStructuredBody("<html><body><p>短</p></body></html>")).toEqual([]);
 });
 });
-
-import { extractFeedBody } from "./article";
-describe("extractFeedBody", () => {
-  const para = "นี่คือเนื้อหาข่าวภาษาไทยที่ยาวพอสำหรับการทดสอบระบบ ".repeat(6);
-  test("合格全文通过", () => {
-    const html = `<p>${para}</p><p>${para}เพิ่มเติม</p><script>var x=1;</script>`;
-    const r = extractFeedBody(html, "标题", "https://example.com/a");
-    expect(r).not.toBeNull();
-    expect(r!.paragraphs.length).toBeGreaterThanOrEqual(2);
-  });
-  test("摘要拒绝", () => {
-    expect(extractFeedBody(`<p>${para}</p>`, "t", "https://example.com/a")).toBeNull();
-    expect(extractFeedBody(`<p>${para}</p><p>${para} […]</p>`, "t", "https://example.com/a")).toBeNull();
-  });
-});

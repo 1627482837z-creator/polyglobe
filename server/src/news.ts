@@ -14,8 +14,7 @@ import {
 import { fetchGdeltTop10 } from "./gdelt";
 import { pruneHotData, recordSnapshotHistory } from "./hot";
 import { fetchChannelTop10, normalizeUrl } from "./rss";
-import { extractFeedBody } from "./article";
-import { channelSnapshots, feedBodies, translations, type NewsItem } from "./schema";
+import { channelSnapshots, translations, type NewsItem } from "./schema";
 import { itemKey } from "./translate";
 
 /** R-02：单次刷新总超时预算 120 秒（服务端 idleTimeout 也是 120 秒）。 */
@@ -262,9 +261,6 @@ export function mergeSupplements(
       readable: true,
       readerStatus: "readable" as const,
       articleReadable: true,
-      ...(m.candidate.feedBodyFallback ? { feedBodyFallback: true } : {}),
-      ...(m.candidate.feedBodyHtml ? { feedBodyHtml: m.candidate.feedBodyHtml } : {}),
-      ...(m.candidate.feedDescriptionLength ? { feedDescriptionLength: m.candidate.feedDescriptionLength } : {}),
     };
   });
   // 直连优先判定：先数可用直连（未被匹配占用、与现有条目不重复的候选）
@@ -445,36 +441,6 @@ async function refreshNewsInner(startedAt: number): Promise<{
             `[news] ${ch.id} 直连源补充失败（不影响 Google News 条目）：${(err as Error).message}`,
           );
         }
-        // feed 全文兜底落库（th Matichon）：清洗校验合格才标可读，
-        // 无合格全文的标记源条目降级不虚标；临时字段永不入快照
-        for (const it of items) {
-          if (!it.feedBodyFallback) continue;
-          let stored = false;
-          if (it.feedBodyHtml) {
-            try {
-              const body = extractFeedBody(it.feedBodyHtml, it.title, it.originalUrl ?? it.url, it.feedDescriptionLength ?? 0);
-              if (body) {
-                const key = normalizeUrl(it.originalUrl ?? it.url);
-                await db.insert(feedBodies).values({
-                  urlKey: key, title: it.title, source: it.source,
-                  paragraphsJson: JSON.stringify(body.paragraphs),
-                  imagesJson: JSON.stringify(body.images), fetchedAt: Date.now(),
-                }).onConflictDoUpdate({ target: feedBodies.urlKey, set: {
-                  title: it.title, source: it.source,
-                  paragraphsJson: JSON.stringify(body.paragraphs),
-                  imagesJson: JSON.stringify(body.images), fetchedAt: Date.now(),
-                }});
-                stored = true;
-              }
-            } catch (err) {
-              console.warn(`[news] ${ch.id} feed 正文落库失败：`, (err as Error).message);
-            }
-          }
-          if (!stored) {
-            it.readable = false; it.articleReadable = false; it.readerStatus = "unknown";
-          }
-          delete it.feedBodyHtml; delete it.feedDescriptionLength; delete it.feedBodyFallback;
-        }
         const old = await db
           .select()
           .from(channelSnapshots)
@@ -546,20 +512,6 @@ async function refreshNewsInner(startedAt: number): Promise<{
       await db.delete(translations).where(eq(translations.itemKey, k));
     }
     if (stale.length > 0) console.log(`[news] pruned ${stale.length} stale translation keys`);
-    // feed 正文剪枝：不在任何快照且超过48h的删
-    const liveUrls = new Set<string>();
-    for (const row of rows) {
-      for (const it of JSON.parse(row.itemsJson) as NewsItem[]) {
-        liveUrls.add(normalizeUrl(it.url));
-        if (it.originalUrl) liveUrls.add(normalizeUrl(it.originalUrl));
-      }
-    }
-    const fbRows = await db.select().from(feedBodies);
-    for (const r of fbRows) {
-      if (!liveUrls.has(r.urlKey) && Date.now() - r.fetchedAt > 48 * 3600_000) {
-        await db.delete(feedBodies).where(eq(feedBodies.urlKey, r.urlKey));
-      }
-    }
   } catch (err) {
     console.warn("[news] prune translations failed:", (err as Error).message);
   }

@@ -171,7 +171,7 @@ const server = Bun.serve({
             title: url.searchParams.get("title") ?? undefined,
             source: url.searchParams.get("source") ?? undefined,
           });
-          if (!data.viaFeed) recordArticleOutcome(url.searchParams.get("source") ?? undefined, true);
+          recordArticleOutcome(url.searchParams.get("source") ?? undefined, true);
           return json(data);
         } catch (err) {
           recordArticleOutcome(url.searchParams.get("source") ?? undefined, false);
