@@ -32,14 +32,14 @@ function spec(label: string, run: SupplementSpec["run"], priority = 1): Suppleme
 
 beforeEach(() => resetSourceHealthForTest());
 
-describe("配置化直连源（第一阶段第一批）", () => {
-  test("配置校验通过：8 频道各 2 源，id 唯一、https、优先级不重复", () => {
+describe("配置化直连源（第一阶段第一、二批）", () => {
+  test("配置校验通过：15 频道各 2-3 源，id 唯一、https、优先级不重复", () => {
     expect(validateDirectRssConfig()).toEqual([]);
     expect(Object.keys(DIRECT_RSS_SOURCES).sort()).toEqual(
-      ["au", "de", "id", "kr", "pk", "pl", "tr", "us"],
+      ["au", "br", "de", "es", "fr", "id", "in", "kr", "nz", "pk", "pl", "th", "tr", "us", "vn"],
     );
-    for (const sources of Object.values(DIRECT_RSS_SOURCES))
-      expect(sources).toHaveLength(2);
+    for (const [channelId, sources] of Object.entries(DIRECT_RSS_SOURCES))
+      expect(sources).toHaveLength(channelId === "au" || channelId === "us" ? 3 : 2);
   });
 
   test("配置校验能抓出坏配置", () => {
@@ -53,9 +53,9 @@ describe("配置化直连源（第一阶段第一批）", () => {
   });
 
   test("未接频道无配置（部分健康/严重不足留下一批）", () => {
-    for (const id of ["mn", "za", "br", "fr", "jp", "ru", "in", "th", "vn", "nz", "es"])
+    for (const id of ["mn", "za", "jp", "ru", "kz", "ir", "sa", "eg", "it", "ua", "ng", "ke", "ca", "mx", "ar", "cl"])
       expect(hasDirectRssConfig(id)).toBe(false);
-    for (const id of ["kr", "pk", "id", "au", "tr", "de", "pl", "us"])
+    for (const id of ["kr", "pk", "id", "au", "tr", "de", "pl", "us", "fr", "br", "in", "th", "vn", "nz", "es"])
       expect(hasDirectRssConfig(id)).toBe(true);
   });
 });

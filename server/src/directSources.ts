@@ -66,9 +66,13 @@ export const MAX_SUPPLEMENT_PER_CHANNEL = 12;
  *
  * 第一批（健康档 16 中风险最低 8 频道，每频道推荐前 2 源）：
  * kr/pk/id/au/tr/de/pl/us。cn/global/gb 维持既有直连不变。
- * 未接（下一批）：健康档其余 in/th/vn/nz/es；部分健康 14
- * （kz/ru/jp/ir/sa/eg/it/ua/ng/ke/ca/mx/ar/cl）；严重不足 mn/za/br/fr
- * 不接（fr/br 先经 /api/source-health?probe=pending 在 Railway 出口复测）。
+ * 第二批（2026-12-11，老大批准）：fr/br（Railway 出口探针复测
+ * France24/franceinfo/RFI/G1/Agência Brasil/BBC Brasil 均 200 新鲜）
+ * + 健康档剩余 in/th/vn/nz/es，每频道审计推荐前 2 源；
+ * us/au 各补第三源（ABC News/SMH，审计备选，Guardian AU/NPR
+ * 对 Railway 出口 403 时兜底）。
+ * 未接（下一批）：部分健康 14（kz/ru/jp/ir/sa/eg/it/ua/ng/ke/ca/mx/ar/cl）；
+ * 严重不足 mn（先定语言）/za（待复测 SABC）。
  */
 export type DirectRssSourceConfig = {
   id: string;
@@ -96,6 +100,8 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
   au: [
     { id: "abc-au-rss", name: "ABC News", url: "https://www.abc.net.au/news/feed/45910/rss.xml", language: "en", priority: 1 },
     { id: "guardian-au-rss", name: "The Guardian Australia", url: "https://www.theguardian.com/australia-news/rss", language: "en", priority: 2 },
+    // SMH 有付费墙迹象、正文偏短，作第三源兜底（Guardian AU 对 Railway 出口 403）
+    { id: "smh-rss", name: "The Sydney Morning Herald", url: "https://www.smh.com.au/rss/feed.xml", language: "en", priority: 3 },
   ],
   tr: [
     { id: "trt-haber-rss", name: "TRT Haber", url: "https://www.trthaber.com/sondakika.rss", language: "tr", priority: 1 },
@@ -113,6 +119,38 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
   us: [
     { id: "npr-rss", name: "NPR", url: "https://feeds.npr.org/1001/rss.xml", language: "en", priority: 1 },
     { id: "pbs-rss", name: "PBS NewsHour", url: "https://www.pbs.org/newshour/feeds/rss/headlines", language: "en", priority: 2 },
+    // ABC 作第三源兜底（NPR 对 Railway 出口 403）；直播条由正文抽取自然过滤
+    { id: "abc-us-rss", name: "ABC News", url: "https://abcnews.go.com/abcnews/topstories", language: "en", priority: 3 },
+  ],
+  fr: [
+    { id: "france24-rss", name: "France 24", url: "https://www.france24.com/fr/rss", language: "fr", priority: 1 },
+    { id: "franceinfo-rss", name: "franceinfo", url: "https://www.francetvinfo.fr/titres.rss", language: "fr", priority: 2 },
+  ],
+  br: [
+    { id: "g1-rss", name: "G1", url: "https://g1.globo.com/rss/g1/", language: "pt", priority: 1 },
+    { id: "agencia-brasil-rss", name: "Agência Brasil", url: "https://agenciabrasil.ebc.com.br/rss/ultimasnoticias/feed.xml", language: "pt", priority: 2 },
+  ],
+  in: [
+    { id: "indian-express-rss", name: "The Indian Express", url: "https://indianexpress.com/section/india/feed/", language: "en", priority: 1 },
+    { id: "the-hindu-rss", name: "The Hindu", url: "https://www.thehindu.com/news/national/feeder/default.rss", language: "en", priority: 2 },
+  ],
+  th: [
+    { id: "matichon-rss", name: "Matichon", url: "https://www.matichon.co.th/feed", language: "th", priority: 1 },
+    { id: "thairath-rss", name: "Thairath", url: "https://www.thairath.co.th/rss/news", language: "th", priority: 2 },
+  ],
+  vn: [
+    { id: "tuoi-tre-rss", name: "Tuổi Trẻ", url: "https://tuoitre.vn/rss/tin-moi-nhat.rss", language: "vi", priority: 1 },
+    { id: "vtv-rss", name: "VTV", url: "https://vtv.vn/rss/home.rss", language: "vi", priority: 2 },
+  ],
+  nz: [
+    { id: "rnz-rss", name: "RNZ", url: "https://www.rnz.co.nz/rss/national.xml", language: "en", priority: 1 },
+    // NZ Herald 有付费墙标记但审计样本正文可抓，健康记录监控衰减
+    { id: "nz-herald-rss", name: "NZ Herald", url: "https://www.nzherald.co.nz/arc/outboundfeeds/rss/section/nz/?outputType=xml", language: "en", priority: 2 },
+  ],
+  es: [
+    { id: "20minutos-rss", name: "20minutos", url: "https://www.20minutos.es/rss/", language: "es", priority: 1 },
+    // El País 计量付费墙风险，排序靠后，健康记录监控可读率衰减
+    { id: "el-pais-rss", name: "El País", url: "https://feeds.elpais.com/mrss-s/pages/ep/site/elpais.com/portada", language: "es", priority: 2 },
   ],
 };
 
@@ -672,19 +710,12 @@ export async function fetchPeopleHomepage(limit = 5): Promise<DirectItem[]> {
 }
 
 /**
- * 待复测源探针（fr/br，审计标注本机出口拦截、未验证）：只对固定白名单
- * 官方 RSS 做只读拉取统计，不并入任何频道、不抓正文。部署后经
- * /api/source-health?probe=pending 在 Railway 出口复测，下一批再定接入。
- * Le Monde/Folha 等付费墙源不探。结果缓存 10 分钟，防滥用打源站。
+ * 待复测源探针：只对固定白名单官方 RSS 做只读拉取统计，不并入任何
+ * 频道、不抓正文，经 /api/source-health?probe=pending 在 Railway 出口
+ * 复测。fr/br 六源已于 2026-12-11 复测通过并接入配置，白名单清空；
+ * 后续待复测源（如 za 的 SABC）按需加回。结果缓存 10 分钟。
  */
-export const PENDING_PROBE_SOURCES: { channelId: string; name: string; url: string }[] = [
-  { channelId: "fr", name: "France 24", url: "https://www.france24.com/fr/rss" },
-  { channelId: "fr", name: "franceinfo", url: "https://www.francetvinfo.fr/titres.rss" },
-  { channelId: "fr", name: "RFI", url: "https://www.rfi.fr/fr/rss" },
-  { channelId: "br", name: "G1", url: "https://g1.globo.com/rss/g1/" },
-  { channelId: "br", name: "Agência Brasil", url: "https://agenciabrasil.ebc.com.br/rss/ultimasnoticias/feed.xml" },
-  { channelId: "br", name: "BBC News Brasil", url: "https://feeds.bbci.co.uk/portuguese/rss.xml" },
-];
+export const PENDING_PROBE_SOURCES: { channelId: string; name: string; url: string }[] = [];
 
 export type ProbeResult = {
   channelId: string;
