@@ -123,8 +123,11 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     { id: "abc-us-rss", name: "ABC News", url: "https://abcnews.go.com/abcnews/topstories", language: "en", priority: 3 },
   ],
   fr: [
-    { id: "france24-rss", name: "France 24", url: "https://www.france24.com/fr/rss", language: "fr", priority: 1 },
-    { id: "franceinfo-rss", name: "franceinfo", url: "https://www.francetvinfo.fr/titres.rss", language: "fr", priority: 2 },
+    // 线上实测 franceinfo 正文可读、France 24 正文对 Railway 出口 403，
+    // 故 franceinfo 优先、RFI（审计备选，探针 200）次之，France 24 作第三兜底
+    { id: "franceinfo-rss", name: "franceinfo", url: "https://www.francetvinfo.fr/titres.rss", language: "fr", priority: 1 },
+    { id: "rfi-rss", name: "RFI", url: "https://www.rfi.fr/fr/rss", language: "fr", priority: 2 },
+    { id: "france24-rss", name: "France 24", url: "https://www.france24.com/fr/rss", language: "fr", priority: 3 },
   ],
   br: [
     { id: "g1-rss", name: "G1", url: "https://g1.globo.com/rss/g1/", language: "pt", priority: 1 },
