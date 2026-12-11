@@ -17,6 +17,7 @@ import {
   type HotTopic,
   type IssPosition,
   type NewsItem,
+  type TranslateStats,
 } from "./api";
 import type { GlobeLayers } from "./Globe";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -203,6 +204,12 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [mobileLeftOpen, setMobileLeftOpen] = useState(false);
   const [mobileRightOpen, setMobileRightOpen] = useState(false);
+  // 桌面悬停迷你对照：国家 id + 标记屏幕坐标（Globe 节流上报，移开传 null）
+  const [hover, setHover] = useState<{ id: string; x: number; y: number } | null>(null);
+  // 打开详情卡/站内阅读时清掉悬停态，关卡后不残留旧位置的悬停卡
+  useEffect(() => {
+    if (detailId !== null) setHover(null);
+  }, [detailId]);
   const leftListRef = useRef<HTMLDivElement>(null);
   const rightStreamRef = useRef<HTMLDivElement>(null);
   // 弹窗焦点陷阱的容器（P0-1）：GlassCard 不转发 ref，挂在外层包裹 div 上
@@ -614,14 +621,65 @@ export default function App() {
       })),
     [],
   );
-  const [translations, setTranslations] = useState<Record<string, string>>({});
-  const [translateFailed, setTranslateFailed] = useState(false);
+  // 逐条翻译状态（可见失败）：pending 翻译中 / ok 成功（双语对照）/
+  // failed 失败（原文大字 + 灰色“翻译暂不可用”），不再悄悄回原文。
+  // 未入队条目（播报轮换到的新频道等）不在表里，渲染原文不加标记——
+  // 远程收窄语义保留：播报轮换不触发翻译；只有选语言时的可见三处、
+  // 用户打开的详情卡、桌面悬停的第一条会入队。
+  type TransState =
+    | { status: "pending" }
+    | { status: "ok"; text: string }
+    | { status: "failed" };
+  const [translations, setTranslations] = useState<Record<string, TransState>>({});
+  const translationsRef = useRef<Record<string, TransState>>({});
+  // 本小时翻译成功率（服务端计数，缓存命中不计分母，重启清零）
+  const [translateStats, setTranslateStats] = useState<TranslateStats | null>(null);
+  const targetLangRef = useRef(targetLang);
+  targetLangRef.current = targetLang;
+  const mergeTranslations = useCallback((updates: Record<string, TransState>) => {
+    translationsRef.current = { ...translationsRef.current, ...updates };
+    setTranslations(translationsRef.current);
+  }, []);
+  // 一批翻译请求的结果合并：逐条 ok/failed + 成功率（多批并行时取样本最大的一份，
+  // 服务端计数是累计值，样本最大的那份最新）。语言已切换则丢弃旧结果。
+  const applyTranslateResults = useCallback(
+    (
+      lang: string,
+      rs: { results: { url: string; translated: string; ok: boolean }[]; stats?: TranslateStats }[],
+    ) => {
+      if (targetLangRef.current !== lang) return;
+      const updates: Record<string, TransState> = {};
+      let stats: TranslateStats | undefined;
+      for (const r of rs) {
+        for (const res of r.results) {
+          updates[res.url] = res.ok
+            ? { status: "ok", text: res.translated }
+            : { status: "failed" };
+        }
+        if (r.stats && (!stats || r.stats.attempted >= stats.attempted)) stats = r.stats;
+      }
+      mergeTranslations(updates);
+      if (stats) setTranslateStats(stats);
+    },
+    [mergeTranslations],
+  );
+  const applyTranslateFailure = useCallback(
+    (lang: string, items: { url: string }[]) => {
+      if (targetLangRef.current !== lang) return;
+      const updates: Record<string, TransState> = {};
+      for (const it of items) updates[it.url] = { status: "failed" };
+      mergeTranslations(updates);
+    },
+    [mergeTranslations],
+  );
   // 翻译降级提示可手动关闭，避免一直占位；切换语言时重新出现
   // （额度状态可能已变）。额度本身无法伪造修复（2026-12-10 移动端移植合入）。
   const [translateNoticeDismissed, setTranslateNoticeDismissed] = useState(false);
   useEffect(() => {
     setTranslateNoticeDismissed(false);
-    setTranslateFailed(false);
+    // 切换目标语言：旧语言译文全部作废，重新翻译
+    translationsRef.current = {};
+    setTranslations({});
   }, [targetLang]);
 
   // 每次渲染记下当前可见的三处标题；翻译 effect 只在选语言时读它，不跟它走
@@ -648,11 +706,7 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (targetLang === "orig") {
-      setTranslations({});
-      setTranslateFailed(false);
-      return;
-    }
+    if (targetLang === "orig") return;
     // 按区域打包成每批 ≤50 条的调用（同频道不拆批；单频道本身不会超 50）
     const batches: {
       channelId: string;
@@ -666,43 +720,111 @@ export default function App() {
       if (last && last.length + area.length <= 50) last.push(...area);
       else batches.push([...area]);
     }
-    if (batches.length === 0) {
-      setTranslations({});
-      setTranslateFailed(false);
-      return;
-    }
-    setTranslations({});
-    setTranslateFailed(false);
-    let cancelled = false;
-    Promise.all(batches.map((items) => translateTitles(items, targetLang)))
-      .then((rs) => {
-        if (cancelled) return;
-        const m: Record<string, string> = {};
-        let failed = false;
-        for (const r of rs) {
-          for (const res of r.results) m[res.url] = res.translated;
-          if (r.results.some((x) => !x.ok)) failed = true;
-        }
-        setTranslations(m);
-        setTranslateFailed(failed);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setTranslations({});
-          setTranslateFailed(true);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
+    if (batches.length === 0) return;
+    const lang = targetLang;
+    const allItems = batches.flat();
+    // 先标 pending，界面显示“翻译中…”而不是假装已译
+    const pending: Record<string, TransState> = {};
+    for (const it of allItems) pending[it.url] = { status: "pending" };
+    mergeTranslations(pending);
+    Promise.all(batches.map((items) => translateTitles(items, lang)))
+      .then((rs) => applyTranslateResults(lang, rs))
+      .catch(() => applyTranslateFailure(lang, allItems));
     // 只跟 targetLang：切频道、播报轮换都不触发（见上面注释）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetLang]);
 
+  // 打开详情卡时翻译该卡未译条目（用户主动打开的可见区域，含站内阅读入口）：
+  // 已有状态（pending/ok/failed）的条目不重复请求，失败本轮不重试省额度。
+  // 播报轮换仍不触发，远程收窄语义不变。
+  useEffect(() => {
+    if (targetLang === "orig" || !detailChannel) return;
+    const lang = targetLang;
+    const items = translateItems(detailChannel.items, detailChannel.id, detailChannel.lang).filter(
+      (it) => !(it.url in translationsRef.current),
+    );
+    if (items.length === 0) return;
+    const pending: Record<string, TransState> = {};
+    for (const it of items) pending[it.url] = { status: "pending" };
+    mergeTranslations(pending);
+    translateTitles(items, lang)
+      .then((r) => applyTranslateResults(lang, [r]))
+      .catch(() => applyTranslateFailure(lang, items));
+  }, [targetLang, detailChannel, translateItems, mergeTranslations, applyTranslateResults, applyTranslateFailure]);
+
+  // 桌面悬停迷你对照：本国第一条加入翻译队列（只加一条，不扩大范围）
+  const hoverId = hover?.id ?? null;
+  useEffect(() => {
+    if (targetLang === "orig" || !hoverId || hoverId === "global") return;
+    const ch = channels.find((c) => c.id === hoverId);
+    const first = ch?.items[0];
+    if (!ch || !first || first.url in translationsRef.current) return;
+    const lang = targetLang;
+    const items = translateItems([first], ch.id, ch.lang);
+    mergeTranslations({ [first.url]: { status: "pending" } });
+    translateTitles(items, lang)
+      .then((r) => applyTranslateResults(lang, [r]))
+      .catch(() => applyTranslateFailure(lang, items));
+  }, [targetLang, hoverId, channels, translateItems, mergeTranslations, applyTranslateResults, applyTranslateFailure]);
+
+  // 纯文本标题（aria-label 等）：译文优先，失败/未译回原文
   const showTitle = useCallback(
-    (it: NewsItem) => (targetLang === "orig" ? it.title : (translations[it.url] ?? it.title)),
+    (it: NewsItem) => {
+      if (targetLang === "orig") return it.title;
+      const st = translations[it.url];
+      return st?.status === "ok" ? st.text : it.title;
+    },
     [targetLang, translations],
   );
+
+  // 标题渲染（可见失败）：full=译文大字+原文小字双语对照 / 失败原文大字+灰字；
+  // inline=单行（播报区/悬停卡对照行），失败只加灰色标记，不撑高布局。
+  const renderTitle = useCallback(
+    (it: NewsItem, variant: "full" | "inline" = "full") => {
+      if (targetLang === "orig") return <>{it.title}</>;
+      const st = translations[it.url];
+      if (!st) return <>{it.title}</>;
+      if (st.status === "pending") {
+        return (
+          <>
+            {it.title}
+            <span className="title-pending">翻译中…</span>
+          </>
+        );
+      }
+      if (st.status === "failed") {
+        return (
+          <>
+            {it.title}
+            <span className="title-failed">翻译暂不可用</span>
+          </>
+        );
+      }
+      if (variant === "inline" || st.text === it.title) return <>{st.text}</>;
+      return (
+        <>
+          <span className="title-main">{st.text}</span>
+          <span className="title-orig">{it.title}</span>
+        </>
+      );
+    },
+    [targetLang, translations],
+  );
+
+  // 本小时翻译成功率文案：样本 <10 不给假精确数字
+  const translateRateText =
+    translateStats && translateStats.attempted >= 10 && translateStats.rate !== null
+      ? `本小时翻译成功率 ${Math.round(translateStats.rate * 100)}%`
+      : "本小时翻译样本不足";
+  // 全局提示只在成功率跌破 50% 且样本足够时出现，可手动关闭；
+  // 逐条状态才是常驻的诚实信号。
+  const showTranslateNotice =
+    targetLang !== "orig" &&
+    !translateNoticeDismissed &&
+    translateStats !== null &&
+    translateStats.attempted >= 10 &&
+    translateStats.rate !== null &&
+    translateStats.rate < 0.5;
 
   // ---------- 全球流点击：定位国家并直接打开详情卡 ----------
   const openGlobalItem = useCallback(
@@ -766,6 +888,45 @@ export default function App() {
     iss && iss.available ? { lat: iss.lat, lon: iss.lon } : null;
 
   const totalItems = channels.reduce((n, c) => n + c.items.length, 0);
+
+  // ---------- 悬停迷你对照：保守同题匹配（不做全量聚类）----------
+  // 同归一化 URL，或标题归一化后相同/高度相似（字符 bigram Jaccard ≥0.85），
+  // 才算同一条；宁可漏配，不错配。无同题不硬凑对照行。
+  const hoverChannel =
+    hover && hover.id !== "global"
+      ? channels.find((c) => c.id === hover.id)
+      : undefined;
+  const hoverItem = hoverChannel?.items[0];
+  const titleNorm = (t: string) =>
+    t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const titleSimilar = (a: string, b: string) => {
+    const na = titleNorm(a);
+    const nb = titleNorm(b);
+    if (!na || !nb) return false;
+    if (na === nb) return true;
+    if (Math.min(na.length, nb.length) < 12) return false;
+    const grams = (t: string) => {
+      const set = new Set<string>();
+      for (let i = 0; i < t.length - 1; i++) set.add(t.slice(i, i + 2));
+      return set;
+    };
+    const ga = grams(na);
+    const gb = grams(nb);
+    let inter = 0;
+    for (const g of ga) if (gb.has(g)) inter++;
+    return inter / (ga.size + gb.size - inter) >= 0.85;
+  };
+  const sameStory = (a: NewsItem, b: NewsItem) =>
+    normalizeUrl(a.url) === normalizeUrl(b.url) || titleSimilar(a.title, b.title);
+  const hoverGlobalMatch =
+    hoverItem && globalChannel
+      ? globalChannel.items.find((it) => sameStory(it, hoverItem))
+      : undefined;
+  const hoverCountryCount = hoverItem
+    ? channels.filter(
+        (c) => c.id !== "global" && c.items.some((it) => sameStory(it, hoverItem)),
+      ).length
+    : 0;
 
   return (
     <div className="app">
@@ -841,10 +1002,10 @@ export default function App() {
         </div>
       </GlassCard>
 
-      {translateFailed && targetLang !== "orig" && !translateNoticeDismissed && (
+      {showTranslateNotice && (
         <div className="notice" role="status">
           <span>
-            翻译服务暂不可用（免费额度不足或接口失败），当前显示原文，未伪造翻译。
+            翻译成功率较低（{translateRateText}，免费额度不足或接口失败），失败条目已逐条标注并显示原文，未伪造翻译。
             可配置 TRANSLATION_API_KEY 走 LLM 翻译，或切回“原文”。
           </span>
           <button
@@ -1056,6 +1217,8 @@ export default function App() {
                 onSelect={openDetail}
                 // 点中空白球面：回到全球综合总览，空闲后恢复自动旋转
                 onEmptyClick={() => selectChannel("global")}
+                // 桌面悬停迷你对照（卡片不挡点击，点击仍进详情卡→站内阅读）
+                onHover={setHover}
               />
             </Suspense>
           </ErrorBoundary>
@@ -1112,7 +1275,7 @@ export default function App() {
                     (u) => u === normalizeUrl(it.url),
                   ) && <span className="badge-item-new">新</span>}
                   <span className="stream-body">
-                    <span className="stream-title">{showTitle(it)}</span>
+                    <span className="stream-title">{renderTitle(it)}</span>
                     <span className="stream-meta">
                       {it.source} · {fmtTime(it.publishedAt)}
                     </span>
@@ -1192,7 +1355,7 @@ export default function App() {
               </span>
               {broadcastChannel.items.slice(0, 5).map((it) => (
                 <button key={it.url} className="broadcast-item" onClick={() => openDetail(broadcastChannel.id)}>
-                  {it.rank}. {showTitle(it)}
+                  {it.rank}. {renderTitle(it, "inline")}
                 </button>
               ))}
               <button className="btn small" onClick={() => broadcastChannel && openDetail(broadcastChannel.id)}>
@@ -1202,6 +1365,32 @@ export default function App() {
           )}
         </div>
       </GlassCard>
+
+      {/* ---------- 桌面悬停迷你对照（不挡点击，边缘自动翻转，只一张） ----------
+          pointer-events:none，点击穿透到地球标记，仍走原有
+          onSelect → 详情卡 → 站内阅读路径。 */}
+      {hover && hoverChannel && hoverItem && !detailModal.mounted && !readerModal.mounted && (
+        <div
+          className="hover-card"
+          style={{
+            left:
+              hover.x + 316 > window.innerWidth
+                ? Math.max(8, hover.x - 316)
+                : hover.x + 16,
+            top: Math.min(Math.max(8, hover.y - 12), Math.max(8, window.innerHeight - 170)),
+          }}
+          aria-hidden="true"
+        >
+          <div className="hover-card-name">{hoverChannel.name}</div>
+          <div className="hover-card-title">{renderTitle(hoverItem)}</div>
+          {hoverGlobalMatch && (
+            <div className="hover-card-global">
+              全球频道同题：{renderTitle(hoverGlobalMatch, "inline")}
+              {hoverCountryCount > 1 && <> · 共 {hoverCountryCount} 国报道</>}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* ---------- 详情卡（液态玻璃，live：地球在遮罩后仍在转动） ----------
           退出动画：关闭后保留挂载 180ms 播出场动画（pg-modal-out）再卸载 */}
@@ -1227,6 +1416,7 @@ export default function App() {
                 <div className="detail-meta">
                   更新于 {fmtTime(renderDetailChannel.fetchedAt)} · {renderDetailChannel.en}
                   {` · 可读 ${detailReadableCount} / 共 ${renderDetailChannel.items.length} 篇`}
+                  {targetLang !== "orig" && <> · {translateRateText}</>}
                 </div>
                 <div className="detail-sort">
                   <button
@@ -1277,7 +1467,7 @@ export default function App() {
                     ) : (
                       <span className="badge-external">外链</span>
                     )}
-                    <span className="detail-title">{showTitle(it)}</span>
+                    <span className="detail-title">{renderTitle(it)}</span>
                     <span className="detail-source">
                       {it.source} · {fmtTime(it.publishedAt)}
                     </span>
@@ -1311,10 +1501,35 @@ export default function App() {
           >
             <div className="detail-head">
               <div>
-                <h2>
-                  {renderReader.status === "ready" && renderReader.article
-                    ? renderReader.article.title
-                    : showTitle(renderReader.item)}
+                <h2 className="reader-title">
+                  {renderReader.status === "ready" && renderReader.article ? (
+                    targetLang === "orig" ? (
+                      renderReader.article.title
+                    ) : translations[renderReader.item.url]?.status === "ok" &&
+                      (translations[renderReader.item.url] as { text: string }).text !==
+                        renderReader.article.title ? (
+                      <>
+                        <span className="title-main">
+                          {(translations[renderReader.item.url] as { text: string }).text}
+                        </span>
+                        <span className="title-orig">{renderReader.article.title}</span>
+                      </>
+                    ) : translations[renderReader.item.url]?.status === "failed" ? (
+                      <>
+                        {renderReader.article.title}
+                        <span className="title-failed">翻译暂不可用</span>
+                      </>
+                    ) : translations[renderReader.item.url]?.status === "pending" ? (
+                      <>
+                        {renderReader.article.title}
+                        <span className="title-pending">翻译中…</span>
+                      </>
+                    ) : (
+                      renderReader.article.title
+                    )
+                  ) : (
+                    renderTitle(renderReader.item)
+                  )}
                 </h2>
                 <div className="detail-meta">
                   {renderReader.item.source} · {fmtTime(renderReader.item.publishedAt)}
@@ -1324,6 +1539,7 @@ export default function App() {
                   {renderReader.article
                     ? ` · 正文抓取于 ${fmtTime(renderReader.article.fetchedAt)}`
                     : ""}
+                  {targetLang !== "orig" && <> · {translateRateText}</>}
                 </div>
               </div>
               <button className="icon-btn" onClick={closeReader} aria-label="关闭阅读">

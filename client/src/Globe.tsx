@@ -32,6 +32,8 @@ export type GlobeProps = {
   onSelect: (id: string) => void;
   /** 点中空白球面（非国家）时的回调 */
   onEmptyClick?: () => void;
+  /** 桌面悬停国家（约 300ms 后）：id 与标记屏幕坐标（client 坐标）；移开/拖动/聚焦动画中传 null */
+  onHover?: (hover: { id: string; x: number; y: number } | null) => void;
 };
 
 const RADIUS = 2;
@@ -168,7 +170,7 @@ function makeGlobeTexture(): THREE.CanvasTexture {
   return new THREE.CanvasTexture(c);
 }
 
-export default function Globe({ channels, selectedId, focus, layers, iss, rotationSpeed = 1, detailOpen = false, onSelect, onEmptyClick }: GlobeProps) {
+export default function Globe({ channels, selectedId, focus, layers, iss, rotationSpeed = 1, detailOpen = false, onSelect, onEmptyClick, onHover }: GlobeProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   // R-11：WebGL 初始化失败（无 WebGL2/驱动异常）时，effect 里抛错不会被
   // 错误边界捕获——改成记 state、在渲染阶段 throw，边界才能兜底显示。
@@ -183,7 +185,10 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     labelGroup: THREE.Group;
     arcGroup: THREE.Group;
     issGroup: THREE.Group;
-    targetRot: { x: number; y: number } | null;
+    /** 聚焦动画（2000ms easeInOutCubic，可被新聚焦/拖动立即打断） */
+    focusAnim: {
+      startX: number; startY: number; targetX: number; targetY: number; startTime: number;
+    } | null;
     dragging: boolean;
     lastPointer: { x: number; y: number };
     moved: number;
@@ -195,8 +200,8 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     prevDetailOpen: boolean;
     raf: number;
   } | null>(null);
-  const propsRef = useRef({ channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, onSelect, onEmptyClick });
-  propsRef.current = { channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, onSelect, onEmptyClick };
+  const propsRef = useRef({ channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, onSelect, onEmptyClick, onHover });
+  propsRef.current = { channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, onSelect, onEmptyClick, onHover };
 
   // ---- 初始化场景（只一次）----
   useEffect(() => {
@@ -293,7 +298,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       labelGroup,
       arcGroup,
       issGroup,
-      targetRot: null as { x: number; y: number } | null,
+      focusAnim: null as { startX: number; startY: number; targetX: number; targetY: number; startTime: number } | null,
       dragging: false,
       lastPointer: { x: 0, y: 0 },
       moved: 0,
@@ -315,13 +320,30 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     el.style.touchAction = "none";
     el.style.cursor = "grab";
 
+    // ---- 桌面悬停迷你对照：节流检测 + 300ms 停留才显示，移开/拖动/聚焦即消失 ----
+    let hoverTimer: number | undefined;
+    let hoverCandidate: string | null = null;
+    let hoverShown: string | null = null;
+    let lastHoverCheck = 0;
+    const clearHover = () => {
+      window.clearTimeout(hoverTimer);
+      hoverCandidate = null;
+      if (hoverShown !== null) {
+        hoverShown = null;
+        propsRef.current.onHover?.(null);
+      }
+    };
+    // 供聚焦 effect 打断时清悬停（聚焦动画中不显示悬停卡）
+    (st as unknown as { clearHover: () => void }).clearHover = clearHover;
+
     const onPointerDown = (e: PointerEvent) => {
+      clearHover();
       st.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (st.pointers.size === 1) {
         st.dragging = true;
         st.moved = 0;
         st.lastPointer = { x: e.clientX, y: e.clientY };
-        st.targetRot = null;
+        st.focusAnim = null; // 拖动/点击立即打断聚焦动画，松手不续播
         el.style.cursor = "grabbing";
       } else if (st.pointers.size === 2) {
         const [a, b] = [...st.pointers.values()];
@@ -363,10 +385,13 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     };
     // 屏幕空间点选：标记点与标签点都参与命中，取屏幕上最近的朝向相机的国家。
     // 比射线检测标记精灵更稳：球边标记不再难点的中，且标签文字本身也可点。
-    const pickChannelAt = (clientX: number, clientY: number): string | null => {
+    const pickChannelAt = (
+      clientX: number,
+      clientY: number,
+    ): { id: string; x: number; y: number } | null => {
       const rect = el.getBoundingClientRect();
       const p = propsRef.current;
-      let bestId: string | null = null;
+      let best: { id: string; x: number; y: number } | null = null;
       let bestD = 36; // px 命中容差
       for (const ch of p.channels) {
         // 朝向：旋转后的位置 z > 0 才朝向相机，背面不可点
@@ -379,20 +404,59 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
           const d = Math.hypot(clientX - sx, clientY - sy);
           if (d < bestD) {
             bestD = d;
-            bestId = ch.id;
+            best = { id: ch.id, x: sx, y: sy };
           }
         }
       }
-      return bestId;
+      return best;
+    };
+    const onHoverMove = (e: PointerEvent) => {
+      // 只做桌面鼠标悬停；触摸/笔不做长按替代（手机不触发）。
+      // 拖动中、聚焦动画中不显示。悬停卡 pointer-events:none，
+      // 点击仍穿透到标记，走原有 onSelect → 详情卡 → 站内阅读路径。
+      if (e.pointerType !== "mouse" || st.dragging || st.pointers.size > 0 || st.focusAnim) {
+        clearHover();
+        return;
+      }
+      const now = performance.now();
+      if (now - lastHoverCheck < 50) return; // 节流：最多每 50ms 检测一次，不每帧渲染 React
+      lastHoverCheck = now;
+      const hit = pickChannelAt(e.clientX, e.clientY);
+      if (!hit || hit.id === "global") {
+        clearHover();
+        el.style.cursor = "grab";
+        return;
+      }
+      el.style.cursor = "pointer";
+      if (hit.id === hoverShown) {
+        // 已显示：只更新位置（标记随自转微移），并刷新空闲计时避免地球转走
+        st.lastInteract = now;
+        propsRef.current.onHover?.({ id: hit.id, x: hit.x, y: hit.y });
+        return;
+      }
+      if (hit.id === hoverCandidate) return;
+      window.clearTimeout(hoverTimer);
+      hoverCandidate = hit.id;
+      const { id, x, y } = hit;
+      hoverTimer = window.setTimeout(() => {
+        if (hoverCandidate !== id || st.dragging || st.focusAnim) return;
+        hoverShown = id;
+        st.lastInteract = performance.now();
+        propsRef.current.onHover?.({ id, x, y });
+      }, 300);
+    };
+    const onPointerLeave = () => {
+      clearHover();
+      el.style.cursor = "grab";
     };
     const onPointerUp = (e: PointerEvent) => {
       st.pointers.delete(e.pointerId);
       if (st.pointers.size < 2) st.pinchDist = null;
       if (st.dragging && st.moved < 6) {
         // 点击（非拖动）：点中则打开国家，点中空白球面则回到全球综合
-        const id = pickChannelAt(e.clientX, e.clientY);
-        if (id) {
-          propsRef.current.onSelect(id);
+        const hit = pickChannelAt(e.clientX, e.clientY);
+        if (hit) {
+          propsRef.current.onSelect(hit.id);
         } else {
           propsRef.current.onEmptyClick?.();
         }
@@ -412,6 +476,8 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     };
     el.addEventListener("pointerdown", onPointerDown);
     el.addEventListener("pointermove", onPointerMove);
+    el.addEventListener("pointermove", onHoverMove);
+    el.addEventListener("pointerleave", onPointerLeave);
     el.addEventListener("pointerup", onPointerUp);
     el.addEventListener("pointercancel", onPointerUp);
     el.addEventListener("wheel", onWheel, { passive: false });
@@ -517,18 +583,19 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         st.holdUntil = now + 20000;
       }
       st.prevDetailOpen = p.detailOpen;
-      // 聚焦动画：平滑转到目标国家
-      if (st.targetRot) {
-        const k = 1 - Math.pow(0.001, dt); // 约 1 秒到位
-        st.group.rotation.x += (st.targetRot.x - st.group.rotation.x) * k;
-        let dy = st.targetRot.y - st.group.rotation.y;
-        // 取最短经度路径
-        dy = ((dy + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
-        st.group.rotation.y += dy * k;
-        if (Math.abs(st.targetRot.x - st.group.rotation.x) < 0.002 && Math.abs(dy) < 0.002) {
-          st.group.rotation.x = st.targetRot.x;
-          st.group.rotation.y = st.targetRot.y;
-          st.targetRot = null;
+      // 聚焦动画：2000ms easeInOutCubic 定时缓动。
+      // 可打断：新聚焦以当前插值角度为起点重开（见聚焦 effect），
+      // 拖动/点击在 pointerdown 当场取消，松手不续播。
+      if (st.focusAnim) {
+        const anim = st.focusAnim;
+        const t = Math.min(1, (now - anim.startTime) / 2000);
+        const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+        st.group.rotation.x = anim.startX + (anim.targetX - anim.startX) * e;
+        st.group.rotation.y = anim.startY + (anim.targetY - anim.startY) * e;
+        if (t >= 1) {
+          st.group.rotation.x = anim.targetX;
+          st.group.rotation.y = anim.targetY;
+          st.focusAnim = null;
           // 聚焦到具体国家后保持 20 秒不动（不要刚转过去就把国家转走）；
           // 回到全球综合总览不设保持，空闲即恢复旋转
           if (p.selectedId !== null && p.selectedId !== "global") {
@@ -559,8 +626,11 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     return () => {
       cancelAnimationFrame(st.raf);
       window.removeEventListener("resize", onResize);
+      window.clearTimeout(hoverTimer);
       el.removeEventListener("pointerdown", onPointerDown);
       el.removeEventListener("pointermove", onPointerMove);
+      el.removeEventListener("pointermove", onHoverMove);
+      el.removeEventListener("pointerleave", onPointerLeave);
       el.removeEventListener("pointerup", onPointerUp);
       el.removeEventListener("pointercancel", onPointerUp);
       el.removeEventListener("wheel", onWheel);
@@ -746,7 +816,20 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       -MAX_PITCH,
       MAX_PITCH,
     );
-    st.targetRot = { x: targetX, y: targetY };
+    // 打断重聚焦：以当前角度（可能是上一段动画的插值位置）为起点，
+    // 经度取最短路径，不排队、不跳变。聚焦动画中不显示悬停卡。
+    (st as unknown as { clearHover?: () => void }).clearHover?.();
+    const startX = st.group.rotation.x;
+    const startY = st.group.rotation.y;
+    let dy = targetY - startY;
+    dy = ((dy + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+    st.focusAnim = {
+      startX,
+      startY,
+      targetX,
+      targetY: startY + dy,
+      startTime: performance.now(),
+    };
     st.lastInteract = performance.now();
   }, [focus, channels]);
 

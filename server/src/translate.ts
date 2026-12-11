@@ -343,10 +343,38 @@ function provider(): "llm" | "mymemory" | "none" {
  * 批量翻译。流程：校验语言 → 查缓存 → 按链路逐家尝试未命中项 →
  * 成功写缓存，全部失败回原文（ok=false，不缓存）。
  */
+export type TranslateStats = {
+  /** 本小时实际尝试翻译的条数（缓存命中、同语言直达不计入分母） */
+  attempted: number;
+  succeeded: number;
+  /** 成功率 0-1；attempted 为 0 时为 null */
+  rate: number | null;
+};
+
+// 本小时翻译成功率计数（内存版，服务重启清零）。
+// 只计真正走了提供方链路的条数（missed），缓存命中与同语言直达不计，
+// 避免靠缓存刷高成功率。文章正文翻译（translateArticle）不计入标题成功率。
+let statsHour = -1;
+let statsAttempted = 0;
+let statsSucceeded = 0;
+function rollStatsHour(now: number): void {
+  const hour = Math.floor(now / 3_600_000);
+  if (hour !== statsHour) {
+    statsHour = hour;
+    statsAttempted = 0;
+    statsSucceeded = 0;
+  }
+}
+
 export async function translateTitles(
   items: TranslateItem[],
   targetLang: string,
-): Promise<{ results: TranslateResult[]; provider: string; warning?: string }> {
+): Promise<{
+  results: TranslateResult[];
+  provider: string;
+  warning?: string;
+  stats: TranslateStats;
+}> {
   if (!isSupportedLang(targetLang)) {
     throw new UnsupportedLanguageError(targetLang);
   }
@@ -520,7 +548,20 @@ export async function translateTitles(
       (order.get(`${a.channelId}|${a.url}`) ?? 0) -
       (order.get(`${b.channelId}|${b.url}`) ?? 0),
   );
-  return { results, provider: chain.join(" > ") || "none", warning };
+  // 计数：missed 是本批真正尝试的条数，remaining 是全部提供方都失败的条数
+  rollStatsHour(now); // 跨小时先清零再计数
+  statsAttempted += missed.length;
+  statsSucceeded += missed.length - remaining.length;
+  return {
+    results,
+    provider: chain.join(" > ") || "none",
+    warning,
+    stats: {
+      attempted: statsAttempted,
+      succeeded: statsSucceeded,
+      rate: statsAttempted > 0 ? statsSucceeded / statsAttempted : null,
+    },
+  };
 }
 
 /** 正文翻译缓存键：归一化 URL 的 SHA-256 前 24 位（去追踪参数后稳定）。 */

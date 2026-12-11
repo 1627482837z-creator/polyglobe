@@ -198,10 +198,23 @@ export async function markChannelRead(channelId: string): Promise<void> {
   await toJson(res);
 }
 
+export type TranslateStats = {
+  /** 本小时实际尝试翻译的条数（缓存命中、同语言直达不计入分母） */
+  attempted: number;
+  succeeded: number;
+  /** 成功率 0-1；attempted 为 0 时为 null */
+  rate: number | null;
+};
+
 export async function translateTitles(
   items: { channelId: string; url: string; title: string; sourceLang?: string }[],
   targetLang: string,
-): Promise<{ results: TranslateResultItem[]; provider: string; warning?: string }> {
+): Promise<{
+  results: TranslateResultItem[];
+  provider: string;
+  warning?: string;
+  stats?: TranslateStats;
+}> {
   const res = await fetch("/api/translate-titles", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

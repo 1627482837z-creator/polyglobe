@@ -576,3 +576,31 @@ html[data-theme="dark"] .badge-readable {
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+/* ---------- 翻译可见失败 + 双语对照 ---------- */
+.title-main { display: block; }
+.title-orig { display: block; font-size: 11.5px; color: var(--muted); margin-top: 2px; line-height: 1.45; font-weight: 400; }
+.title-failed, .title-pending {
+  display: inline-block; margin-left: 8px; font-size: 11.5px;
+  color: var(--muted); font-weight: 400; white-space: nowrap;
+}
+.broadcast-item .title-failed, .broadcast-item .title-pending { margin-left: 6px; }
+/* 站内阅读标题里的双语对照：原文小字不抢正文标题的层级 */
+.reader-title .title-orig { font-size: 12.5px; margin-top: 4px; }
+
+/* ---------- 桌面悬停迷你对照（pointer-events:none，点击穿透到地球标记） ---------- */
+.hover-card {
+  position: fixed; z-index: 70; width: 300px; max-width: calc(100vw - 16px);
+  padding: 10px 12px; border-radius: var(--radius-sm);
+  pointer-events: none;
+  background: var(--solid-1);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow);
+  color: var(--text);
+}
+.hover-card-name { font-weight: 700; font-size: 12.5px; color: var(--accent-text); margin-bottom: 4px; }
+.hover-card-title { font-size: 14px; line-height: 1.5; }
+.hover-card-global {
+  margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--glass-border);
+  font-size: 12.5px; line-height: 1.5; color: var(--muted);
+}
