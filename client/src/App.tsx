@@ -543,8 +543,9 @@ export default function App() {
   const globalChannel = channels.find((c) => c.id === "global");
 
   // ---------- 翻译（标题：只翻当前可见页面） ----------
-  // 作用域（2026-12-10 收窄，2026-12-11 删播报后剩两处）：只翻当前可见的
-  // 两处标题——全球流 + 打开的详情卡；不翻其他频道、不翻没打开的文章正文。
+  // 作用域（2026-12-10 收窄，2026-12-11 删播报后剩两处；2026-12-12 热点区
+  // 加入成三处）：只翻当前可见的标题——全球流 + 打开的详情卡 + 热点区；
+  // 不翻其他频道、不翻没打开的文章正文、不翻历史热点。
   // 触发点（2026-12-11 详情卡不翻译修复）：选语言 + 打开/切换详情卡。
   // 只跟 targetLang 时，选完语言再打开蒙古等频道详情卡不会再触发，详情
   // 标题一直显示原文（showTitle 回落到 it.title）——就是这次报的 bug。
@@ -625,7 +626,7 @@ export default function App() {
     setTranslations({});
   }, [targetLang]);
 
-  // 每次渲染记下当前可见的两处标题；翻译 effect 只在选语言 / 开详情时读它。
+  // 每次渲染记下当前可见的三处标题；翻译 effect 只在选语言 / 开详情时读它。
   // 注意详情区用 detailChannel（detailId 派生），不用 renderDetailChannel：
   // 后者在退出动画 180ms 内还留着上一次的内容，用它会在关卡时多翻一次。
   const visibleForTranslateRef = useRef<
@@ -728,6 +729,57 @@ export default function App() {
       .catch(() => applyTranslateFailure(lang, items));
   }, [targetLang, hoverId, channels, translateItems, mergeTranslations, applyTranslateResults, applyTranslateFailure]);
 
+  // ---------- 热点区翻译：关键词 + 代表标题 ----------
+  // 热点是第三处标题（2026-12-12 加入）：关键词与代表标题都不走 URL 键——
+  // 关键词没有独立 URL，代表标题的 URL 也可能对应另一条标题文本，
+  // URL 键会串译文。所以两处都用文本键，与新闻条目互不撞车：
+  //   关键词：hot-kw:<channelId>:<keyword 文本>
+  //   代表标题：hot-title:<channelId>:<代表标题文本>
+  // 服务端 itemKey 只是对字符串哈希、不解析 URL，合成键能全程走
+  // /api/translate-titles（含缓存与复检）；键里含原文文本，缓存命中
+  // 一定对应同一段原文。
+  // 触发点：选语言时全量翻当前热点区；热点每 5 分钟轮询出新关键词时
+  // 只补翻新增的（按 translationsRef 去重，已翻过的不重调）。
+  // 源语言取该热点所属频道的 lang；同语言服务端直返原文，不烧额度。
+  // 最多 8 条 × 2 处 = 16 条一次调完，不批量翻历史热点。
+  const hotKwKey = (t: HotTopic) => `hot-kw:${t.channelId}:${t.keyword}`;
+  const hotTitleKey = (t: HotTopic) => `hot-title:${t.channelId}:${t.representativeTitle}`;
+  const hotItemsForTranslate = useCallback(
+    (topics: HotTopic[]) => {
+      const items: { channelId: string; url: string; title: string; sourceLang: string }[] = [];
+      for (const t of topics) {
+        const sl = channels.find((c) => c.id === t.channelId)?.lang ?? "en";
+        if (t.keyword.trim())
+          items.push({ channelId: t.channelId, url: hotKwKey(t), title: t.keyword, sourceLang: sl });
+        if (t.representativeTitle.trim())
+          items.push({
+            channelId: t.channelId,
+            url: hotTitleKey(t),
+            title: t.representativeTitle,
+            sourceLang: sl,
+          });
+      }
+      return items;
+    },
+    [channels],
+  );
+  useEffect(() => {
+    if (targetLang === "orig" || hotTopics.length === 0) return;
+    const lang = targetLang;
+    const missing = hotItemsForTranslate(hotTopics).filter(
+      (it) => !(it.url in translationsRef.current),
+    );
+    if (missing.length === 0) return;
+    const pending: Record<string, TransState> = {};
+    for (const it of missing) pending[it.url] = { status: "pending" };
+    mergeTranslations(pending);
+    translateTitles(missing, lang)
+      .then((r) => applyTranslateResults(lang, [r]))
+      .catch(() => applyTranslateFailure(lang, missing));
+    // 语言切换时清译文的 effect 在前面先跑，本 effect 随后全量重翻；
+    // 5 分钟轮询数据更新（hotTopics 身份变）时只补翻新增关键词。
+  }, [targetLang, hotTopics, hotItemsForTranslate, mergeTranslations, applyTranslateResults, applyTranslateFailure]);
+
   // 纯文本标题（aria-label 等）：译文优先，失败/未译回原文
   const showTitle = useCallback(
     (it: NewsItem) => {
@@ -768,6 +820,52 @@ export default function App() {
           <span className="title-orig">{it.title}</span>
         </>
       );
+    },
+    [targetLang, translations],
+  );
+
+  // 热点区标题渲染：与 renderTitle 同一套可见失败语义（ok 双语对照 /
+  // failed 原文 + 灰字 / pending 原文 + 翻译中…），只改键——按文本键
+  // 查 translations，不按 URL。关键词在同一行内显示（CSS 另有
+  // .hot-keyword .title-main/.title-orig 行内规则）。
+  const renderHotText = useCallback(
+    (text: string, key: string) => {
+      if (targetLang === "orig") return <>{text}</>;
+      const st = translations[key];
+      if (!st) return <>{text}</>;
+      if (st.status === "pending") {
+        return (
+          <>
+            {text}
+            <span className="title-pending">翻译中…</span>
+          </>
+        );
+      }
+      if (st.status === "failed") {
+        return (
+          <>
+            {text}
+            <span className="title-failed">翻译暂不可用</span>
+          </>
+        );
+      }
+      if (st.text === text) return <>{st.text}</>;
+      return (
+        <>
+          <span className="title-main">{st.text}</span>
+          <span className="title-orig">{text}</span>
+        </>
+      );
+    },
+    [targetLang, translations],
+  );
+
+  // 热点区纯文本标题（aria-label 等）：译文优先，失败/未译回原文
+  const showHotText = useCallback(
+    (text: string, key: string) => {
+      if (targetLang === "orig") return text;
+      const st = translations[key];
+      return st?.status === "ok" ? st.text : text;
     },
     [targetLang, translations],
   );
@@ -934,7 +1032,7 @@ export default function App() {
             value={targetLang}
             onChange={(e) => handleLanguageChange(e.target.value)}
             aria-label="翻译语言"
-            title="只翻译当前可见的标题（全球流 + 详情卡），同时切换到该语言国家的头条；切频道不自动翻译"
+            title="只翻译当前可见的标题（全球流 + 详情卡 + 热点区），同时切换到该语言国家的头条；切频道不自动翻译"
           >
             {LANGS.map((l) => (
               <option key={l.code} value={l.code}>
@@ -1265,11 +1363,11 @@ export default function App() {
                         type="button"
                         className="hot-item"
                         onClick={() => openDetail(t.channelId)}
-                        aria-label={`${t.representativeTitle}，${t.reason}`}
+                        aria-label={`${showHotText(t.representativeTitle, hotTitleKey(t))}，${t.reason}`}
                       >
-                        <span className="hot-keyword">{t.keyword}</span>
+                        <span className="hot-keyword">{renderHotText(t.keyword, hotKwKey(t))}</span>
                         <span className="hot-score">升温 ×{t.score.toFixed(1)} 倍</span>
-                        <span className="hot-title">{t.representativeTitle}</span>
+                        <span className="hot-title">{renderHotText(t.representativeTitle, hotTitleKey(t))}</span>
                         <span className="hot-reason">{t.reason}</span>
                         <span className="hot-meta">
                           {t.channelCount} 个频道 · 近 3 小时 {t.recentCount} 次
