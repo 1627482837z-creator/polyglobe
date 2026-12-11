@@ -21,8 +21,11 @@ import { articleTranslations, translations } from "./schema";
  *   直连和走代理都返回 404，故不进链路；微软路线由 Azure 官方接口替代。
  * - LLM：可选，TRANSLATION_API_KEY 设置后走 OpenAI 兼容接口。
  *
- * 文章正文翻译仍只走 provider()（LLM / MyMemory），不走 Google/Azure 链，
- * 见 translateArticle。始终遵守原项目语义：批次 1:1 校验失败回原文、不缓存；
+ * 文章正文翻译走同一条链（2026-12-11 改）：原来只走 provider()
+ * （LLM / MyMemory），不走 Google/Azure，Railway 上没配 LLM key 时
+ * 全靠 MyMemory 一家，额度一空就整篇失败；现在与标题一致，
+ * LLM（有 key）> Google 免费 > MyMemory > Azure 保底，逐块 fallback。
+ * 始终遵守原项目语义：批次 1:1 校验失败回原文、不缓存；
  * 不支持的语言诚实报错；全部提供方失败时逐条回原文（ok=false，不缓存）。
  */
 
@@ -335,16 +338,12 @@ export function resolveChain(): Provider[] {
 }
 
 /**
- * 文章正文翻译用的单提供方（保留远程原语义：LLM / MyMemory / none）。
- * 正文不走 Google/Azure 链，见 translateArticle。
+ * 正文翻译与标题翻译走同一条链（2026-12-11 改）：resolveChain()。
+ * 旧的单提供方 provider()（LLM / MyMemory）已删：它让正文在没配
+ * LLM key 时全靠 MyMemory 一家，额度一空就整篇失败，而标题走
+ * Google 免费链路能翻。TRANSLATION_PROVIDER 仍可整体改链
+ * （llm/google/mymemory/azure/none/auto），正文与标题共用。
  */
-function provider(): "llm" | "mymemory" | "none" {
-  const p = (process.env.TRANSLATION_PROVIDER ?? "auto").toLowerCase();
-  if (p === "llm") return process.env.TRANSLATION_API_KEY ? "llm" : "mymemory";
-  if (p === "mymemory") return "mymemory";
-  if (p === "none") return "none";
-  return process.env.TRANSLATION_API_KEY ? "llm" : "mymemory";
-}
 
 /**
  * 批量翻译。流程：校验语言 → 查缓存 → 按链路逐家尝试未命中项 →
@@ -636,8 +635,9 @@ export type TranslateArticleResult = {
 /**
  * 翻译一篇文章的正文（只在阅读弹窗里用户点了“翻译正文”才调）。
  * 流程：校验语言 → 同语言直接回原文 → 查 article_translations 缓存 →
- * 未命中按句切块走提供方（LLM 一次批量，MyMemory 逐块并发 4）→ 任意一块
- * 失败整篇回原文（ok=false，不缓存）；成功才写缓存。
+ * 未命中按句切块、按 resolveChain() 逐块 fallback（LLM 批量、Google /
+ * MyMemory 逐块、Azure 批量，成功即停）→ 任意一块全部提供方都失败，
+ * 整篇回原文（ok=false，不缓存）；成功才写缓存。
  * 不走 translations 标题缓存表：正文译文不参与刷新剪枝。
  */
 export async function translateArticle(
@@ -688,34 +688,68 @@ export async function translateArticle(
   if (chunks.length === 0) {
     return { translated: paragraphs, fromCache: false, ok: true, provider: "none" };
   }
-  const prov = provider();
-  let translatedChunks: string[] | null = null;
-  if (prov === "llm") {
-    translatedChunks = await translateBatchViaLlm(chunks, sourceLang, targetLang);
-  } else if (prov === "mymemory") {
-    const out: (string | null)[] = new Array(chunks.length).fill(null);
-    let next = 0;
-    const workers = Array.from({ length: Math.min(4, chunks.length) }, async () => {
-      while (next < chunks.length) {
-        const i = next++;
-        out[i] = await translateViaMyMemory(chunks[i], sourceLang, targetLang).catch(
-          () => null,
-        );
+  // 与标题同一条链（2026-12-11 改）：LLM > Google > MyMemory > Azure。
+  // 逐块 fallback：每块按链路顺序逐家尝试，成功即停；批量提供方
+  // （LLM/Azure）只对未命中的块分批，逐块填有效的，失败的留给下一家。
+  const chain = resolveChain();
+  const attempted: string[] = [];
+  const out: (string | null)[] = new Array(chunks.length).fill(null);
+  const remainingIdx = () => out.flatMap((v, i) => (v === null ? [i] : []));
+  const validChunk = (t: string | null | undefined): t is string =>
+    typeof t === "string" && Boolean(t.trim()) && !isTranslationErrorText(t);
+
+  /** 逐条提供方（Google / MyMemory）：并发 4，只翻未命中的块。 */
+  async function tryPerItemArticle(
+    fn: (text: string, sourceLang: string, targetLang: string) => Promise<string | null>,
+  ) {
+    const queue = remainingIdx();
+    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+      while (queue.length > 0) {
+        const i = queue.shift()!;
+        const t = await fn(chunks[i], sourceLang, targetLang).catch(() => null);
+        if (validChunk(t)) out[i] = t;
       }
     });
     await Promise.all(workers);
-    translatedChunks = out.every((x) => x !== null) ? (out as string[]) : null;
   }
-  if (
-    !translatedChunks ||
-    translatedChunks.some((t) => !t.trim() || isTranslationErrorText(t))
+
+  /** 批量提供方（LLM / Azure）：按块分批，逐块填有效的，失败的留给下一家。 */
+  async function tryBatchArticle(
+    fn: (texts: string[], sourceLang: string, targetLang: string) => Promise<string[] | null>,
+    chunkSize: number,
   ) {
+    const idx = remainingIdx();
+    for (let s = 0; s < idx.length; s += chunkSize) {
+      const group = idx.slice(s, s + chunkSize);
+      const batch = await fn(
+        group.map((i) => chunks[i]),
+        sourceLang,
+        targetLang,
+      ).catch(() => null);
+      if (!batch || batch.length !== group.length) continue;
+      group.forEach((ci, j) => {
+        if (validChunk(batch[j])) out[ci] = batch[j];
+      });
+    }
+  }
+
+  for (const prov of chain) {
+    if (remainingIdx().length === 0 || prov === "none") break;
+    attempted.push(prov);
+    if (prov === "llm") await tryBatchArticle(translateBatchViaLlm, 50);
+    else if (prov === "google") await tryPerItemArticle(translateViaGoogle);
+    else if (prov === "mymemory") await tryPerItemArticle(translateViaMyMemory);
+    else if (prov === "azure") await tryBatchArticle(translateBatchViaAzure, 20);
+  }
+  const chainLabel = chain.join(" > ") || "none";
+  const translatedChunks = out.every((x) => x !== null) ? (out as string[]) : null;
+  if (!translatedChunks) {
     return {
       translated: paragraphs,
       fromCache: false,
       ok: false,
-      provider: prov,
-      warning: "正文翻译失败（免费额度不足或服务不可用），已显示原文",
+      provider: chainLabel,
+      warning: `正文翻译失败（已试：${attempted.join(" > ") || "无"}；免费额度不足或服务不可用），已显示原文`,
     };
   }
   const translated = paragraphs.map((_, pi) =>
@@ -734,5 +768,5 @@ export async function translateArticle(
       createdAt: now,
     })
     .onConflictDoNothing();
-  return { translated, fromCache: false, ok: true, provider: prov };
+  return { translated, fromCache: false, ok: true, provider: chainLabel };
 }
