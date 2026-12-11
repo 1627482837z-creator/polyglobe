@@ -111,4 +111,20 @@ export type NewsItem = {
   /** 每篇文章独立的阅读状态（与 readable 同义的显式字段） */
   readerStatus?: "readable" | "google-news-unresolvable" | "unknown";
   articleReadable?: boolean;
+  /** 服务端临时字段：feed 全文 HTML（仅 feedBodyFallback 源），落库后剥离，永不下发 */
+  feedBodyHtml?: string;
+  feedDescriptionLength?: number;
+  feedBodyFallback?: boolean;
 };
+
+/** feed 全文兜底正文（2026-12-11 th 遗留）：正文页对生产出口 403、
+ * 但官方 RSS 带 content:encoded 全文的源，刷新时清洗落库，站内阅读按
+ * 归一化 URL 反查。只存清洗后纯文本段落，不存原始 HTML。 */
+export const feedBodies = sqliteTable("feed_bodies", {
+  urlKey: text("url_key").primaryKey(),
+  title: text("title").notNull(),
+  source: text("source").notNull(),
+  paragraphsJson: text("paragraphs_json").notNull(),
+  imagesJson: text("images_json").notNull().default("[]"),
+  fetchedAt: integer("fetched_at").notNull(),
+});

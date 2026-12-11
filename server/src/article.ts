@@ -27,7 +27,8 @@ import {
   validateArticleUrl,
   type UrlFailureCode,
 } from "./resolveUrl";
-import { urlResolutions } from "./schema";
+import { eq } from "drizzle-orm";
+import { feedBodies, urlResolutions } from "./schema";
 
 export type ArticleResult = {
   url: string;
@@ -39,6 +40,8 @@ export type ArticleResult = {
   publishedAt?: string;
   source?: string;
   fetchedAt: string;
+  /** 正文来自官方 RSS 全文（feedBodyFallback 源），前端明示 */
+  viaFeed?: boolean;
 };
 
 export class ArticleError extends Error {
@@ -215,6 +218,38 @@ function cleanParagraphs(raw: string[]): string[] {
 function paragraphsFrom(html: string): string[] {
   const blocks = [...html.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)].map((m) => m[1]);
   return cleanParagraphs(blocks);
+}
+
+/** feed 全文清洗与质量校验（th 遗留）：只对配置标记源启用。
+ * 门槛严于页面路径：>=2段且>=300字、防WP摘要截断标记、防与description等长冒充。 */
+export function extractFeedBody(
+  html: string,
+  title: string,
+  baseUrl: string,
+  descriptionLength = 0,
+): { paragraphs: string[]; images: { src: string; alt: string }[] } | null {
+  const noJunk = html
+    .replace(/<(script|style|iframe|embed|noscript)[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/The post [\s\S]*? appeared first on [\s\S]*$/i, " ");
+  let paras = paragraphsFrom(noJunk);
+  if (paras.length < 2) {
+    paras = cleanTextParagraphs(
+      noJunk.split(/<br\s*\/?>|<\/(div|section)>/i).map((x) => stripTags(x)),
+      title,
+    );
+  }
+  const total = paras.join("").length;
+  if (paras.length < 2 || total < 300) return null;
+  if (/\[…\]|\[\.\.\.\]/.test(paras[paras.length - 1])) return null;
+  if (descriptionLength > 0 && total < descriptionLength * 1.5) return null;
+  const capped: string[] = [];
+  let acc = 0;
+  for (const p of paras) {
+    if (acc + p.length > 20_000) break;
+    capped.push(p); acc += p.length;
+  }
+  if (capped.length < 2) return null;
+  return { paragraphs: capped, images: extractImages(noJunk, baseUrl) };
 }
 
 function pickRegion(html: string): string {
@@ -498,6 +533,28 @@ export async function fetchArticle(
   const key = normalizeUrl(u.toString());
   const cached = getCached(key);
   if (cached) return cached;
+
+  // feed 全文兜底优先：标记源已知正文页对生产出口 403，先撞页面只增延迟
+  try {
+    const rows = await db.select().from(feedBodies).where(eq(feedBodies.urlKey, key));
+    const row = rows[0];
+    if (row && (!expected?.title || titlesMatch(expected.title, row.title))) {
+      const result: ArticleResult = {
+        url: key,
+        finalUrl: u.toString(),
+        title: row.title,
+        paragraphs: JSON.parse(row.paragraphsJson) as string[],
+        images: JSON.parse(row.imagesJson) as { src: string; alt: string }[],
+        source: expected?.source ?? row.source,
+        fetchedAt: new Date(row.fetchedAt).toISOString(),
+        viaFeed: true,
+      };
+      setCached(key, result);
+      return result;
+    }
+  } catch (err) {
+    console.warn("[article] feed 正文查询失败，走页面路径：", (err as Error).message);
+  }
 
   const resolved = await resolveArticleUrl(rawUrl, expected);
   if (resolved.status === "failed") {

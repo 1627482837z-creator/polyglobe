@@ -85,8 +85,20 @@ function pickTag(block: string, tag: string): string | null {
   return m ? decodeEntities(m[1]).trim() : null;
 }
 
-export function parseRssItems(xml: string): NewsItem[] {
-  return parseRss(xml);
+export function parseRssItems(
+  xml: string,
+  opts: { includeBody?: boolean } = {},
+): NewsItem[] {
+  return parseRss(xml, opts.includeBody ?? false);
+}
+
+/** 原样取标签内容：只剥 CDATA，不解码实体（正文 HTML 交给清洗链处理）。 */
+function pickRawTag(block: string, tag: string): string | null {
+  const m = block.match(
+    new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, "i"),
+  );
+  if (!m) return null;
+  return m[1].replace(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/, "$1").trim();
 }
 
 /**
@@ -160,7 +172,7 @@ export function parseFeedDate(raw: string): number {
   return Number.isFinite(ar) ? ar : parseSpanishFeedDate(raw);
 }
 
-function parseRss(xml: string): NewsItem[] {
+function parseRss(xml: string, includeBody = false): NewsItem[] {
   const items: NewsItem[] = [];
   const blocks = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) ?? [];
   for (const block of blocks) {
@@ -182,7 +194,15 @@ function parseRss(xml: string): NewsItem[] {
     const publishedAt = Number.isFinite(parsed)
       ? new Date(parsed).toISOString()
       : new Date().toISOString();
-    items.push({ rank: 0, title, url: link, source, publishedAt });
+    const item: NewsItem = { rank: 0, title, url: link, source, publishedAt };
+    if (includeBody) {
+      // 只认 content:encoded / Atom content 全文，description 永不作正文
+      const body = pickRawTag(block, "content:encoded") ?? pickRawTag(block, "content");
+      if (body) item.feedBodyHtml = body;
+      const desc = pickTag(block, "description");
+      if (desc) item.feedDescriptionLength = desc.replace(/<[^>]*>/g, " ").trim().length;
+    }
+    items.push(item);
   }
   return items;
 }

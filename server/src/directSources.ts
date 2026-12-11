@@ -99,6 +99,9 @@ export type DirectRssSourceConfig = {
   priority: number;
   /** URL 含任一子串的条目不进候选池（广告/信息图等非正文条目） */
   excludeUrlContains?: string[];
+  /** 正文页对生产出口不可达、但 feed 带 content:encoded 全文：启用 feed 正文兜底，
+   * 无合格全文条目 readable 降为 false，不虚标（th Matichon） */
+  feedBodyFallback?: boolean;
 };
 
 export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
@@ -155,7 +158,8 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     { id: "the-hindu-rss", name: "The Hindu", url: "https://www.thehindu.com/news/national/feeder/default.rss", language: "en", priority: 2 },
   ],
   th: [
-    { id: "matichon-rss", name: "Matichon", url: "https://www.matichon.co.th/feed", language: "th", priority: 1 },
+    // 正文页对 Railway 出口 403，feed 带 content:encoded 全文，启用兜底
+    { id: "matichon-rss", name: "Matichon", url: "https://www.matichon.co.th/feed", language: "th", priority: 1, feedBodyFallback: true },
     { id: "thairath-rss", name: "Thairath", url: "https://www.thairath.co.th/rss/news", language: "th", priority: 2 },
   ],
   vn: [
@@ -240,6 +244,26 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     // 同样 403，均不接不虚标；KBC 单源靠次轮补满机制补足条目，
     // 待正文可达的第二源出现再加
     { id: "kbc-rss", name: "KBC", url: "https://www.kbc.co.ke/feed/", language: "en", priority: 1 },
+    // 2026-12-11 新发现：Citizen Digital 官方 feed，正文抽样可读
+    { id: "citizen-digital-rss", name: "Citizen Digital", url: "https://citizen.digital/feed.xml", language: "en", priority: 2 },
+  ],
+  // —— 遗留处理（2026-12-11，老大批准；蒙古用英语）——
+  mn: [
+    // 英语供给硬上限：News.mn 英文约1条/天、滞后约20h，72h新鲜度过滤后
+    // 仅约2条可读，达不到70%如实呈现，Google英语兜底明示不可读。
+    // iKon 蒙古语不接（老大决定蒙古用英语）。
+    { id: "news-mn-en-rss", name: "News.mn（英文，更新较慢）", url: "https://news.mn/en/feed/", language: "en", priority: 1 },
+    // Montsame 英文通讯社本地出口403，条件候选：Railway通则补充，
+    // 不通则熔断跳过不虚标，部署后按正文实测决定去留
+    { id: "montsame-en-rss", name: "Montsame（英文）", url: "https://montsame.mn/en/rss", language: "en", priority: 2 },
+  ],
+  za: [
+    { id: "citizen-za-rss", name: "The Citizen", url: "https://www.citizen.co.za/news/south-africa/feed/", language: "en", priority: 1 },
+    // 政府通讯社，滞后约14h，新鲜度分档降权，署名使用
+    { id: "sanews-rss", name: "SAnews", url: "https://www.sanews.gov.za/rss.xml", language: "en", priority: 2 },
+    // SABC 证书链问题，条件候选：Railway通则补充，不通熔断跳过，
+    // 不用不安全绕过，部署后按正文实测决定去留
+    { id: "sabc-rss", name: "SABC News", url: "https://www.sabcnews.com/sabcnews/feed/", language: "en", priority: 3 },
   ],
   ca: [
     { id: "cbc-rss", name: "CBC", url: "https://www.cbc.ca/webfeed/rss/rss-topstories", language: "en", priority: 1 },
@@ -460,6 +484,7 @@ function toDirectItem(
   source: string,
   publishedAt: string,
   urlSource: DirectSourceId,
+  feed?: { html?: string; descriptionLength?: number; fallback?: boolean },
 ): DirectItem | null {
   const t = cleanTitle(title);
   if (t.length < 6 || !url.startsWith("http")) return null;
@@ -485,6 +510,9 @@ function toDirectItem(
     id: abs,
     readerStatus: "readable",
     articleReadable: true,
+    ...(feed?.fallback ? { feedBodyFallback: true } : {}),
+    ...(feed?.html ? { feedBodyHtml: feed.html } : {}),
+    ...(feed?.descriptionLength ? { feedDescriptionLength: feed.descriptionLength } : {}),
   };
 }
 
@@ -563,15 +591,17 @@ async function fetchRssSource(
   urlSource: DirectSourceId,
   limit: number,
   excludeUrlContains: string[] = [],
+  feedBodyFallback = false,
 ): Promise<DirectItem[]> {
   const xml = await fetchText(feedUrl);
-  const items = parseRssItems(xml);
+  const items = parseRssItems(xml, { includeBody: feedBodyFallback });
   const out: DirectItem[] = [];
   for (const it of items) {
     // 广告/信息图等非正文条目（ANSA /native/、Al-Masry infographics）
     // 不进候选池，避免虚标可读
     if (excludeUrlContains.some((pat) => it.url.includes(pat))) continue;
-    const d = toDirectItem(it.title, it.url, source, it.publishedAt, urlSource);
+    const d = toDirectItem(it.title, it.url, source, it.publishedAt, urlSource,
+      feedBodyFallback ? { html: it.feedBodyHtml, descriptionLength: it.feedDescriptionLength, fallback: true } : undefined);
     if (d) out.push(d);
     if (out.length >= limit) break;
   }
@@ -599,7 +629,7 @@ function configSpecs(channelId: string): SupplementSpec[] {
       language: cfg.language,
       priority: cfg.priority,
       run: (limit: number) =>
-        fetchRssSource(cfg.url, cfg.name, cfg.id, limit, cfg.excludeUrlContains ?? []),
+        fetchRssSource(cfg.url, cfg.name, cfg.id, limit, cfg.excludeUrlContains ?? [], cfg.feedBodyFallback ?? false),
     }));
 }
 
@@ -839,7 +869,13 @@ export async function fetchPeopleHomepage(limit = 5): Promise<DirectItem[]> {
  * 复测。fr/br 六源已于 2026-12-11 复测通过并接入配置，白名单清空；
  * 后续待复测源（如 za 的 SABC）按需加回。结果缓存 10 分钟。
  */
-export const PENDING_PROBE_SOURCES: { channelId: string; name: string; url: string }[] = [];
+export const PENDING_PROBE_SOURCES: { channelId: string; name: string; url: string }[] = [
+  // fr 第二源候选：本地出口全被代理拦截，必须 Railway 出口复测 RSS+正文
+  { channelId: "fr", name: "20 Minutes", url: "https://www.20minutes.fr/feeds/rss-une.xml" },
+  { channelId: "fr", name: "actu.fr", url: "https://actu.fr/rss.xml" },
+  { channelId: "fr", name: "Ouest-France", url: "https://www.ouest-france.fr/rss/une" },
+  { channelId: "fr", name: "Libération", url: "https://www.liberation.fr/arc/outboundfeeds/rss/?outputType=xml" },
+];
 
 export type ProbeResult = {
   channelId: string;
@@ -851,6 +887,8 @@ export type ProbeResult = {
   latestPublishedAt: string | null;
   freshness: FreshnessTier | null;
   error: string | null;
+  /** 正文抽样（前2篇）：Railway出口正文可达才算可接，RSS通不算 */
+  articleSample?: { tried: number; ok: number; minParagraphChars: number };
 };
 
 let probeCache: { at: number; results: ProbeResult[] } | null = null;
@@ -867,12 +905,27 @@ export async function probePendingSources(nowMs: number = Date.now()): Promise<P
         const latestMs = items.reduce(
           (m, it) => Math.max(m, Date.parse(it.publishedAt) || 0), 0,
         );
+        let articleSample: ProbeResult["articleSample"];
+        if (items.length > 0) {
+          let okCount = 0; let minChars = 0;
+          for (const it of items.slice(0, 2)) {
+            try {
+              const html = await withTimeout(fetchText(it.url), DIRECT_SOURCE_TIMEOUT_MS, src.name);
+              const chars = [...html.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)]
+                .map((m) => m[1].replace(/<[^>]*>/g, " ").trim().length)
+                .filter((n) => n >= 20).reduce((a, b) => a + b, 0);
+              if (chars >= 300) { okCount++; minChars = minChars ? Math.min(minChars, chars) : chars; }
+            } catch { /* 正文不可达，计失败 */ }
+          }
+          articleSample = { tried: Math.min(2, items.length), ok: okCount, minParagraphChars: minChars };
+        }
         return {
           ...src, ok: items.length > 0, httpStatus: 200,
           itemCount: items.length,
           latestPublishedAt: latestMs ? new Date(latestMs).toISOString() : null,
           freshness: items.length ? classifyFreshness(latestMs, nowMs) : null,
           error: items.length ? null : "RSS 可达但 0 条",
+          articleSample,
         };
       } catch (err) {
         const msg = (err as Error).message;

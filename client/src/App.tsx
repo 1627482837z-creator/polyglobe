@@ -1537,7 +1537,7 @@ export default function App() {
                     ? ` · 原文发表于 ${fmtTime(renderReader.article.publishedAt)}`
                     : ""}
                   {renderReader.article
-                    ? ` · 正文抓取于 ${fmtTime(renderReader.article.fetchedAt)}`
+                    ? ` · 正文抓取于 ${fmtTime(renderReader.article.fetchedAt)}${renderReader.article.viaFeed ? " · 正文来自 RSS 全文" : ""}`
                     : ""}
                   {targetLang !== "orig" && <> · {translateRateText}</>}
                 </div>

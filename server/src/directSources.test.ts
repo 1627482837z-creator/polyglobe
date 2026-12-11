@@ -33,16 +33,16 @@ function spec(label: string, run: SupplementSpec["run"], priority = 1): Suppleme
 beforeEach(() => resetSourceHealthForTest());
 
 describe("配置化直连源（第一阶段第一、二批 + 部分健康第一、二批）", () => {
-  test("配置校验通过：29 频道各 1-3 源，id 唯一、https、优先级不重复", () => {
+  test("配置校验通过：31 频道各 1-3 源，id 唯一、https、优先级不重复", () => {
     expect(validateDirectRssConfig()).toEqual([]);
     expect(Object.keys(DIRECT_RSS_SOURCES).sort()).toEqual(
-      ["ar", "au", "br", "ca", "cl", "de", "eg", "es", "fr", "id", "in", "ir", "it", "jp", "ke", "kr", "kz", "mx", "ng", "nz", "pk", "pl", "ru", "sa", "th", "tr", "ua", "us", "vn"],
+      ["ar", "au", "br", "ca", "cl", "de", "eg", "es", "fr", "id", "in", "ir", "it", "jp", "ke", "kr", "kz", "mn", "mx", "ng", "nz", "pk", "pl", "ru", "sa", "th", "tr", "ua", "us", "vn", "za"],
     );
     for (const [channelId, sources] of Object.entries(DIRECT_RSS_SOURCES))
       expect(sources).toHaveLength(
-        ["au", "us", "ru", "it", "ir", "ca", "mx", "ar", "cl"].includes(channelId)
+        ["au", "us", "ru", "it", "ir", "ca", "mx", "ar", "cl", "za"].includes(channelId)
           ? 3
-          : ["fr", "ke"].includes(channelId) ? 1 : 2,
+          : ["fr"].includes(channelId) ? 1 : 2,
       );
   });
 
@@ -64,7 +64,7 @@ describe("配置化直连源（第一阶段第一、二批 + 部分健康第一�
     expect(urls).not.toContain("capitalfm");
     expect(urls).not.toContain("pravda.com.ua");
     expect(urls).not.toContain("standardmedia");
-    expect(DIRECT_RSS_SOURCES.ke).toHaveLength(1);
+    expect(DIRECT_RSS_SOURCES.ke).toHaveLength(2);
   });
 
   test("部分健康第一批兼容项：ANSA 广告/Masry 信息图过滤、沙特英文标注、NHK 不接", () => {
@@ -89,10 +89,9 @@ describe("配置化直连源（第一阶段第一、二批 + 部分健康第一�
     expect(problems.length).toBeGreaterThanOrEqual(4);
   });
 
-  test("未接频道无配置（严重不足 mn/za 不碰）", () => {
-    for (const id of ["mn", "za"])
-      expect(hasDirectRssConfig(id)).toBe(false);
-    for (const id of ["kr", "pk", "id", "au", "tr", "de", "pl", "us", "fr", "br", "in", "th", "vn", "nz", "es", "kz", "ru", "jp", "ir", "sa", "eg", "it", "ua", "ng", "ke", "ca", "mx", "ar", "cl"])
+  test("遗留频道已接配置（mn 英语/za 双源+条件源）", () => {
+    expect(DIRECT_RSS_SOURCES.mn.every((s) => s.language === "en")).toBe(true);
+    for (const id of ["kr", "pk", "id", "au", "tr", "de", "pl", "us", "fr", "br", "in", "th", "vn", "nz", "es", "kz", "ru", "jp", "ir", "sa", "eg", "it", "ua", "ng", "ke", "ca", "mx", "ar", "cl", "mn", "za"])
       expect(hasDirectRssConfig(id)).toBe(true);
   });
 });

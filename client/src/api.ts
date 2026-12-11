@@ -254,6 +254,7 @@ export type Article = {
   publishedAt?: string;
   source?: string;
   fetchedAt: string;
+  viaFeed?: boolean;
 };
 
 export async function fetchArticle(
