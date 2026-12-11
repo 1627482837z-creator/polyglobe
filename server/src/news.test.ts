@@ -1,6 +1,14 @@
 import { beforeAll, describe, expect, test } from "bun:test";
-import { computeNewUrls, isNewMarkedChannel, refreshNews } from "./news";
+import {
+  computeNewUrls,
+  isNewMarkedChannel,
+  matchDirectLink,
+  mergeSupplements,
+  normalizeTitleForMatch,
+  refreshNews,
+} from "./news";
 import { runMigrations } from "./db";
+import type { DirectCandidate } from "./directSources";
 import type { NewsItem } from "./schema";
 
 // 单元测试用隔离库（DATABASE_PATH 环境变量指定）：先跑迁移建表，
@@ -61,6 +69,230 @@ describe("NEW 只给全球新闻（2026-12-10）", () => {
     expect(isNewMarkedChannel("cn")).toBe(false);
     expect(isNewMarkedChannel("us")).toBe(false);
     expect(isNewMarkedChannel("jp")).toBe(false);
+  });
+});
+
+describe("标题匹配补原文链接（2026-12-10）", () => {
+  function googleItem(
+    title: string,
+    source = "央视网",
+    url = "https://news.google.com/rss/articles/CBMiTest1",
+  ): NewsItem {
+    return {
+      rank: 1,
+      title,
+      url,
+      source,
+      publishedAt: "2026-12-10T12:00:00.000Z",
+      id: url,
+      urlStatus: "google-news-unresolvable",
+      readable: false,
+      readerStatus: "google-news-unresolvable",
+      articleReadable: false,
+    };
+  }
+  function candidate(
+    title: string,
+    url: string,
+    source = "央视网",
+    label = "cctv-jsonp/china",
+  ): DirectCandidate {
+    return {
+      sourceLabel: label,
+      item: {
+        rank: 0,
+        title,
+        url,
+        source,
+        publishedAt: "2026-12-10T12:00:00.000Z",
+        id: url,
+        originalUrl: url,
+        canonicalUrl: url,
+        urlSource: "cctv-jsonp",
+        urlStatus: "direct",
+        readable: true,
+        readerStatus: "readable",
+        articleReadable: true,
+      },
+    };
+  }
+
+  test("归一化：标点/空白/全半角/末尾来源后缀不同算相同，空标题为空", () => {
+    expect(
+      normalizeTitleForMatch("坚定信心、攻坚克难 推动经济持续向新向优向好发展"),
+    ).toBe(
+      normalizeTitleForMatch("坚定信心攻坚克难推动经济持续向新向优向好发展"),
+    );
+    expect(normalizeTitleForMatch("ＡＢＣ标题 - 央视网")).toBe("abc标题");
+    expect(normalizeTitleForMatch("新闻8点见丨中国加入世贸组织25周年")).toBe(
+      normalizeTitleForMatch("新闻8点见中国加入世贸组织25周年"),
+    );
+    expect(normalizeTitleForMatch("   ")).toBe("");
+  });
+
+  test("标题完全相同补链成功：只填原文链接，其余字段不动", () => {
+    const g = googleItem("坚定信心、攻坚克难 推动经济持续向新向优向好发展");
+    const c = candidate(
+      "坚定信心、攻坚克难 推动经济持续向新向优向好发展",
+      "https://news.cctv.com/2026/12/10/ARTIJ5YrOSjVOmLOMdXqe63a261210.shtml",
+    );
+    const [out] = mergeSupplements([g], [c]);
+    expect(out.readable).toBe(true);
+    expect(out.readerStatus).toBe("readable");
+    expect(out.articleReadable).toBe(true);
+    expect(out.urlStatus).toBe("title-matched");
+    expect(out.originalUrl).toBe(c.item.url);
+    expect(out.canonicalUrl).toBe(c.item.url);
+    expect(out.rank).toBe(1);
+    expect(out.title).toBe(g.title);
+    expect(out.source).toBe(g.source);
+    expect(out.publishedAt).toBe(g.publishedAt);
+    expect(out.url).toBe(g.url);
+    expect(out.id).toBe(g.id);
+  });
+
+  test("标点不同但归一化后相同补链成功", () => {
+    const g = googleItem("川渝构筑“十五五”生态环境协同共治框架体系");
+    const c = candidate(
+      "川渝构筑十五五生态环境协同共治框架体系",
+      "https://www.chinanews.com.cn/gn/2026/12-10/10746437.shtml",
+      "中国新闻网",
+      "chinanews-rss/china",
+    );
+    expect(matchDirectLink(g, [c])?.kind).toBe("exact");
+    expect(mergeSupplements([g], [c])[0].readable).toBe(true);
+  });
+
+  test("标题不同不补链", () => {
+    const g = googleItem("普京：俄罗斯将加强在加里宁格勒的军事部署", "新华网");
+    const c = candidate(
+      "普京高度评价对华合作",
+      "https://www.xinhuanet.com/20261210/04ffa18ca1614867a9ce785cf5793911/c.html",
+      "新华网",
+      "xinhua-home",
+    );
+    expect(matchDirectLink(g, [c])).toBeNull();
+    const out = mergeSupplements([g], [c]);
+    expect(out[0].readable).toBe(false);
+    expect(out[0].urlStatus).toBe("google-news-unresolvable");
+  });
+
+  test("已匹配的补充不再单独追加，没匹配上的照旧追加", () => {
+    const g1 = googleItem("标题甲一二三四五六七八九十");
+    const g2 = googleItem("标题乙一二三四五六七八九十", "新华网");
+    const matched = candidate(
+      "标题甲一二三四五六七八九十",
+      "https://news.cctv.com/2026/12/10/ARTIaaaa.shtml",
+    );
+    const extra = candidate(
+      "另一篇没有匹配的文章标题内容",
+      "https://www.xinhuanet.com/20261210/04ffa18ca1614867a9ce785cf5793911/c.html",
+      "新华网",
+      "xinhua-home",
+    );
+    const out = mergeSupplements([g1, g2], [matched, extra]);
+    expect(out).toHaveLength(3);
+    expect(out[0].urlStatus).toBe("title-matched");
+    expect(out[1].urlStatus).toBe("google-news-unresolvable");
+    expect(out[2].title).toBe("另一篇没有匹配的文章标题内容");
+    expect(out[2].rank).toBe(3);
+    expect(out[2].urlStatus).toBe("direct");
+    expect(out.filter((i) => i.url === matched.item.url)).toHaveLength(0);
+  });
+
+  test("非 Google 条目不动：直连条目和 GDELT 条目即使标题相同也不补链", () => {
+    const direct: NewsItem = {
+      rank: 1,
+      title: "标题甲一二三四五六七八九十",
+      url: "https://www.bbc.co.uk/news/articles/abc",
+      source: "BBC",
+      publishedAt: "2026-12-10T12:00:00.000Z",
+      urlSource: "bbc-rss",
+      urlStatus: "direct",
+      readable: true,
+      readerStatus: "readable",
+      articleReadable: true,
+    };
+    const gdelt: NewsItem = {
+      rank: 1,
+      title: "标题甲一二三四五六七八九十",
+      url: "https://example.com/a",
+      source: "example.com",
+      publishedAt: "2026-12-10T12:00:00.000Z",
+      originalUrl: "https://example.com/a",
+      urlSource: "gdelt",
+      urlStatus: "direct",
+      readable: false,
+      readerStatus: "unknown",
+      articleReadable: false,
+    };
+    const c = candidate(
+      "标题甲一二三四五六七八九十",
+      "https://news.cctv.com/2026/12/10/ARTIaaaa.shtml",
+    );
+    expect(matchDirectLink(direct, [c])).toBeNull();
+    expect(matchDirectLink(gdelt, [c])).toBeNull();
+    const out = mergeSupplements([direct, gdelt], [c]);
+    expect(out[0].urlStatus).toBe("direct");
+    expect(out[1].urlStatus).toBe("direct");
+    expect(out[1].readable).toBe(false);
+  });
+
+  test("前缀档：同源且较短方≥20 字才补，不同源/太短/歧义都不补", () => {
+    const g = googleItem(
+      "Eritrean nationals blocked from visiting UK",
+      "BBC",
+    );
+    const longer = candidate(
+      "Eritrean nationals blocked from visiting UK after row over migrant returns",
+      "https://www.bbc.co.uk/news/articles/cw772ynrdl03o",
+      "BBC",
+      "bbc-rss/top",
+    );
+    expect(matchDirectLink(g, [longer])?.kind).toBe("prefix");
+    expect(mergeSupplements([g], [longer])[0].urlStatus).toBe("title-matched");
+    // 不同源不补
+    const otherSource = candidate(
+      "Eritrean nationals blocked from visiting UK after row over migrant returns",
+      "https://www.bbc.co.uk/news/articles/cw772ynrdl03o",
+      "Reuters",
+      "bbc-rss/top",
+    );
+    expect(matchDirectLink(g, [otherSource])).toBeNull();
+    // 太短不补
+    const short = googleItem("普京：俄罗斯将加强", "新华网");
+    const shortLonger = candidate(
+      "普京：俄罗斯将加强在加里宁格勒的军事部署",
+      "https://www.xinhuanet.com/20261210/aaaa/c.html",
+      "新华网",
+      "xinhua-home",
+    );
+    expect(matchDirectLink(short, [shortLonger])).toBeNull();
+    // 歧义不补
+    const alt = candidate(
+      "Eritrean nationals blocked from visiting UK after court ruling today",
+      "https://www.bbc.co.uk/news/articles/other123",
+      "BBC",
+      "bbc-rss/world",
+    );
+    expect(matchDirectLink(g, [longer, alt])).toBeNull();
+  });
+
+  test("追加封顶：每源 5 条、频道总共 22 条", () => {
+    const items = Array.from({ length: 10 }, (_, i) =>
+      googleItem(`谷歌标题第${i}号一二三四五六七八九`, "新华网", `https://news.google.com/rss/articles/CBMiTest${i}`),
+    );
+    const cands = Array.from({ length: 8 }, (_, i) =>
+      candidate(
+        `补充标题第${i}号一二三四五六七八九`,
+        `https://www.xinhuanet.com/20261210/0000000000000000000000000000000${i}/c.html`,
+        "新华网",
+        "xinhua-home",
+      ),
+    );
+    const out = mergeSupplements(items, cands);
+    expect(out).toHaveLength(15); // 10 + 5（同源封顶）
+    expect(out[14].rank).toBe(15);
   });
 });
 

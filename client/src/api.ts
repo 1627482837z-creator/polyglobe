@@ -10,7 +10,7 @@ export type NewsItem = {
   originalUrl?: string;
   canonicalUrl?: string;
   urlSource?: string;
-  urlStatus?: "direct" | "google-news-unresolvable" | "resolved" | "failed";
+  urlStatus?: "direct" | "google-news-unresolvable" | "resolved" | "failed" | "title-matched";
   /** 是否可在站内读到正文（直连源为 true） */
   readable?: boolean;
   /** 每篇文章独立的阅读状态（与 readable 同义的显式字段，供前端直接判断） */

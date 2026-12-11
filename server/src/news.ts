@@ -4,7 +4,12 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CHANNELS, CHANNEL_MAP, type ChannelDef } from "./channels";
 import { db } from "./db";
-import { fetchDirectSupplements } from "./directSources";
+import {
+  MAX_PER_SOURCE,
+  MAX_SUPPLEMENT_PER_CHANNEL,
+  fetchDirectCandidates,
+  type DirectCandidate,
+} from "./directSources";
 import { fetchGdeltTop10 } from "./gdelt";
 import { pruneHotData, recordSnapshotHistory } from "./hot";
 import { fetchChannelTop10, normalizeUrl } from "./rss";
@@ -173,6 +178,103 @@ export function computeNewUrls(
 }
 
 /**
+ * 标题归一化（标题匹配补链用）：NFKC 全角→半角、小写、剥掉末尾
+ * “ - 来源”/“ | 来源”后缀，再去掉全部标点、符号与空白。
+ * “丨”（U+4E28，类别是字母不是标点）需单独去掉。空标题归一化后
+ * 为空串，永不匹配。
+ */
+export function normalizeTitleForMatch(t: string): string {
+  const nfkc = t.normalize("NFKC").toLowerCase();
+  const noSuffix = nfkc.replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim();
+  return noSuffix.replace(/[\p{P}\p{S}\s丨]/gu, "");
+}
+
+export type TitleMatchKind = "exact" | "prefix";
+
+/**
+ * 给一条 Google News 条目在直连候选里找同一篇文章（纯函数，供单元测试）：
+ * - 严格档：归一化后标题完全相同（标点/空白/全半角/末尾来源后缀不同都算相同）。
+ *   同一标题多家转载时取候选顺序第一家。
+ * - 前缀档：同源、归一化后较短一方 ≥20 字、且是较长一方的精确前缀；
+ *   歧义（多家候选都前缀匹配）时返回 null，宁缺毋滥。
+ * 只处理 urlStatus='google-news-unresolvable' 的条目；直连/GDELT 条目原样返回 null。
+ * 模糊相似度（bigram Dice 等）一律不用：不同文章标题相近会误配。
+ */
+export function matchDirectLink(
+  item: NewsItem,
+  candidates: DirectCandidate[],
+): { candidate: DirectCandidate["item"]; kind: TitleMatchKind } | null {
+  if (item.urlStatus !== "google-news-unresolvable") return null;
+  const n = normalizeTitleForMatch(item.title);
+  if (!n) return null;
+  const exact = candidates.find(
+    (c) => normalizeTitleForMatch(c.item.title) === n,
+  );
+  if (exact) return { candidate: exact.item, kind: "exact" };
+  if (n.length < 20) return null;
+  const src = item.source.trim().toLowerCase();
+  const prefixHits = candidates.filter((c) => {
+    if (c.item.source.trim().toLowerCase() !== src) return false;
+    const cn = normalizeTitleForMatch(c.item.title);
+    if (cn.length < 20) return false;
+    return cn.startsWith(n) || n.startsWith(cn);
+  });
+  if (prefixHits.length !== 1) return null;
+  return { candidate: prefixHits[0].item, kind: "prefix" };
+}
+
+/**
+ * 合并直连候选进频道列表（纯函数，供单元测试；refreshNewsInner 的唯一合并入口）：
+ * 1）先匹配：Google News 条目有同篇文章时补上原文链接（originalUrl/canonicalUrl），
+ *    readable/readerStatus/articleReadable 标记改 true，urlStatus='title-matched'（与原生 direct 区分开）；
+ *    rank、标题、来源、发布时间、url（仍是 Google 跳转链接，NEW 计算靠它）一律不动。
+ * 2）再追加：没匹配上的候选按旧规则追加到末尾——每源 5 条、每频道 12 条、
+ *    频道总共 22 条封顶；已补链的候选不再追加，同一篇文章不出现两次。
+ */
+export function mergeSupplements(
+  items: NewsItem[],
+  candidates: DirectCandidate[],
+): NewsItem[] {
+  const usedUrls = new Set<string>();
+  const out: NewsItem[] = items.map((it) => {
+    const m = matchDirectLink(it, candidates);
+    if (!m) return it;
+    usedUrls.add(normalizeUrl(m.candidate.url));
+    return {
+      ...it,
+      originalUrl: m.candidate.url,
+      canonicalUrl: m.candidate.canonicalUrl ?? m.candidate.url,
+      urlStatus: "title-matched" as const,
+      readable: true,
+      readerStatus: "readable" as const,
+      articleReadable: true,
+    };
+  });
+  const seenUrls = new Set(out.map((i) => normalizeUrl(i.url)));
+  const seenTitles = new Set(
+    out.map((i) => normalizeTitleForMatch(i.title)).filter((t) => t.length > 0),
+  );
+  const perSourceCount = new Map<string, number>();
+  let appended = 0;
+  for (const c of candidates) {
+    if (out.length >= 22) break;
+    if (appended >= MAX_SUPPLEMENT_PER_CHANNEL) break;
+    if (usedUrls.has(normalizeUrl(c.item.url))) continue;
+    if (seenUrls.has(normalizeUrl(c.item.url))) continue;
+    const nt = normalizeTitleForMatch(c.item.title);
+    if (nt && seenTitles.has(nt)) continue;
+    const n = (perSourceCount.get(c.sourceLabel) ?? 0) + 1;
+    if (n > MAX_PER_SOURCE) continue;
+    perSourceCount.set(c.sourceLabel, n);
+    seenUrls.add(normalizeUrl(c.item.url));
+    if (nt) seenTitles.add(nt);
+    appended++;
+    out.push({ ...c.item, rank: out.length + 1 });
+  }
+  return out;
+}
+
+/**
  * 刷新全部 34 个频道：拉 RSS → 对比归一化链接产生未读新内容集合 → 写库 → 剪枝过期翻译缓存。
  * 未读集合是粘性的：上次未读且仍在当前 Top 10 里的继续保留，加上本次新出现的；
  * 只有用户读了（markChannelRead）才清空，再刷新也不会悄悄抹掉。
@@ -297,25 +399,15 @@ async function refreshNewsInner(startedAt: number): Promise<{
       try {
         // 主备切换：主源正常时只用主源；主源失败（抛错/0 条）时才走 GDELT 备用。
         // 备用也失败时这里抛错，记入 failed、保留旧快照。
-        const { items } = await fetchChannelItemsWithFallback(ch, deadline);
-        // 直连源补充：媒体官方渠道直接给真实原文 URL，追加到频道末尾
-        // （不做标题合并替换——实测精确标题匹配率 0/26，选稿窗口不同）。
-        // 单个源失败不影响频道；补充条目按原文 URL / 标题去重，总数封顶。
-        // 主源、备用源都走同一套补充逻辑。
+        let { items } = await fetchChannelItemsWithFallback(ch, deadline);
+        // 直连源补充：先用完整候选池做标题匹配补链（Google 前 10 条有同篇
+        // 文章时补上原文链接变可读），再把没匹配上的按旧规则追加到频道末尾。
+        // 匹配率实测（2026-12-10 23:30 线上数据）：完整池严格 3/30、前缀 1/30；
+        // 只拿每源前 5 条时严格 0/30。单个源失败不影响频道；主源、备用源
+        // 都走同一套补充逻辑。
         try {
-          const supplements = await fetchDirectSupplements(ch.id);
-          const normTitle = (t: string) =>
-            t.toLowerCase().replace(/[\s，。、；：！？,.!?;:·\-—_()（）【】《》“”‘’'"]/g, "");
-          const seenUrls = new Set(items.map((i) => normalizeUrl(i.url)));
-          const seenTitles = new Set(items.map((i) => normTitle(i.title)));
-          for (const s of supplements) {
-            if (items.length >= 22) break;
-            if (seenUrls.has(normalizeUrl(s.url))) continue;
-            if (seenTitles.has(normTitle(s.title))) continue;
-            seenUrls.add(normalizeUrl(s.url));
-            seenTitles.add(normTitle(s.title));
-            items.push({ ...s, rank: items.length + 1 });
-          }
+          const candidates = await fetchDirectCandidates(ch.id);
+          items = mergeSupplements(items, candidates);
         } catch (err) {
           console.warn(
             `[news] ${ch.id} 直连源补充失败（不影响 Google News 条目）：${(err as Error).message}`,

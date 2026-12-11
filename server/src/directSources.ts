@@ -26,11 +26,16 @@
  *   验收里“BBC 或 Reuters”以 BBC 为准，路透社记为未解决。
  * - 标题模糊搜索（Bing 等）：实测返回随机无关结果，禁止用它认定原文。
  *
- * 合并策略（实测结论）：直连源与 Google News Top 10 的精确标题匹配率
- * 是 0/26（两者选稿窗口不同），所以不做“标题合并替换”，而是把直连源
- * 文章作为补充条目追加到频道末尾（rank 顺延），url 即原文 URL，
- * urlSource 标明来源，urlStatus='direct'。Google News 原有条目不动，
- * 其 urlStatus='google-news-unresolvable'。
+ * 合并策略（2026-12-10 标题匹配补链后）：
+ * 1）先匹配：Google News Top 10 里标题与直连源候选完全相同的，补上原文
+ *    链接（见 news.ts mergeSupplements，urlStatus='title-matched'）；
+ * 2）再追加：没匹配上的直连源文章追加到频道末尾（rank 顺延），
+ *    url 即原文 URL，urlSource 标明来源，urlStatus='direct'。
+ * 实测（2026-12-10 23:30，线上真实数据）：只拿每源前 5 条做池子时严格
+ * 匹配率是 0/30——不是标题写得不一样，是池子太小（央视 JSONP 本来有
+ * 80 条，第 1 条央视文章就在第 6 条之后）。所以匹配用的候选池取源的
+ * 完整列表（每源最多 80 条），追加仍按每源 5 条、每频道 12 条封顶，
+ * 追加条数与旧行为一致。
  */
 import { decodeEntities } from "./decodeEntities";
 import { fetchText, parseRssItems } from "./rss";
@@ -52,8 +57,8 @@ export type DirectItem = NewsItem & {
   readable: boolean;
 };
 
-const MAX_PER_SOURCE = 5;
-const MAX_SUPPLEMENT_PER_CHANNEL = 12;
+export const MAX_PER_SOURCE = 5;
+export const MAX_SUPPLEMENT_PER_CHANNEL = 12;
 
 function cleanTitle(t: string): string {
   return decodeEntities(t).replace(/\s+/g, " ").trim();
@@ -180,104 +185,115 @@ async function fetchRssSource(
 }
 
 type SupplementSpec = {
-  run: () => Promise<DirectItem[]>;
+  run: (limit: number) => Promise<DirectItem[]>;
   label: string;
 };
+
+/** 标题匹配用的候选池上限（每源）：央视 JSONP 本身 80 条，BBC/中新 RSS
+ *  30 条上下，首页源按文章 URL 形态过滤后也不会超过这个数。 */
+export const MATCH_POOL_PER_SOURCE = 80;
 
 const SUPPLEMENTS: Record<string, SupplementSpec[]> = {
   cn: [
     {
       label: "cctv-jsonp/china",
-      run: () => fetchCctv("china", MAX_PER_SOURCE),
+      run: (limit) => fetchCctv("china", limit),
     },
     {
       label: "xinhua-home",
-      run: () =>
+      run: (limit) =>
         fetchHomepageArticles(
           "https://www.xinhuanet.com/",
           "新华网",
           "xinhua-home",
           /^https:\/\/www\.xinhuanet\.com\/20\d{6}\/[0-9a-f]{32}\/c\.html$/,
           "https://www.xinhuanet.com/",
-          MAX_PER_SOURCE,
+          limit,
         ),
     },
     {
       label: "chinanews-rss/china",
-      run: () =>
+      run: (limit) =>
         fetchRssSource(
           "https://www.chinanews.com.cn/rss/china.xml",
           "中国新闻网",
           "chinanews-rss",
-          MAX_PER_SOURCE,
+          limit,
         ),
     },
   ],
   global: [
     {
       label: "cctv-jsonp/world",
-      run: () => fetchCctv("world", 4),
+      run: (limit) => fetchCctv("world", limit),
     },
     {
       label: "chinanews-rss/world",
-      run: () =>
+      run: (limit) =>
         fetchRssSource(
           "https://www.chinanews.com.cn/rss/world.xml",
           "中国新闻网",
           "chinanews-rss",
-          4,
+          limit,
         ),
     },
     {
       label: "bbc-rss/world",
-      run: () =>
+      run: (limit) =>
         fetchRssSource(
           "https://feeds.bbci.co.uk/news/world/rss.xml",
           "BBC",
           "bbc-rss",
-          4,
+          limit,
         ),
     },
   ],
   gb: [
     {
       label: "bbc-rss/top",
-      run: () =>
+      run: (limit) =>
         fetchRssSource(
           "https://feeds.bbci.co.uk/news/rss.xml",
           "BBC",
           "bbc-rss",
-          MAX_PER_SOURCE,
+          limit,
         ),
     },
     {
       label: "bbc-rss/world",
-      run: () =>
+      run: (limit) =>
         fetchRssSource(
           "https://feeds.bbci.co.uk/news/world/rss.xml",
           "BBC",
           "bbc-rss",
-          MAX_PER_SOURCE,
+          limit,
         ),
     },
   ],
 };
 
-/**
- * 拉取某频道的直连源补充条目。单个源失败只记日志、不拖垮频道刷新。
- * 人民网首页源目前只在验收脚本里用（其首页更新较慢），不并入频道，
- * 避免把 20 天前的旧闻当成当日头条。
- */
-export async function fetchDirectSupplements(
+export type DirectCandidate = {
+  item: DirectItem;
+  /** 候选来自哪个补充源（追加时按源封顶用，与旧行为一致） */
+  sourceLabel: string;
+};
+
+/** 各源拉取的公共实现：单个源失败只记日志、不拖垮频道刷新。 */
+async function fetchDirectRaw(
   channelId: string,
-): Promise<DirectItem[]> {
+  perSourceLimit: number,
+): Promise<DirectCandidate[]> {
   const specs = SUPPLEMENTS[channelId] ?? [];
   if (specs.length === 0) return [];
-  const settled = await Promise.allSettled(specs.map((s) => s.run()));
-  const out: DirectItem[] = [];
+  const settled = await Promise.allSettled(
+    specs.map((s) => s.run(perSourceLimit)),
+  );
+  const out: DirectCandidate[] = [];
   settled.forEach((r, i) => {
     if (r.status === "fulfilled") {
-      out.push(...r.value);
+      for (const item of r.value) {
+        out.push({ item, sourceLabel: specs[i].label });
+      }
     } else {
       console.warn(
         `[direct] ${channelId} 补充源 ${specs[i].label} 失败：${(r.reason as Error).message}`,
@@ -285,14 +301,36 @@ export async function fetchDirectSupplements(
     }
   });
   const seen = new Set<string>();
-  return out
-    .filter((it) => {
-      const k = it.url.toLowerCase();
-      if (seen.has(k)) return false;
-      seen.add(k);
-      return true;
-    })
-    .slice(0, MAX_SUPPLEMENT_PER_CHANNEL);
+  return out.filter((c) => {
+    const k = c.item.url.toLowerCase();
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+/**
+ * 拉取某频道的直连源补充条目（追加用：每源 5 条、每频道 12 条封顶）。
+ * 人民网首页源目前只在验收脚本里用（其首页更新较慢），不并入频道，
+ * 避免把 20 天前的旧闻当成当日头条。
+ */
+export async function fetchDirectSupplements(
+  channelId: string,
+): Promise<DirectItem[]> {
+  const raw = await fetchDirectRaw(channelId, MAX_PER_SOURCE);
+  return raw.map((c) => c.item).slice(0, MAX_SUPPLEMENT_PER_CHANNEL);
+}
+
+/**
+ * 拉取某频道的标题匹配候选池（匹配用：每源最多 MATCH_POOL_PER_SOURCE 条，
+ * 不截成 5 条）。news.ts 的 mergeSupplements 用同一份候选先做标题匹配、
+ * 再把没匹配上的按旧规则追加，避免同一篇文章出现两次，也避免为匹配
+ * 和追加各拉一次源导致两次快照不一致。
+ */
+export async function fetchDirectCandidates(
+  channelId: string,
+): Promise<DirectCandidate[]> {
+  return fetchDirectRaw(channelId, MATCH_POOL_PER_SOURCE);
 }
 
 /** 验收用：人民网首页直连（不并入频道刷新）。 */

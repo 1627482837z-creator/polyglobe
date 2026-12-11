@@ -103,8 +103,9 @@ export type NewsItem = {
   canonicalUrl?: string;
   /** URL 来源：google-news=Google News 跳转；direct-rss/direct-jsonp/direct-html=媒体官方直连 */
   urlSource?: string;
-  /** URL 状态：direct=直连可读；google-news-unresolvable=Google News 链接解不开；resolved/failed=解析结果 */
-  urlStatus?: "direct" | "google-news-unresolvable" | "resolved" | "failed";
+  /** URL 状态：direct=直连可读；google-news-unresolvable=Google News 链接解不开；resolved/failed=解析结果；
+   * title-matched=Google News 条目靠标题匹配补上了直连源原文链接（可读，但不是原生直连条目） */
+  urlStatus?: "direct" | "google-news-unresolvable" | "resolved" | "failed" | "title-matched";
   /** 是否可在站内读到正文（直连源为 true） */
   readable?: boolean;
   /** 每篇文章独立的阅读状态（与 readable 同义的显式字段） */
