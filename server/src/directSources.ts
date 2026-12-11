@@ -79,8 +79,15 @@ export const MAX_SUPPLEMENT_PER_CHANNEL = 12;
  * 排序靠后靠健康记录 articleSuccessRate 监控衰减、沙特阿语优先
  * 英文源标注补充、伊朗/俄罗斯保留 Google 发现层兜底（架构默认）。
  * NHK robots 对 xml 路径 Disallow 不接；硬付费墙/正文 403 源不接不虚标。
- * 未接（下一批）：部分健康第二批 ua/ng/ke/ca/mx/ar/cl；
- * 严重不足 mn（先定语言）/za（待复测 SABC）；th/fr 遗留不扩大。
+ * 部分健康第二批（2026-12-11，老大确认继续）：ua/ng/ke/ca/mx/ar/cl
+ * 共 7 频道，每频道审计推荐 2-3 源。兼容项：SinEmbargo 西语日期
+ * （rss.ts parseSpanishFeedDate）、Clarín 占星条目按 excludeUrlContains
+ * 过滤、计量墙信号源（Standard/Globe and Mail/La Nación/Clarín/
+ * La Tercera）排序靠后靠健康记录 articleSuccessRate 监控衰减、
+ * Kyiv Independent 英文/BBC Mundo 国际补充名称明示、乌克兰战时
+ * 保留 Google 发现层兜底（架构默认）。正文 403 源（Channels TV/
+ * Nation/Capital）不接不虚标。
+ * 未接：严重不足 mn（先定语言）/za（待复测 SABC）；th/fr/ir 遗留不扩大。
  */
 export type DirectRssSourceConfig = {
   id: string;
@@ -210,6 +217,52 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     { id: "repubblica-rss", name: "la Repubblica", url: "https://www.repubblica.it/rss/homepage/rss2.0.xml", language: "it", priority: 2 },
     // ANSA feed 混 native 广告文，过滤 /native/；新鲜度滞后靠分档降权
     { id: "ansa-rss", name: "ANSA", url: "https://www.ansa.it/sito/ansait_rss.xml", language: "it", priority: 3, excludeUrlContains: ["/native/"] },
+  ],
+  // —— 部分健康第二批（2026-12-11）——
+  ua: [
+    // 战时源更新分钟级；公共广播 Suspilne 反爬 403 不接，
+    // Google 发现层保留兜底应对战时断连
+    { id: "ukrinform-rss", name: "Укрінформ", url: "https://www.ukrinform.ua/rss/block-lastnews", language: "uk", priority: 1 },
+    { id: "pravda-ua-rss", name: "Українська правда", url: "https://www.pravda.com.ua/rss/", language: "uk", priority: 2 },
+    // 英文补充，名称明示，不冒充乌语源
+    { id: "kyiv-independent-rss", name: "Kyiv Independent（英文补充）", url: "https://kyivindependent.com/news-archive/rss", language: "en", priority: 3 },
+  ],
+  ng: [
+    { id: "premium-times-rss", name: "Premium Times", url: "https://www.premiumtimesng.com/feed", language: "en", priority: 1 },
+    { id: "punch-rss", name: "Punch", url: "https://punchng.com/feed/", language: "en", priority: 2 },
+    // Channels TV RSS 有效但正文 403，不接不虚标
+  ],
+  ke: [
+    { id: "kbc-rss", name: "KBC", url: "https://www.kbc.co.ke/feed/", language: "en", priority: 1 },
+    // 计量墙信号，排序靠后，健康记录监控衰减；Nation/Capital 正文 403 不接
+    { id: "standard-ke-rss", name: "The Standard", url: "https://www.standardmedia.co.ke/rss/headlines.php", language: "en", priority: 2 },
+  ],
+  ca: [
+    { id: "cbc-rss", name: "CBC", url: "https://www.cbc.ca/webfeed/rss/rss-topstories", language: "en", priority: 1 },
+    { id: "global-news-rss", name: "Global News", url: "https://globalnews.ca/feed/", language: "en", priority: 2 },
+    // 计量付费墙信号，排序靠后，健康记录监控衰减
+    { id: "globe-and-mail-rss", name: "The Globe and Mail", url: "https://www.theglobeandmail.com/arc/outboundfeeds/rss/category/canada/?outputType=xml", language: "en", priority: 3 },
+  ],
+  mx: [
+    { id: "el-financiero-rss", name: "El Financiero", url: "https://www.elfinanciero.com.mx/rss/", language: "es", priority: 1 },
+    // pubDate 为西语格式（Jue, 10 Dic 2026…），rss.ts parseSpanishFeedDate 解析
+    { id: "sinembargo-rss", name: "SinEmbargo", url: "https://www.sinembargo.mx/feed", language: "es", priority: 2 },
+    // 国际补充（非墨西哥本地源），名称明示
+    { id: "bbc-mundo-rss", name: "BBC News Mundo（国际补充）", url: "https://feeds.bbci.co.uk/mundo/rss.xml", language: "es", priority: 3 },
+  ],
+  ar: [
+    { id: "infobae-rss", name: "Infobae", url: "https://www.infobae.com/arc/outboundfeeds/rss/?outputType=xml", language: "es", priority: 1 },
+    // 计量付费墙信号，排序靠后，健康记录监控衰减
+    { id: "la-nacion-rss", name: "La Nación", url: "https://www.lanacion.com.ar/arc/outboundfeeds/rss/?outputType=xml", language: "es", priority: 2 },
+    // 计量墙信号 + feed 混占星条目，过滤 /astrologia/
+    { id: "clarin-rss", name: "Clarín", url: "https://www.clarin.com/rss/lo-ultimo/", language: "es", priority: 3, excludeUrlContains: ["/astrologia/"] },
+  ],
+  cl: [
+    { id: "biobiochile-rss", name: "BioBioChile", url: "https://www.biobiochile.cl/static/feed-rss", language: "es", priority: 1 },
+    // 计量付费墙信号，排序靠后，健康记录监控衰减
+    { id: "la-tercera-rss", name: "La Tercera", url: "https://www.latercera.com/arc/outboundfeeds/rss/?outputType=xml", language: "es", priority: 2 },
+    // 调查媒体更新较慢，新鲜度分档自动降权
+    { id: "ciper-rss", name: "CIPER Chile", url: "https://www.ciperchile.cl/feed/", language: "es", priority: 3 },
   ],
 };
 
