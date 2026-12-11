@@ -170,6 +170,13 @@ describe("直连优先合并构成", () => {
     expect(new Set(urls).size).toBe(urls.length);
   });
 
+  test("单源供给（另一源被拦）次轮补满 12，可读率仍 ≥70%", () => {
+    const items = Array.from({ length: 10 }, (_, i) => google(i));
+    const out = mergeSupplements(items, cands(20, "only"), { directFirst: true });
+    expect(out).toHaveLength(17);
+    expect(out.filter((i) => i.readable).length).toBe(12);
+  });
+
   test("不启用 directFirst 时旧构成不变（cn/global/gb）", () => {
     const items = Array.from({ length: 10 }, (_, i) => google(i));
     const out = mergeSupplements(items, [...cands(10, "a"), ...cands(10, "b")]);

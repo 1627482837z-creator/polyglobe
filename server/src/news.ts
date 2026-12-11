@@ -279,20 +279,25 @@ export function mergeSupplements(
   const perSourceCount = new Map<string, number>();
   let appended = 0;
   const result = [...base];
-  for (const c of candidates) {
-    if (result.length >= totalCap) break;
-    if (appended >= supplementCap) break;
-    if (usedUrls.has(normalizeUrl(c.item.url))) continue;
-    if (seenUrls.has(normalizeUrl(c.item.url))) continue;
-    const nt = normalizeTitleForMatch(c.item.title);
-    if (nt && seenTitles.has(nt)) continue;
-    const n = (perSourceCount.get(c.sourceLabel) ?? 0) + 1;
-    if (n > perSourceCap) continue;
-    perSourceCount.set(c.sourceLabel, n);
-    seenUrls.add(normalizeUrl(c.item.url));
-    if (nt) seenTitles.add(nt);
-    appended++;
-    result.push({ ...c.item, rank: result.length + 1 });
+  // 两轮追加：首轮每源封顶保多样性；直连优先时次轮放开单源封顶补满
+  // supplementCap——某源在生产出口被拦（如 Guardian/NPR 对机房 IP 403）
+  // 降为单源时，可读率仍能达标，而不是卡在 55%。
+  for (const cap of directFirst ? [perSourceCap, supplementCap] : [perSourceCap]) {
+    for (const c of candidates) {
+      if (result.length >= totalCap) break;
+      if (appended >= supplementCap) break;
+      if (usedUrls.has(normalizeUrl(c.item.url))) continue;
+      if (seenUrls.has(normalizeUrl(c.item.url))) continue;
+      const nt = normalizeTitleForMatch(c.item.title);
+      if (nt && seenTitles.has(nt)) continue;
+      const n = (perSourceCount.get(c.sourceLabel) ?? 0) + 1;
+      if (n > cap) continue;
+      perSourceCount.set(c.sourceLabel, n);
+      seenUrls.add(normalizeUrl(c.item.url));
+      if (nt) seenTitles.add(nt);
+      appended++;
+      result.push({ ...c.item, rank: result.length + 1 });
+    }
   }
   return result;
 }
