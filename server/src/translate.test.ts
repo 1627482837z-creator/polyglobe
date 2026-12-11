@@ -17,6 +17,7 @@ import {
   articleKey,
   isPlausibleTranslation,
   isSupportedLang,
+  isUntranslatableSegment,
   resolveChain,
   splitIntoChunks,
   translateArticle,
@@ -568,5 +569,146 @@ describe("垃圾译文不缓存、毒缓存自愈（2026-12-11）", () => {
     );
     expect(r.results[0].ok).toBe(false);
     expect(r.results[0].translated).toBe(title);
+  });
+});
+
+describe("代码段透传与长度比 6.5（2026-12-11）", () => {
+  // 线上实测央视短文里的两段代码段（2026-12-11 23:05 推部署报告）
+  const codeSeg =
+    "[!--begin:htmlVideoCode--]90598b5115c64ae99aac26d098aa6972,0,1,16:9,newPlayer[!--end:htmlVideoCode--";
+  const zhPara =
+    "中央经济工作会议12月10日在北京举行。会议总结了今年经济工作，分析了当前经济形势，部署了明年经济工作。会议指出，我国经济运行总体平稳，稳中有进，高质量发展扎实推进，新质生产力加快培育，改革开放不断深化，民生保障持续加强，经济社会发展主要目标任务将顺利完成。";
+  const enPara =
+    "The Central Economic Work Conference was held in Beijing on December 10. The meeting reviewed this year's economic work, analyzed the current economic situation, and set out the tasks for next year's economic work. The conference noted that China's economy has remained generally stable with steady progress, high-quality development has advanced steadily, new quality productive forces have been cultivated at a faster pace, reform and opening up have continued to deepen, and people's livelihoods have been further safeguarded. The main targets and tasks for economic and social development this year will be accomplished as scheduled.";
+
+  test("isUntranslatableSegment：央视视频代码段判定为不可翻译", () => {
+    expect(isUntranslatableSegment(codeSeg)).toBe(true);
+  });
+
+  test("isUntranslatableSegment：JS 语句段判定为不可翻译，正常段落不误判", () => {
+    expect(
+      isUntranslatableSegment(
+        'var isHttps = location.href.indexOf("https") > -1; var playerParas = {divId: "myFlash"}; window.player = createPlayer(playerParas);',
+      ),
+    ).toBe(true);
+    expect(isUntranslatableSegment(zhPara)).toBe(false);
+    // 科技正文讨论 window 是正常内容（单特征不算，见 article.test.ts）
+    expect(
+      isUntranslatableSegment(
+        "工程师解释说，浏览器里的 window 对象是全局入口，这次故障正是因为旧代码直接改了它，导致页面在部分机型上白屏，修复版已经推送。",
+      ),
+    ).toBe(false);
+    // 正常引文/数字段不误判
+    expect(
+      isUntranslatableSegment(
+        "会议指出，2026年前三季度国内生产总值同比增长4.6%，就业保持平稳，货物贸易规模再创同期新高。",
+      ),
+    ).toBe(false);
+  });
+
+  // 定位到的第 5 段（94 字密集引文）+ 线上实测 Google 译文：
+  // 两半分别实测比值 5.54 / 5.02，合起来约 5.31——5.0 上限正是卡住它的原因。
+  const para5 =
+    "这是深刻的分析——会议指出，“世界百年变局加速演进，大国关系牵动国际形势，国际形势演变深刻影响国内发展”“我国经济处在转型发展的关键时期，稳增长、调结构、防风险、惠民生需要克服不少困难”。";
+  const para5Google =
+    "This is a profound analysis - the meeting pointed out that \"the changes in the world over the past century are accelerating, relations between major powers affect the international situation, and the evolution of the international situation has a profound impact on domestic development.\"" +
+    " \"Our country's economy is in a critical period of transformation and development, and many difficulties need to be overcome to stabilize growth, adjust structure, prevent risks, and improve people's livelihood.\"";
+  const para5Medium =
+    "This is a profound analysis — the meeting pointed out that the world is undergoing profound changes unseen in a century, which are accelerating, that relations among major countries are affecting the international situation, and that the evolution of the international situation is profoundly affecting domestic development. The meeting also noted that China's economy is at a critical stage of transformation and development, and that maintaining stable growth, adjusting the economic structure, preventing risks, and improving people's livelihoods will require overcoming quite a few difficulties.";
+
+  test("长度比 6.5：第 5 段真实 Google 译文（比值约 5.3）通过", () => {
+    expect(para5Google.length / para5.length).toBeGreaterThan(5.0);
+    expect(isPlausibleTranslation(para5, para5Google, "en")).toBe(true);
+  });
+
+  test("长度比 6.5：忠实啰嗦译文（比值约 6.4）通过，超长啰嗦（比值约 6.8）仍拦", () => {
+    expect(para5Medium.length / para5.length).toBeGreaterThan(6.0);
+    expect(isPlausibleTranslation(para5, para5Medium, "en")).toBe(true);
+    const verbose =
+      "This is a profound analysis. The meeting pointed out that the world is undergoing profound changes unseen in a century, which are accelerating, and that relations among major countries are affecting the international situation, while the evolution of the international situation is profoundly affecting the development of the country. The meeting pointed out that China's economy is at a critical stage of transformation and development, and that in maintaining stable growth, adjusting the economic structure, preventing risks, and improving people's livelihoods, it will be necessary to overcome quite a few difficulties and challenges.";
+    expect(verbose.length / para5.length).toBeGreaterThan(6.5);
+    expect(isPlausibleTranslation(para5, verbose, "en")).toBe(false);
+  });
+
+  test("长度比 6.5：7 倍复读膨胀垃圾仍被拦住（不靠比值，靠三元组/同词检查）", () => {
+    const garbage = ("economic development economic development ").repeat(20).trim();
+    expect(garbage.length / para5.length).toBeGreaterThan(6.5);
+    expect(isPlausibleTranslation(para5, garbage, "en")).toBe(false);
+  });
+
+  const realFetch = globalThis.fetch;
+  let savedKeys: Record<string, string | undefined> = {};
+  let n = 3000;
+  const uniqUrl = () => `https://example.com/article-codeseg/${++n}`;
+
+  beforeEach(() => {
+    savedKeys = {
+      TRANSLATION_API_KEY: process.env.TRANSLATION_API_KEY,
+      TRANSLATION_AZURE_KEY: process.env.TRANSLATION_AZURE_KEY,
+      TRANSLATION_AZURE_REGION: process.env.TRANSLATION_AZURE_REGION,
+      TRANSLATION_PROVIDER: process.env.TRANSLATION_PROVIDER,
+    };
+    delete process.env.TRANSLATION_API_KEY;
+    delete process.env.TRANSLATION_AZURE_KEY;
+    delete process.env.TRANSLATION_AZURE_REGION;
+    process.env.TRANSLATION_PROVIDER = "auto";
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    for (const [k, v] of Object.entries(savedKeys)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  function stubGoogleOk() {
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("translate.googleapis.com")) {
+        return new Response(JSON.stringify([[[enPara, "orig"]]]), { status: 200 });
+      }
+      if (url.includes("api.mymemory.translated.net")) {
+        return new Response(
+          JSON.stringify({ responseData: { translatedText: enPara }, responseStatus: 200 }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`桩 fetch 未覆盖的地址：${url}`);
+    }) as typeof fetch;
+  }
+
+  test("正文：含代码段的文章整篇 ok=true，代码段原样透传、正常段翻出来", async () => {
+    stubGoogleOk();
+    const r = await translateArticle(uniqUrl(), [zhPara, codeSeg, zhPara], "en", "zh-Hans");
+    expect(r.ok).toBe(true);
+    expect(r.translated[0]).toBe(enPara);
+    expect(r.translated[1]).toBe(codeSeg);
+    expect(r.translated[2]).toBe(enPara);
+  });
+
+  test("正文：含代码段的缓存二次读取命中，代码段仍原样透传", async () => {
+    stubGoogleOk();
+    const url = uniqUrl();
+    const r1 = await translateArticle(url, [zhPara, codeSeg, zhPara], "en", "zh-Hans");
+    expect(r1.ok).toBe(true);
+    expect(r1.fromCache).toBe(false);
+    globalThis.fetch = (() => {
+      throw new Error("缓存命中不应调接口");
+    }) as unknown as typeof fetch;
+    const r2 = await translateArticle(url, [zhPara, codeSeg, zhPara], "en", "zh-Hans");
+    expect(r2.ok).toBe(true);
+    expect(r2.fromCache).toBe(true);
+    expect(r2.translated[1]).toBe(codeSeg);
+    expect(r2.translated[0]).toBe(enPara);
+  });
+
+  test("正文：全是代码段时直接回原文 ok=true，不调接口", async () => {
+    globalThis.fetch = (() => {
+      throw new Error("全代码段不应调接口");
+    }) as unknown as typeof fetch;
+    const r = await translateArticle(uniqUrl(), [codeSeg], "en", "zh-Hans");
+    expect(r.ok).toBe(true);
+    expect(r.translated).toEqual([codeSeg]);
   });
 });

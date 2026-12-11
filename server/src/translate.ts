@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { db } from "./db";
 import { normalizeUrl } from "./rss";
 import { decodeEntities } from "./decodeEntities";
+import { isCodeJunk } from "./article";
 import { articleTranslations, translations } from "./schema";
 
 /**
@@ -194,12 +195,17 @@ export function isPlausibleTranslation(
   if (sourceLetters >= 50) {
     const ratio = text.length / Math.max(1, source.trim().length);
     // 方向相关上限：中文源 → 拉丁文目标正常膨胀 3–4.5 倍（每汉字约
-    // 2–3 个英文字母加空格），实测正常中→英译文比值 3.96–4.21，
-    // 旧的 3.5 上限卡住的正是正常译文（2026-12-11 央视中→英误杀）。
+    // 2–3 个英文字母加空格），旧的 3.5 上限卡住的正是正常译文
+    // （2026-12-11 央视中→英误杀），先放宽到 5.0，仍不够：2026-12-11
+    // 线上实测 Google 真实中→英比值 4.59 / 4.78 / 4.83 / 4.94，定位到
+    // 的第 5 段（94 字密集引文）两半实测 5.54 / 5.02、合起来约 5.31，
+    // 忠实的中等啰嗦译文 6.37——5.0 仍卡正常译文。现放宽到 6.5：
+    // 覆盖实测真实分布 + 忠实啰嗦渲染，>6.5 的离谱膨胀仍拦；复读
+    // 垃圾另由三元组/同词刷屏检查拦，不靠比值兜底。
     // 其它方向（英→中译文变短、同系语言）保持 3.5。
     const sourceHan = [...source].filter((c) => /\p{Script=Han}/u.test(c)).length;
     const maxRatio =
-      sourceHan / Math.max(1, sourceLetters) > 0.5 && targetLang !== "zh-Hans" ? 5.0 : 3.5;
+      sourceHan / Math.max(1, sourceLetters) > 0.5 && targetLang !== "zh-Hans" ? 6.5 : 3.5;
     if (ratio > maxRatio || ratio < 0.1) return false;
   }
   if (sourceLetters >= 100 && letters.length < sourceLetters * 0.08) return false;
@@ -245,6 +251,36 @@ export function isPlausibleTranslation(
     if (bigrams.size / total < 0.4 && topBigram >= 8) return false;
   }
   return true;
+}
+
+/**
+ * 不可翻译段判定（2026-12-11 代码段透传）：正文提取漏进来的 JS/CSS/
+ * 播放器代码段不是自然语言，不该进翻译。
+ *
+ * 漏网原因（0cfc447 那批“文章乱码杂质修复”只拦住了有代码语句形态
+ * 的段）：央视视频代码段 `[!--begin:htmlVideoCode--]90598b…newPlayer
+ * [!--end:htmlVideoCode--` 是纯文本参数串，不在 <script> 标签里，
+ * 没有 var/function/window./分号等代码语句特征，isCodeJunk 打分 0，
+ * 于是原样进了正文；Google 再原样返回，质量校验按“整段原样返回 =
+ * 没翻”拦掉，而正文翻译全有或全无，一段拦住整篇就挂。
+ *
+ * 修法选在 translateArticle 入口透传而不在提取层再加滤（报告里写清
+ * 理由）：提取层改动会影响阅读弹窗展示（误判会直接丢段落），而翻译
+ * 入口透传只影响译文——代码段在译文里原样保留，正文段照常翻；且
+ * 与来源/标记形状无关，以后换个标记漏进来同样兜底。
+ * 判定要保守：正常引文/数字段不能误判——只有强标记或 isCodeJunk
+ * 的多特征组合才算（科技正文讨论 window 等单特征不算，见 article.test.ts）。
+ */
+const UNTRANSLATABLE_MARKERS: RegExp[] = [
+  /\[!--(begin|end):/i, // 央视视频/音频代码段 [!--begin:htmlVideoCode--]
+  /<!--(begin|end):/i, // 同上，未被 stripTags 剥掉的原始形态
+  /htmlVideoCode|htmlAudioCode/i, // 央视播放器代码段关键字
+];
+
+export function isUntranslatableSegment(t: string): boolean {
+  if (!t.trim()) return false;
+  for (const re of UNTRANSLATABLE_MARKERS) if (re.test(t)) return true;
+  return isCodeJunk(t);
 }
 
 /** 比较两种语言是否相同（zh / zh-Hans / zh-CN 视为同一种）。 */
@@ -816,6 +852,8 @@ export type TranslateArticleResult = {
  * 未命中按句切块、按 resolveChain() 逐块 fallback（LLM 批量、Google /
  * MyMemory 逐块、Azure 批量，成功即停）→ 任意一块全部提供方都失败，
  * 整篇回原文（ok=false，不缓存）；成功才写缓存。
+ * 代码段透传（2026-12-11）：isUntranslatableSegment 判为代码段的段落
+ * 不送翻译、不校验，译文里原样保留，缓存复检与整篇复检都跳过它。
  * 不走 translations 标题缓存表：正文译文不参与刷新剪枝。
  */
 export async function translateArticle(
@@ -831,6 +869,15 @@ export async function translateArticle(
   if (sameLang(sourceLang, targetLang)) {
     return { translated: paragraphs, fromCache: false, ok: true, provider: "none" };
   }
+  // 代码段透传：先标出不翻译的段，后面缓存复检、切块、整篇复检都跳过它
+  const skipped = paragraphs.map((p) => isUntranslatableSegment(p));
+  const workIndex = new Map<number, number>();
+  const workParas: string[] = [];
+  paragraphs.forEach((p, i) => {
+    if (skipped[i]) return;
+    workIndex.set(i, workParas.length);
+    workParas.push(p);
+  });
   const key = articleKey(url);
   const now = Date.now();
   const rows = await db
@@ -858,15 +905,28 @@ export async function translateArticle(
     }
     // 质量校验上线前写入的垃圾译文（如 BBC 波斯语那篇）读取时复检：
     // 逐段对照原文 + 整篇对照，任一不过就删掉该条并重新翻译，
-    // 合法缓存继续命中，不整表清空。
+    // 合法缓存继续命中，不整表清空。代码段跳过复检（缓存里它是原文，
+    // 原样返回校验本就会判“没翻”，不能因此把整篇好缓存删掉）。
     if (
       cached &&
       cached.every(
-        (t, i) => !paragraphs[i].trim() || isPlausibleTranslation(paragraphs[i], t, targetLang),
+        (t, i) =>
+          !paragraphs[i].trim() ||
+          skipped[i] ||
+          isPlausibleTranslation(paragraphs[i], t, targetLang),
       ) &&
-      isPlausibleTranslation(paragraphs.join("\n"), cached.join("\n"), targetLang)
+      isPlausibleTranslation(
+        workParas.join("\n"),
+        cached.filter((_, i) => !skipped[i]).join("\n"),
+        targetLang,
+      )
     ) {
-      return { translated: cached, fromCache: true, ok: true, provider: "cache" };
+      return {
+        translated: cached.map((t, i) => (skipped[i] ? paragraphs[i] : t)),
+        fromCache: true,
+        ok: true,
+        provider: "cache",
+      };
     }
     await db
       .delete(articleTranslations)
@@ -878,8 +938,9 @@ export async function translateArticle(
       );
   }
 
-  const { chunks, paraOfChunk } = splitIntoChunks(paragraphs);
+  const { chunks, paraOfChunk } = splitIntoChunks(workParas);
   if (chunks.length === 0) {
+    // 全是代码段/空段：没什么可翻的，直接回原文（ok=true，与空正文同义）
     return { translated: paragraphs, fromCache: false, ok: true, provider: "none" };
   }
   // 与标题同一条链（2026-12-11 改）：LLM > Google > MyMemory > Azure。
@@ -961,15 +1022,22 @@ export async function translateArticle(
         : `正文翻译失败（已试：${attempted.join(" > ") || "无"}；免费额度不足或服务不可用），已显示原文`,
     };
   }
-  const translated = paragraphs.map((_, pi) =>
+  const translatedWork = workParas.map((_, pi) =>
     decodeEntities(
       translatedChunks
         .filter((_, ci) => paraOfChunk[ci] === pi)
         .join(""),
     ),
   );
-  // 整篇再校验一次：逐块都过但拼起来复读/串话的也不缓存不算成功
-  if (!isPlausibleTranslation(paragraphs.join("\n"), translated.join("\n"), targetLang)) {
+  // 代码段原样透传回译文里，不参与整篇复检
+  const translated = paragraphs.map((p, pi) =>
+    skipped[pi] ? p : translatedWork[workIndex.get(pi)!],
+  );
+  // 整篇再校验一次：逐块都过但拼起来复读/串话的也不缓存不算成功；
+  // 只检可翻译的段，代码段原样保留在两侧不影响比值/复读判断。
+  if (
+    !isPlausibleTranslation(workParas.join("\n"), translatedWork.join("\n"), targetLang)
+  ) {
     recordStats(1, 0, now);
     return {
       translated: paragraphs,
