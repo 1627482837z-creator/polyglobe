@@ -273,6 +273,8 @@ export function mergeSupplements(
       originalUrl: m.candidate.url,
       canonicalUrl: m.candidate.canonicalUrl ?? m.candidate.url,
       ...(sourceDomain ? { sourceDomain } : {}),
+      // 已靠标题补链拿到真实 URL，不再是待解析状态
+      urlResolveStatus: undefined,
       urlStatus: "title-matched" as const,
       readable: true,
       readerStatus: "readable" as const,

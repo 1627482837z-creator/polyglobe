@@ -82,9 +82,10 @@ export const CHANNELS: ChannelDef[] = [
   edition("cn", "中国", "CHINA", 35, 105, "zh-Hans", "zh-CN", "CN", "zh-Hans"),
   {
     ...search("mn", "蒙古", "MONGOLIA", 47, 102, "en", "Mongolia", "inner mongolia"),
-    // 英语策略：News.mn 更新较慢（约 1 篇/天），站内可读少是供给上限，
-    // 不是系统故障；不混蒙古语、不放宽匹配、不误判 Google 中转。
-    supplyLimited: "英语新闻源更新较慢，站内可读较少，其余为 Google 发现链接",
+    // 英语策略：News.mn 更新较慢（约 1 篇/天）是供给上限，不是系统
+    // 故障；不混蒙古语、不放宽匹配、解析失败不虚标可读。Google News
+    // 条目经签名解析后可读性取决于原站（见 googleNews.ts）。
+    supplyLimited: "英语新闻源更新较慢（供给上限，非系统故障）",
   },
   search("kz", "哈萨克斯坦", "KAZAKHSTAN", 48, 67, "en", "Kazakhstan"),
   edition("ru", "俄罗斯", "RUSSIA", 61, 95, "ru", "ru", "RU", "ru"),

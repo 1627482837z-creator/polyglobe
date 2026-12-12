@@ -141,6 +141,8 @@ describe("标题匹配补原文链接（2026-12-10）", () => {
     expect(out.readerStatus).toBe("readable");
     expect(out.articleReadable).toBe(true);
     expect(out.urlStatus).toBe("title-matched");
+    expect(out.urlResolveStatus).toBeUndefined();
+    expect(out.sourceDomain).toBe("news.cctv.com");
     expect(out.originalUrl).toBe(c.item.url);
     expect(out.canonicalUrl).toBe(c.item.url);
     expect(out.rank).toBe(1);
