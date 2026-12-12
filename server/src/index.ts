@@ -185,7 +185,7 @@ const server = Bun.serve({
         }
       }
       // URL 解析服务（诊断用）：只解析不提正文，返回最终 URL / canonical /
-      // 标题与失败分类；Google News 链接同样明确标记失败。
+      // 标题与失败分类；Google News 链接先签名解析真实 URL 再校验。
       if (pathname === "/api/resolve-url" && req.method === "GET") {
         const r = await resolveArticleUrl(url.searchParams.get("url"), {
           title: url.searchParams.get("title") ?? undefined,
@@ -198,6 +198,11 @@ const server = Bun.serve({
               url: r.url,
               failureCode: r.failureCode,
               failureReason: r.failureReason,
+              googleNewsUrl: r.googleNewsUrl ?? null,
+              canonicalUrl: r.canonicalUrl ?? null,
+              sourceDomain: r.sourceDomain ?? null,
+              urlResolveStatus: r.urlResolveStatus ?? null,
+              urlResolveError: r.urlResolveError ?? null,
             },
             502,
           );
@@ -207,6 +212,9 @@ const server = Bun.serve({
           url: r.url,
           finalUrl: r.finalUrl,
           canonicalUrl: r.canonicalUrl ?? null,
+          googleNewsUrl: r.googleNewsUrl ?? null,
+          sourceDomain: r.sourceDomain ?? null,
+          urlResolveStatus: r.urlResolveStatus ?? null,
           title: r.title,
         });
       }

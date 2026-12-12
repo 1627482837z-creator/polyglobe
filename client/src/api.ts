@@ -6,9 +6,14 @@ export type NewsItem = {
   url: string;
   source: string;
   publishedAt: string;
-  /** 真实原文 URL（直连源条目才有）；站内阅读优先用它 */
+  /** 真实原文 URL（直连原生 / Google News 签名解析成功后补上）；站内阅读优先用它 */
   originalUrl?: string;
   canonicalUrl?: string;
+  /** 原始 Google News 跳转链接（解析成功也不覆盖） */
+  googleNewsUrl?: string;
+  sourceDomain?: string;
+  urlResolveStatus?: "pending" | "resolved" | "failed";
+  urlResolveError?: string;
   urlSource?: string;
   urlStatus?: "direct" | "google-news-unresolvable" | "resolved" | "failed" | "title-matched";
   /** 是否可在站内读到正文（直连源为 true） */
@@ -259,14 +264,24 @@ export type Article = {
 };
 
 export async function fetchArticle(
-  item: { url: string; originalUrl?: string; canonicalUrl?: string; title: string; source: string },
+  item: {
+    url: string;
+    originalUrl?: string;
+    canonicalUrl?: string;
+    title: string;
+    source: string;
+    urlResolveError?: string;
+  },
 ): Promise<Article> {
   // 优先用已验证的 canonicalUrl，其次 originalUrl；Google News 中转链接
-  // 永远不作为原文 URL 传给接口——没有真实 URL 时直接本地失败，不发请求。
+  // 永远不作为原文 URL 传给接口——服务端解析失败、没有真实 URL 时
+  // 直接本地失败并说明原因，不发请求。
   const readUrl = readUrlForItem(item);
   if (!readUrl) {
     const err = new Error(
-      "这篇来自 Google News 中转链接，原站地址解不出来，无法在站内阅读",
+      item.urlResolveError
+        ? `这篇来自 Google News 中转链接，真实地址解析失败（${item.urlResolveError}），无法在站内阅读`
+        : "这篇来自 Google News 中转链接，真实地址尚未解析出来，无法在站内阅读",
     ) as Error & { code?: string };
     err.code = "google-news";
     throw err;

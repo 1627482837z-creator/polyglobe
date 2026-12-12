@@ -101,13 +101,13 @@ docker run -d --name polyglobe -p 3000:3000 \
 
 ## 站内阅读（2026-12-10 加）
 
-Google News RSS 给的链接是 `news.google.com/rss/articles/CBMi…` 中转链接，CBMi 令牌是加密不透明串、解不出原站地址，服务端纯抓取无法打开原文。本方案不靠猜、不靠标题模糊搜索认定原文：
+Google News RSS 给的链接是 `news.google.com/rss/articles/CBMi…` 中转链接，CBMi 令牌本身是加密不透明串、解不出原站地址。2026-12-12 起新增签名解析（`server/src/googleNews.ts`）：抓中转页取 `data-n-a-sg`/`data-n-a-ts` 签名参数，调 Google 内部 batchexecute `Fbv4je` 接口换回真实原文 URL（机制参考 MIT 许可的 [dariandanciu/google-news-url-decoder](https://github.com/dariandanciu/google-news-url-decoder)，独立实现、未引入其依赖，已用线上真实条目验证）。这是未公开接口、可能随 Google 改版失效，失效时明确降级保留原链接。不靠猜、不靠标题模糊搜索认定原文：
 
-- **直连补充源**：`cn` 频道追加央视 JSONP（中国/国际各 5）+ 新华网首页（5）+ 中新网 RSS（中国 5）；`global` 追加央视国际（4）+ 中新网国际（4）+ BBC 国际（4）；`gb` 追加 BBC 头条（5）+ BBC 国际（5）。每频道上限 22 条，每源上限 5 条。这些条目带真实原文 URL，列表里有「可读」标记，点标题直接站内读。Google News 条目保留，标记为 `google-news-unresolvable`，点开会明确告诉你读不了、去看同频道「可读」条目。
-- **URL 解析**（`server/src/resolveUrl.ts`）：手动跟随重定向（最多 5 跳，每跳校验），只接受 http/https、80/443 端口，拦内网/保留 IP；Google News 域名直接判失败；取 canonical（只认同站）；校验页面标题与新闻标题是否匹配（标准化 + 栏目名前缀容错），不匹配就失败，绝不张冠李戴。
+- **直连补充源**：`cn` 频道追加央视 JSONP（中国/国际各 5）+ 新华网首页（5）+ 中新网 RSS（中国 5）；`global` 追加央视国际（4）+ 中新网国际（4）+ BBC 国际（4）；`gb` 追加 BBC 头条（5）+ BBC 国际（5）。每频道上限 22 条，每源上限 5 条。这些条目带真实原文 URL，列表里有「可读」标记，点标题直接站内读。Google News 条目刷新时批量签名解析（SQLite 缓存优先、全局并发上限 4、429 指数退避、失败短 TTL 缓存）：解析成功补 `canonicalUrl`/`sourceDomain` 并标可读（原始链接保留在 `googleNewsUrl`），失败保留原链接并写 `urlResolveStatus=failed` + 失败原因，绝不虚标可读。
+- **URL 解析**（`server/src/resolveUrl.ts` + `googleNews.ts`）：Google News 链接先签名解析为真实 URL（有真实 URL 后不再请求中转页），再手动跟随重定向（最多 5 跳，每跳校验），只接受 http/https、80/443 端口，拦内网/保留 IP；取 canonical（只认同站）；校验页面标题与新闻标题是否匹配（标准化 + 栏目名前缀容错），不匹配就失败，绝不张冠李戴。
 - **正文提取**（`server/src/article.ts`，接口不变）：Readability（@mozilla/readability + linkedom）和正则提取器都跑，取正文总字数多的那个——央视正文写在 script 字符串里时只有正则能提到；都太短时走短讯兜底（#detail 等区域最长文本块 ≥60 字）；图片取内容图 + og:image（logo/广告图已过滤），发布时间取 article:published_time 等。失败分码：`google-news` / `invalid-url` / `http-error` / `timeout` / `blocked` / `title-mismatch` / `no-content` / `js-required` / `paywall`，前端如实显示原因，不伪造正文。
-- **缓存**：内存缓存 1 小时 / 100 条；解析结果另记 `url_resolutions` 表（`drizzle/0006`）。
-- **已知不行**：路透社直连被 401 拦且 robots.txt 明确禁止自动抓取，只能走 Google News 发现（读不了）；人民网官方 RSS 已停更（最后一条 2025-06-05），改走首页且链接更新慢（测试时约 20 天前）；新华网官方 RSS 子域名已死，改走首页；Google News 链接本身永远读不了，只能等无头浏览器方案（见 `docs/站内阅读验收报告.md` 成本评估）。验收脚本：`bun scripts/test-article-acceptance.ts`（36 篇：央视/新华网/人民网/BBC 各 5 通过，路透社 6 与 Google News 10 正确降级）。
+- **缓存**：正文内存缓存 1 小时 / 100 条；Google News 解析结果存 `url_resolutions` 表（`drizzle/0010`，成功 7 天、失败 1 小时、429 失败 15 分钟）；正文解析记录同表另行区分。
+- **已知不行**：路透社直连被 401 拦且 robots.txt 明确禁止自动抓取，只能走 Google News 发现（读不了）；人民网官方 RSS 已停更（最后一条 2025-06-05），改走首页且链接更新慢（测试时约 20 天前）；新华网官方 RSS 子域名已死，改走首页；Google News 链接经签名解析后可读性取决于原站：2026-12-12 实测抽样 40 条未解析条目，URL 解析成功率 40/40，正文可读率 25/40（失败为原站拦截/付费墙/页面超 2MB 上限/标题不一致，均如实降级并保留打开原文入口）。
 
 ## 频道清单（34 个，可改）
 

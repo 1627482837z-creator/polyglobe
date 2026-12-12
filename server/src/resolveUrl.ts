@@ -2,18 +2,21 @@
 * 统一文章 URL 解析服务（2026-12-10 加，站内阅读彻底改造的一部分）。
 *
 * 背景：Google News RSS 给的链接是加密跳转 URL
-* （news.google.com/rss/articles/CBMi…），CBMi 令牌是加密的不透明数据，
-* 实测解码后没有任何原文地址；直接抓该链接在数据中心出口 IP 下返回
-* 400，浏览器里返回的是 610KB JS 应用页，原站地址藏在 Google 服务端、
-* 靠 JS 调内部接口才跳转，纯 HTTP 拿不到。所以“解 CBMi”这条路不存在，
-* 正确做法是：Google News 只做新闻发现，直连源（媒体官方 RSS / 官方
-* JSONP / 官网首页）直接给真实原文 URL；本模块只负责把一个候选 URL
-* 解析、校验成可信的原文地址，绝不靠标题模糊搜索去“猜”原文。
+* （news.google.com/rss/articles/CBMi…），CBMi 令牌本身是加密的不透明
+* 数据，解码后没有原文地址（2026-12-10 旧结论到此为止是对的）；但
+* 2026-12-12 实测确认：中转页下发的签名参数（data-n-a-sg/ts）经
+* batchexecute Fbv4je 接口可换回真实原文 URL（见 googleNews.ts，
+* 机制参考 MIT 许可的 dariandanciu/google-news-url-decoder 并已用线上
+* 真实条目验证）。所以 Google News 条目现在先经 googleNews.ts 解析出
+* canonicalUrl，再按普通原文 URL 抓取校验；解析失败才明确标记失败
+* 降级。直连源（媒体官方 RSS 等）仍直接给真实 URL，与解析互为补充。
+* 本模块负责把候选 URL 解析、校验成可信原文地址，绝不靠标题模糊
+* 搜索去“猜”原文，有真实 URL 时绝不再请求 CBMi 中转页抓正文。
 *
 * 职责：
 * 1. 校验 URL（SSRF 防护：只 http/https、只 80/443、屏蔽内网/保留地址）；
 * 2. 跟随 HTTP 重定向（手动跟随，每跳都校验，防恶意重定向到内网）；
-* 3. 识别 Google News 中转链接并明确标记失败，不误判为原站文章；
+* 3. Google News 中转链接先签名解析为真实 URL，失败明确标记不误判；
 * 4. 处理 canonical 标签（只接受同站 canonical）；
 * 5. 验证最终页面标题与期望新闻标题是否匹配（不匹配就失败，不编造）。
 *
@@ -31,6 +34,7 @@ resolveProxyConfig,
 import { decodeEntities } from "./decodeEntities";
 import { decodeBuffer } from "./charset";
 import { checkResponseHeaders } from "./limits";
+import { resolveGoogleNewsUrl } from "./googleNews";
 
 export type UrlFailureCode =
 | "google-news"
@@ -46,12 +50,18 @@ export type UrlFailureCode =
 export type UrlResolution =
 | {
 status: "ok";
-/** 请求的 URL（归一化后） */
+/** 请求的 URL（归一化后；Google News 条目保留原始中转链接） */
 url: string;
 /** 跟随重定向后的最终 URL */
 finalUrl: string;
-/** 同站 canonical（有则用它当规范地址） */
+/** 同站 canonical（有则用它当规范地址）；Google News 条目为解析出的真实 URL */
 canonicalUrl?: string;
+/** 原始 Google News 中转链接（经签名解析进入时才有，字段分离不覆盖） */
+googleNewsUrl?: string;
+/** 真实原文所在域名（Google News 解析成功时才有） */
+sourceDomain?: string;
+/** Google News 解析状态（经签名解析进入时才有） */
+urlResolveStatus?: "resolved" | "failed";
 /** 页面标题（og:title 优先） */
 title: string;
 /** 抓到的 HTML（已按 charset 解码） */
@@ -63,6 +73,13 @@ status: "failed";
 url: string;
 failureCode: UrlFailureCode;
 failureReason: string;
+/** 原始 Google News 中转链接（经签名解析进入时才有） */
+googleNewsUrl?: string;
+/** 解析出的真实 URL（解析成功但正文抓取/校验失败时才有） */
+canonicalUrl?: string;
+sourceDomain?: string;
+urlResolveStatus?: "resolved" | "failed";
+urlResolveError?: string;
 };
 
 export class UrlResolveError extends Error {
@@ -373,7 +390,8 @@ throw new UrlResolveError(
 
 /**
 * 解析一个候选文章 URL。返回 html 供正文提取复用，避免二次抓取。
-* Google News 中转链接直接失败，不抓、不猜。
+* Google News 中转链接先经 googleNews.ts 签名解析为真实 URL 再抓正文
+* （缓存命中时不再请求中转页）；解析失败明确失败，不抓中转页、不猜。
 *
 * 已知局限：有本地代理时走 fetchTextViaProxy（内部跟随重定向、不暴露
 * 最终 URL），此时 finalUrl 记为请求 URL，逐跳校验做不到；直连路径
@@ -394,12 +412,40 @@ throw err;
 }
 const target = u.toString();
 if (isGoogleNewsUrl(target)) {
+// Google News 中转链接：先签名解析出真实原文 URL（googleNews.ts，
+// 缓存优先），再按普通原文 URL 递归抓取校验；有真实 URL 后绝不再
+// 请求 CBMi 中转页。解析失败明确降级，保留原始链接供“打开原文”。
+const gn = await resolveGoogleNewsUrl(target);
+if (gn.status === "failed") {
 return {
 status: "failed",
 url: target,
 failureCode: "google-news",
 failureReason:
-"这是 Google News 中转链接（CBMi 加密令牌解不出原站地址），服务端纯抓取解不开，请点“打开原文”在浏览器里看，或看本频道带“可读”标记的直连源文章",
+`Google News 中转链接解析失败（${gn.error}），请点“打开原文”在浏览器里看，或看本频道带“可读”标记的文章`,
+googleNewsUrl: target,
+urlResolveStatus: "failed",
+urlResolveError: gn.error,
+};
+}
+const inner = await resolveArticleUrl(gn.canonicalUrl, expected);
+if (inner.status === "ok") {
+return {
+...inner,
+url: target,
+canonicalUrl: inner.canonicalUrl?? gn.canonicalUrl,
+googleNewsUrl: target,
+sourceDomain: gn.sourceDomain,
+urlResolveStatus: "resolved",
+};
+}
+return {
+...inner,
+url: target,
+googleNewsUrl: target,
+canonicalUrl: gn.canonicalUrl,
+sourceDomain: gn.sourceDomain,
+urlResolveStatus: "resolved",
 };
 }
 

@@ -2,7 +2,8 @@
  * 站内阅读：服务端按需抓取单篇原文正文（2026-12-10 加，2026-12-10 彻底改造）。
  *
  * 架构（多级降级，见 README“站内阅读”一节）：
- * 1. URL 解析（resolveUrl.ts）：Google News 中转链接直接标记失败；
+ * 1. URL 解析（resolveUrl.ts）：Google News 中转链接先经签名解析
+ *    （googleNews.ts）换真实 URL 再抓正文，解析失败才标记失败；
  *    其余 URL 手动跟随重定向、校验 canonical、校验页面标题与期望标题匹配。
  * 2. 正文提取：优先 @mozilla/readability + linkedom（轻量 DOM，无 jsdom/
  *    无头浏览器）；Readability 失败或正文太短时，退回原有正则提取器；
@@ -33,6 +34,10 @@ export type ArticleResult = {
   url: string;
   finalUrl: string;
   canonicalUrl?: string;
+  /** 原始 Google News 中转链接（经签名解析进入时才有） */
+  googleNewsUrl?: string;
+  sourceDomain?: string;
+  urlResolveStatus?: "resolved" | "failed";
   title: string;
   paragraphs: string[];
   images: { src: string; alt: string }[];
@@ -501,9 +506,26 @@ export async function fetchArticle(
 
   const resolved = await resolveArticleUrl(rawUrl, expected);
   if (resolved.status === "failed") {
-    await recordResolution(key, undefined, expected?.source, "failed", resolved.failureCode);
+    // Google News 解析失败时 GN 缓存已记录失败原因，这里不再写
+    // url_resolutions，避免覆盖 GN 缓存行；解析成功但正文失败时
+    // 记录在真实 URL 名下，与 GN 缓存行（GN 链接名下）分离。
+    if (resolved.googleNewsUrl && resolved.canonicalUrl) {
+      await recordResolution(
+        normalizeUrl(resolved.canonicalUrl),
+        resolved.canonicalUrl,
+        expected?.source,
+        "failed",
+        resolved.failureCode,
+      );
+    } else if (!resolved.googleNewsUrl) {
+      await recordResolution(key, undefined, expected?.source, "failed", resolved.failureCode);
+    }
     throw new ArticleError(502, resolved.failureReason, resolved.failureCode);
   }
+  // 解析记录键：Google News 条目记在真实 URL 名下，不覆盖 GN 缓存行
+  const recordKey = resolved.googleNewsUrl
+    ? normalizeUrl(resolved.canonicalUrl ?? resolved.finalUrl)
+    : key;
 
   const finalUrl = resolved.canonicalUrl ?? resolved.finalUrl;
   // 标题校验在 resolve 里已做（期望标题存在时）；这里再核对一次提取后的标题
@@ -512,7 +534,7 @@ export async function fetchArticle(
     content = extractContent(resolved.html, finalUrl, resolved.title || expected?.title || "");
   } catch (err) {
     if (err instanceof ArticleError) {
-      await recordResolution(key, resolved.canonicalUrl, expected?.source, "failed", err.code);
+      await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", err.code);
       throw err;
     }
     throw err;
@@ -522,7 +544,7 @@ export async function fetchArticle(
     content.title &&
     !titlesMatch(expected.title, content.title)
   ) {
-    await recordResolution(key, resolved.canonicalUrl, expected?.source, "failed", "title-mismatch");
+    await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", "title-mismatch");
     throw new ArticleError(
       502,
       `最终页面标题与新闻标题不一致（页面标题：“${content.title.slice(0, 60)}”），为防止张冠李戴，不展示该文`,
@@ -531,9 +553,16 @@ export async function fetchArticle(
   }
 
   const result: ArticleResult = {
-    url: key,
+    url: resolved.googleNewsUrl ? finalUrl : key,
     finalUrl,
     canonicalUrl: resolved.canonicalUrl,
+    ...(resolved.googleNewsUrl
+      ? {
+          googleNewsUrl: resolved.googleNewsUrl,
+          sourceDomain: resolved.sourceDomain,
+          urlResolveStatus: resolved.urlResolveStatus,
+        }
+      : {}),
     title: content.title || resolved.title || "（无标题）",
     paragraphs: content.paragraphs,
     images: content.images,
@@ -542,7 +571,7 @@ export async function fetchArticle(
   };
   // publishedAt 优先用页面提取的，缺失时不编造
   if (content.publishedAt) result.publishedAt = content.publishedAt;
-  await recordResolution(key, resolved.canonicalUrl, expected?.source, "resolved");
+  await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "resolved");
   setCached(key, result);
   return result;
 }

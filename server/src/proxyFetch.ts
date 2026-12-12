@@ -241,13 +241,14 @@ function readHead(
   );
 }
 
-/** 解析 HTTP 响应头：状态码、是否为 chunked、content-length、Location。 */
+/** 解析 HTTP 响应头：状态码、是否为 chunked、content-length、Location、Retry-After。 */
 function parseHeaders(head: string): {
   status: number;
   chunked: boolean;
   contentLength: number | null;
   location: string | null;
   contentType: string | null;
+  retryAfterMs: number | null;
 } {
   const lines = head.split("\r\n");
   const status = Number(lines[0]?.match(/^HTTP\/1\.[01] (\d+)/)?.[1] ?? 0);
@@ -255,6 +256,7 @@ function parseHeaders(head: string): {
   let contentLength: number | null = null;
   let location: string | null = null;
   let contentType: string | null = null;
+  let retryAfterMs: number | null = null;
   for (const line of lines.slice(1)) {
     const [k, ...rest] = line.split(":");
     const v = rest.join(":").trim();
@@ -263,8 +265,25 @@ function parseHeaders(head: string): {
     if (key === "content-length") contentLength = Number(v) || null;
     if (key === "location") location = v;
     if (key === "content-type") contentType = v;
+    if (key === "retry-after") {
+      const secs = Number(v);
+      if (Number.isFinite(secs) && secs >= 0) retryAfterMs = secs * 1000;
+    }
   }
-  return { status, chunked, contentLength, location, contentType };
+  return { status, chunked, contentLength, location, contentType, retryAfterMs };
+}
+
+/** 代理路径的 HTTP 状态错误：message 保持 `HTTP <status>` 旧格式（调用方有正则匹配），
+ *  另带 status / retryAfterMs 供需要区分 429 退避的调用方（Google News 解析）使用。 */
+export class ProxyHttpError extends Error {
+  status: number;
+  retryAfterMs: number | null;
+  constructor(status: number, retryAfterMs: number | null = null) {
+    super(`HTTP ${status}`);
+    this.name = "ProxyHttpError";
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
 }
 
 /** chunked 传输编码解码，返回原始字节（charset 解码在 decodeBuffer 做）。 */
@@ -288,14 +307,23 @@ function decodeChunked(body: Buffer): Buffer {
  * 经 HTTP 代理 CONNECT 隧道拉取一个 https URL 的全文。
  * 隧道建不起来抛 ProxyTunnelError（调用方可回退直连）；
  * 隧道已建但目标拉取失败直接抛错（直连大概率同样不通，不再浪费一次超时）。
- * 3xx 最多跟随 3 次；总耗时受 timeoutMs 约束，超时抛 `The operation was aborted`。
+ * 3xx 最多跟随 3 次（仅 GET；POST 的 3xx 按 HTTP 错误抛，不自动重发请求体）；
+ * 总耗时受 timeoutMs 约束，超时抛 `The operation was aborted`。
  * R-04：响应体超过 2MB 直接失败。
+ * opts 为 2026-12-12 Google News 解析加的可选扩展（method/body/headers），
+ * 不传时与旧版 GET 行为完全一致。
  */
 export async function fetchTextViaProxy(
   targetUrl: string,
   proxy: ProxyConfig,
   timeoutMs: number,
+  opts: {
+    method?: "GET" | "POST";
+    body?: string;
+    headers?: Record<string, string>;
+  } = {},
 ): Promise<string> {
+  const method = opts.method ?? "GET";
   const deadline = Date.now() + timeoutMs;
   const remaining = () => Math.max(1, deadline - Date.now());
   let url = targetUrl;
@@ -390,13 +418,23 @@ export async function fetchTextViaProxy(
     // ---- 4. 发 GET、读完整响应 ----
     try {
       const path = `${u.pathname}${u.search}` || "/";
+      const extraHeaders = Object.entries(opts.headers ?? {})
+        .map(([k, v]) => `${k}: ${v}\r\n`)
+        .join("");
+      const reqBody =
+        method === "POST" && opts.body !== undefined
+          ? Buffer.from(opts.body, "utf8")
+          : null;
       secure.write(
-        `GET ${path} HTTP/1.1\r\n` +
+        `${method} ${path} HTTP/1.1\r\n` +
           `Host: ${targetHost}\r\n` +
           `User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36\r\n` +
           `Accept: application/rss+xml, application/xml, text/xml, */*\r\n` +
+          extraHeaders +
+          (reqBody ? `Content-Length: ${reqBody.length}\r\n` : "") +
           `Connection: close\r\n\r\n`,
       );
+      if (reqBody) secure.write(reqBody);
       const raw = await withTimeout(
         new Promise<Buffer>((resolve, reject) => {
           const chunks: Buffer[] = [];
@@ -410,15 +448,14 @@ export async function fetchTextViaProxy(
       const text = raw.toString("latin1");
       const sep = text.indexOf("\r\n\r\n");
       if (sep === -1) throw new Error("代理返回的响应没有完整响应头");
-      const { status, chunked, contentLength, location, contentType } = parseHeaders(
-        text.slice(0, sep),
-      );
-      if (status >= 300 && status < 400 && location && hop < 3) {
+      const { status, chunked, contentLength, location, contentType, retryAfterMs } =
+        parseHeaders(text.slice(0, sep));
+      if (method === "GET" && status >= 300 && status < 400 && location && hop < 3) {
         url = new URL(location, url).toString();
         continue;
       }
       if (status < 200 || status >= 300) {
-        throw new Error(`HTTP ${status}`);
+        throw new ProxyHttpError(status, retryAfterMs);
       }
       const bodyBuf = raw.subarray(sep + 4);
       // R-04：响应体超过 2MB 直接失败（chunked 解码前先按原始长度判断）

@@ -12,6 +12,10 @@ import {
   type DirectCandidate,
 } from "./directSources";
 import { fetchGdeltTop10 } from "./gdelt";
+import {
+  applyGoogleNewsResolution,
+  pruneGoogleNewsCache,
+} from "./googleNews";
 import { pruneHotData, recordSnapshotHistory } from "./hot";
 import { fetchChannelTop10, normalizeUrl } from "./rss";
 import { channelSnapshots, translations, type NewsItem } from "./schema";
@@ -256,10 +260,19 @@ export function mergeSupplements(
     const m = matchDirectLink(it, candidates);
     if (!m) return it;
     usedUrls.add(normalizeUrl(m.candidate.url));
+    let sourceDomain: string | undefined;
+    try {
+      sourceDomain = new URL(m.candidate.url).hostname
+        .toLowerCase()
+        .replace(/^www\./, "");
+    } catch {
+      sourceDomain = undefined;
+    }
     return {
       ...it,
       originalUrl: m.candidate.url,
       canonicalUrl: m.candidate.canonicalUrl ?? m.candidate.url,
+      ...(sourceDomain ? { sourceDomain } : {}),
       urlStatus: "title-matched" as const,
       readable: true,
       readerStatus: "readable" as const,
@@ -369,12 +382,16 @@ export async function fetchChannelItemsWithFallback(
     primaryError = (err as Error).message;
   }
   if (primaryItems && primaryItems.length > 0) {
-    // Google News 条目：url 是 CBMi 加密跳转链接，解不出原文，明确标记；
-    // 站内阅读绝不拿它当原文（见 resolveUrl.ts）。每篇独立维护阅读状态。
+    // Google News 条目：url 是 CBMi 加密跳转链接，先标记待解析；
+    // refreshNewsInner 在直连标题补链之后用签名解析（googleNews.ts）
+    // 补真实 URL，解析成功才标可读，失败保留原链接明确降级。
+    // 站内阅读绝不拿中转链接当原文抓正文（见 resolveUrl.ts）。
     return {
       items: primaryItems.map((it) => ({
         ...it,
         id: normalizeUrl(it.url),
+        googleNewsUrl: it.url,
+        urlResolveStatus: "pending" as const,
         urlSource: "google-news",
         urlStatus: "google-news-unresolvable" as const,
         readable: false,
@@ -444,6 +461,26 @@ async function refreshNewsInner(startedAt: number): Promise<{
             `[news] ${ch.id} 直连源补充失败（不影响 Google News 条目）：${(err as Error).message}`,
           );
         }
+        // Google News 签名解析（2026-12-12）：标题补链后仍未解出的条目
+        // 批量解析真实 URL（缓存优先、全局并发上限、受刷新预算约束）；
+        // 成功标可读，失败保留原链接+失败原因，绝不虚标。解析层任何
+        // 异常都不拖垮频道刷新。
+        try {
+          const gn = await applyGoogleNewsResolution(items, {
+            deadlineMs: deadline,
+          });
+          items = gn.items;
+          if (gn.stats.attempted > 0) {
+            console.log(
+              `[google-news] ${ch.id} 解析 ${gn.stats.resolved}/${gn.stats.attempted} 成功` +
+                `（缓存命中 ${gn.stats.cacheHits}，失败 ${gn.stats.failed}）`,
+            );
+          }
+        } catch (err) {
+          console.warn(
+            `[google-news] ${ch.id} 批量解析异常（条目保持未解析状态）：${(err as Error).message}`,
+          );
+        }
         const old = await db
           .select()
           .from(channelSnapshots)
@@ -498,6 +535,9 @@ async function refreshNewsInner(startedAt: number): Promise<{
   } catch (err) {
     console.warn("[news] 热点数据剪枝失败：", (err as Error).message);
   }
+
+  // Google News 解析缓存剪枝：删 7 天前的 GN 缓存行。
+  await pruneGoogleNewsCache(Date.now());
 
   // 剪枝：删除已不在任何快照中的标题对应的翻译缓存
   try {

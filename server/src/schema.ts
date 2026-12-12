@@ -30,7 +30,13 @@ export const translations = sqliteTable(
   (t) => [primaryKey({ columns: [t.itemKey, t.lang] })],
 );
 
-/** URL 解析记录：一次解析一个 URL，记规范地址、来源与状态（2026-12-10 加）。 */
+/**
+ * URL 解析记录：一次解析一个 URL，记规范地址、来源与状态（2026-12-10 加）。
+ * 2026-12-12 起同时作 Google News 解析缓存：google_news_url 非空的行是
+ * GN 缓存（url_key=归一化 GN 链接，canonical_url=真实原文地址，
+ * source_domain=原站域名，url_resolve_error=失败原因）；为空的行是
+ * article.ts 的正文抓取解析记录。两类行靠 google_news_url 区分。
+ */
 export const urlResolutions = sqliteTable("url_resolutions", {
   urlKey: text("url_key").primaryKey(),
   canonicalUrl: text("canonical_url"),
@@ -38,6 +44,9 @@ export const urlResolutions = sqliteTable("url_resolutions", {
   status: text("status").notNull(),
   failureCode: text("failure_code"),
   resolvedAt: integer("resolved_at").notNull(),
+  googleNewsUrl: text("google_news_url"),
+  sourceDomain: text("source_domain"),
+  urlResolveError: text("url_resolve_error"),
 });
 
 /**
@@ -95,15 +104,25 @@ export type NewsItem = {
   source: string;
   publishedAt: string;
   /**
-   * 真实原文 URL（直连源条目才有；Google News 条目没有，url 仍是 CBMi 跳转链接）。
-   * 站内阅读优先用 canonicalUrl，其次 originalUrl，绝不拿 Google News 链接当原文。
+   * 真实原文 URL（直连源条目原生有；Google News 条目经签名解析成功后补上，
+   * 见 googleNews.ts）。站内阅读优先用 canonicalUrl，其次 originalUrl，
+   * 绝不拿 Google News 链接当原文抓正文。
    */
   originalUrl?: string;
-  /** 同站 canonical（解析成功时才有） */
+  /** 真实原文规范地址（直连原生 / 标题补链 / Google News 解析成功时才有） */
   canonicalUrl?: string;
+  /** 原始 Google News RSS 跳转链接（字段分离：解析成功也不覆盖，url 亦保持原样） */
+  googleNewsUrl?: string;
+  /** 真实原文所在域名（如 cnn.com；解析/补链成功时才有） */
+  sourceDomain?: string;
+  /** Google News URL 解析状态：pending=待解析；resolved=已解出真实 URL；failed=解析失败（见 urlResolveError） */
+  urlResolveStatus?: "pending" | "resolved" | "failed";
+  /** Google News 解析失败原因（urlResolveStatus=failed 时才有，明确降级不虚标） */
+  urlResolveError?: string;
   /** URL 来源：google-news=Google News 跳转；direct-rss/direct-jsonp/direct-html=媒体官方直连 */
   urlSource?: string;
-  /** URL 状态：direct=直连可读；google-news-unresolvable=Google News 链接解不开；resolved/failed=解析结果；
+  /** URL 状态：direct=直连可读；google-news-unresolvable=Google News 链接尚未解出真实 URL；
+   * resolved=Google News 签名解析成功；failed=解析结果失败；
    * title-matched=Google News 条目靠标题匹配补上了直连源原文链接（可读，但不是原生直连条目） */
   urlStatus?: "direct" | "google-news-unresolvable" | "resolved" | "failed" | "title-matched";
   /** 是否可在站内读到正文（直连源为 true） */

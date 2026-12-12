@@ -368,7 +368,8 @@ export default function App() {
 
   // ---------- 站内阅读 ----------
   // 优先读 canonicalUrl，其次 originalUrl（见 api.ts readUrlForItem）；
-  // Google News 条目没有真实 URL，fetchArticle 直接本地失败、不发请求。
+  // Google News 条目解析成功后带 canonicalUrl；解析失败没有真实 URL，
+  // fetchArticle 直接本地失败并说明原因、不发请求。
   const openArticle = useCallback(
     (item: NewsItem) => {
       // 浏览上报粒度：点单篇标题/阅读时记一次（fire-and-forget，
@@ -1493,7 +1494,7 @@ export default function App() {
                     title={
                       it.readable
                         ? "在站内阅读原文（服务端抓取，不用代理）"
-                        : "这篇来自 Google News 中转链接，站内读不了正文，点开会明确说明原因"
+                        : "这篇的真实地址解析失败，站内读不了正文，点开会明确说明原因"
                     }
                   >
                     <span className="detail-rank">{it.rank}</span>
@@ -1665,7 +1666,7 @@ export default function App() {
                   </p>
                   <p>
                     {renderReader.failureCode === "google-news"
-                      ? "这篇来自 Google News 中转链接，原站地址解不出来。同一频道里带“可读”标记的文章可以直接在站内读。"
+                      ? "这篇来自 Google News 中转链接，真实地址解析失败。同一频道里带“可读”标记的文章可以直接在站内读，也可以点“打开原文”在浏览器里看。"
                       : "这篇可能有付费墙、反爬或需要 JS 渲染，服务端提炼不到正文，不编造内容。"}
                   </p>
                   <div className="reader-actions">
@@ -1674,7 +1675,11 @@ export default function App() {
                     </button>
                     <a
                       className="btn small"
-                      href={renderReader.item.originalUrl ?? renderReader.item.url}
+                      href={
+                        renderReader.item.canonicalUrl ??
+                        renderReader.item.originalUrl ??
+                        renderReader.item.url
+                      }
                       target="_blank"
                       rel="noreferrer"
                     >
