@@ -19,7 +19,7 @@ import {
   type NewsItem,
   type TranslateStats,
 } from "./api";
-import type { GlobeLayers } from "./Globe";
+import type { GlobeLayers, QualityTier } from "./Globe";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { GlassButton, GlassCard } from "./components/liquid-glass/index";
 
@@ -182,6 +182,11 @@ export default function App() {
   const drawerBackdrop = useDelayedUnmount(mobileLeftOpen || mobileRightOpen, 180);
   // 桌面悬停迷你对照：国家 id + 标记屏幕坐标（Globe 节流上报，移开传 null）
   const [hover, setHover] = useState<{ id: string; x: number; y: number } | null>(null);
+  // 2.0 第五阶段：液态玻璃 live 开关，由 Globe 的质量档位回调驱动——
+  // High/Balanced 档 live（每帧重绘），Low 档非 live（至多每 120ms 重绘一次；
+  // 引擎只有布尔 live，没有“暂停”参数，做不到完全静态快照，见 Globe.tsx 的
+  // applyTier 注释）。只在档位变化时翻转一次，不参与新闻逻辑。
+  const [glassLive, setGlassLive] = useState(true);
   // 打开详情卡/站内阅读时清掉悬停态，关卡后不残留旧位置的悬停卡
   useEffect(() => {
     if (detailId !== null) setHover(null);
@@ -242,6 +247,12 @@ export default function App() {
   const updateLayers = useCallback((patch: Partial<GlobeLayers>) => {
     setPrefs((p) => ({ ...p, layers: { ...p.layers, ...patch } }));
   }, []);
+  // 2.0 第五阶段：Globe 质量档位变化 → 详情卡/阅读弹窗的玻璃 live 跟着降级。
+  // 只在档位变化时调用（Globe 内部保证），High/Balanced 保持 live，Low 降为
+  // 非 live（120ms 节奏）。不改新闻逻辑，不碰 GlobeProps 现有回调。
+  const handleQualityTier = useCallback((tier: QualityTier) => {
+    setGlassLive(tier !== "low");
+  }, []);
 
   // ---------- 数据 ----------
   const globeQuery = useQuery({
@@ -297,7 +308,7 @@ export default function App() {
 
   // ---------- 选择国家：只选中 + 转过去，不开详情卡 ----------
   // 2026-12-11 播报功能已删除：不再有 9 秒自动轮换，选台只改 selectedId，
-  // 地球聚焦到该国，20 秒后自动旋转恢复（Globe.tsx 的聚焦后保持逻辑）。
+  // 地球聚焦到该国，12 秒后自动旋转恢复（Globe.tsx 的聚焦后保持逻辑，2.0 第四阶段由 20 秒改为 12 秒）。
   const selectChannel = useCallback(
     (id: string) => {
       // 移动端选完频道就收起抽屉，避免抽屉继续盖住地球。
@@ -1271,6 +1282,8 @@ export default function App() {
                 onEmptyClick={() => selectChannel("global")}
                 // 桌面悬停迷你对照（卡片不挡点击，点击仍进详情卡→站内阅读）
                 onHover={setHover}
+                // 2.0 第五阶段：质量档位变化时通知 App 降玻璃 live（Low 档 → 非 live）
+                onQualityTier={handleQualityTier}
               />
             </Suspense>
           </ErrorBoundary>
@@ -1410,13 +1423,15 @@ export default function App() {
         </div>
       )}
 
-      {/* ---------- 详情卡（液态玻璃，live：地球在遮罩后仍在转动） ----------
+      {/* ---------- 详情卡（液态玻璃，live：地球在遮罩后仍在转动；
+          2.0 第五阶段：Low 档时 Globe 的 onQualityTier 回调把 live 降为非 live，
+          玻璃至多每 120ms 重绘一次——引擎无“暂停”参数，做不到完全静态快照） ----------
           退出动画：关闭后保留挂载 180ms 播出场动画（pg-modal-out）再卸载 */}
       {detailModal.mounted && renderDetailChannel && (
         <div ref={detailWrapRef} className={detailModal.exiting ? "pg-modal-out" : "pg-modal-in"}>
           <div className="modal-backdrop" onClick={closeDetail}>
           <GlassCard
-            live
+            live={glassLive}
             className="detail-card rounded-[14px]"
             role="dialog"
             aria-modal="true"
@@ -1509,13 +1524,14 @@ export default function App() {
         </div>
       )}
 
-      {/* ---------- 站内阅读弹窗（液态玻璃，盖在详情卡之上） ----------
+      {/* ---------- 站内阅读弹窗（液态玻璃，盖在详情卡之上；live 与详情卡同受
+          2.0 第五阶段档位回调控制，Low 档降为非 live） ----------
           退出动画：同详情卡，关闭后保留挂载 180ms 播出场动画再卸载 */}
       {readerModal.mounted && renderReader && (
         <div ref={readerWrapRef} className={readerModal.exiting ? "pg-modal-out" : "pg-modal-in"}>
           <div className="modal-backdrop modal-backdrop-top" onClick={closeReader}>
           <GlassCard
-            live
+            live={glassLive}
             className="reader-card rounded-[14px]"
             role="dialog"
             aria-modal="true"
