@@ -712,3 +712,72 @@ describe("代码段透传与长度比 6.5（2026-12-11）", () => {
     expect(r.translated).toEqual([codeSeg]);
   });
 });
+
+describe("MyMemory 邮箱参数名 de（2026-12-12 额度层修复）", () => {
+  const realFetch = globalThis.fetch;
+  let savedKeys: Record<string, string | undefined> = {};
+  let n = 4000;
+
+  beforeEach(() => {
+    savedKeys = {
+      TRANSLATION_PROVIDER: process.env.TRANSLATION_PROVIDER,
+      TRANSLATION_EMAIL: process.env.TRANSLATION_EMAIL,
+    };
+    process.env.TRANSLATION_PROVIDER = "mymemory";
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    for (const [k, v] of Object.entries(savedKeys)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  function stubCapture() {
+    const urls: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.includes("api.mymemory.translated.net")) {
+        return new Response(
+          JSON.stringify({
+            responseData: { translatedText: "你好，世界" },
+            responseStatus: 200,
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`桩 fetch 未覆盖的地址：${url}`);
+    }) as typeof fetch;
+    return urls;
+  }
+
+  test("设了 TRANSLATION_EMAIL 时请求带 de=<邮箱>，不带 email=", async () => {
+    process.env.TRANSLATION_EMAIL = "quota-test@example.com";
+    const urls = stubCapture();
+    const r = await translateTitles(
+      [{ channelId: "us", url: `https://example.com/de-param/${++n}`, title: "Hello world today", sourceLang: "en" }],
+      "zh-Hans",
+    );
+    expect(r.results[0].ok).toBe(true);
+    expect(urls.length).toBe(1);
+    const params = new URL(urls[0]).searchParams;
+    expect(params.get("de")).toBe("quota-test@example.com");
+    expect(params.has("email")).toBe(false);
+  });
+
+  test("未设 TRANSLATION_EMAIL 时请求不带 de 也不带 email", async () => {
+    delete process.env.TRANSLATION_EMAIL;
+    const urls = stubCapture();
+    const r = await translateTitles(
+      [{ channelId: "us", url: `https://example.com/de-param/${++n}`, title: "Hello world again", sourceLang: "en" }],
+      "zh-Hans",
+    );
+    expect(r.results[0].ok).toBe(true);
+    expect(urls.length).toBe(1);
+    const params = new URL(urls[0]).searchParams;
+    expect(params.has("de")).toBe(false);
+    expect(params.has("email")).toBe(false);
+  });
+});

@@ -299,7 +299,8 @@ async function translateViaMyMemory(
     langpair: `${myMemoryLang(sourceLang)}|${myMemoryLang(targetLang)}`,
   });
   const email = process.env.TRANSLATION_EMAIL;
-  if (email) params.set("email", email);
+  // MyMemory 认的参数名是 de（不是 email）：带邮箱才从匿名 5000 升到约 50000 字符/天
+  if (email) params.set("de", email);
   const res = await fetch(
     `https://api.mymemory.translated.net/get?${params}`,
     { signal: AbortSignal.timeout(15_000) },
