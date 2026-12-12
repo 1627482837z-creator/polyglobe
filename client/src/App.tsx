@@ -966,6 +966,7 @@ export default function App() {
         lat: c.lat,
         lon: c.lon,
         hasNew: effectiveHasNew(c),
+        heat: c.items.length,
       })),
     [channels, effectiveHasNew],
   );

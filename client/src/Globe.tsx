@@ -8,6 +8,8 @@ export type GlobeChannel = {
   lat: number;
   lon: number;
   hasNew: boolean;
+  /** 热度（条目数）：标记大小分档用，封顶见 marker effect；缺省按有新闻处理 */
+  heat?: number;
 };
 
 export type GlobeLayers = {
@@ -220,6 +222,109 @@ function landFillForLat(lat: number): string {
   return "rgba(64, 134, 190, 0.55)";
 }
 
+
+// ---- 地球优化：真实太阳位置 / 夜面灯光 / 云层 / 海洋高光（程序化，无外部纹理）----
+/** 直射点（太阳直射的经纬度）：赤纬按年积日近似，时角按 UTC 近似，
+ *  不含均时差修正（误差 <±4°经度，晨昏线视觉足够）。 */
+export function subsolarPoint(date: Date): { lat: number; lon: number } {
+  const start = Date.UTC(date.getUTCFullYear(), 0, 0);
+  const day = (Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()) - start) / 86400000;
+  const decl = -23.44 * Math.cos(((day + 10) / 365) * 2 * Math.PI);
+  const utcHours = date.getUTCHours() + date.getUTCMinutes() / 60 + date.getUTCSeconds() / 3600;
+  let lon = 180 - utcHours * 15;
+  lon = ((lon + 540) % 360) - 180;
+  return { lat: decl, lon };
+}
+
+/** 确定性伪随机（种子固定，灯光/云层每次刷新不跳变） */
+function seededRand(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** 夜面城市灯光纹理：只在陆地格上撒暖色光点，中纬密度高、极地无。
+ *  UV 与 makeGlobeTexture 同偏移（画布 x = ((lon+90)/360)*W）。 */
+function makeNightLightsTexture(): THREE.CanvasTexture {
+  const W = 1024, H = 512;
+  const c = document.createElement("canvas"); c.width = W; c.height = H;
+  const ctx = c.getContext("2d")!;
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
+  const mask = decodeLandMask();
+  const rand = seededRand(20261212);
+  for (let i = 0; i < 26000; i++) {
+    const gx = Math.floor(rand() * LAND_MASK_W);
+    const gy = Math.floor(rand() * LAND_MASK_H);
+    if (!isLandCell(mask, gx, gy)) continue;
+    const lat = 90 - (gy + 0.5) * (180 / LAND_MASK_H);
+    if (Math.abs(lat) > 66) continue;
+    // 中纬（20–55°）人口密集带权重高，赤道/高纬低
+    const w = Math.exp(-Math.pow((Math.abs(lat) - 38) / 22, 2));
+    if (rand() > 0.15 + 0.85 * w) continue;
+    const lon = -180 + (gx + rand()) * (360 / LAND_MASK_W);
+    const x = (((lon + 90) / 360) * W + W) % W;
+    const y = ((90 - (lat + (rand() - 0.5))) / 180) * H;
+    const a = 0.25 + rand() * 0.75;
+    ctx.fillStyle = `rgba(255, ${190 + Math.floor(rand() * 40)}, 120, ${a})`;
+    ctx.fillRect(x, y, rand() < 0.12 ? 2 : 1, 1);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/** 云层纹理：柔和白团，alpha 低；左右接缝靠双画同一团（x 与 x±W）。 */
+function makeCloudTexture(): THREE.CanvasTexture {
+  const W = 1024, H = 512;
+  const c = document.createElement("canvas"); c.width = W; c.height = H;
+  const ctx = c.getContext("2d")!;
+  const rand = seededRand(987654);
+  for (let i = 0; i < 420; i++) {
+    const x = rand() * W;
+    const y = H * (0.08 + rand() * 0.84);
+    const r = 14 + rand() * 52;
+    const a = 0.05 + rand() * 0.13;
+    for (const ox of [x - W, x, x + W]) {
+      const g = ctx.createRadialGradient(ox, y, 0, ox, y, r);
+      g.addColorStop(0, `rgba(255,255,255,${a})`);
+      g.addColorStop(1, "rgba(255,255,255,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.ellipse(ox, y, r * 1.7, r * 0.55, 0, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  return new THREE.CanvasTexture(c);
+}
+
+/** 海洋高光图：海洋亮、陆地黑，Phong specularMap 用（海洋镜面、陆地哑光）。 */
+function makeSpecularTexture(): THREE.CanvasTexture {
+  const W = 1024, H = 512;
+  const c = document.createElement("canvas"); c.width = W; c.height = H;
+  const ctx = c.getContext("2d")!;
+  ctx.fillStyle = "#8a8a8a"; ctx.fillRect(0, 0, W, H);
+  const mask = decodeLandMask();
+  const mc = document.createElement("canvas");
+  mc.width = LAND_MASK_W; mc.height = LAND_MASK_H;
+  const mctx = mc.getContext("2d")!;
+  mctx.fillStyle = "#000";
+  for (let y = 0; y < LAND_MASK_H; y++)
+    for (let x = 0; x < LAND_MASK_W; x++)
+      if (isLandCell(mask, x, y)) mctx.fillRect(x, y, 1, 1);
+  ctx.imageSmoothingEnabled = true;
+  const shiftX = -((90 / 360) * W);
+  ctx.drawImage(mc, shiftX, 0, W, H);
+  ctx.drawImage(mc, shiftX + W, 0, W, H);
+  return new THREE.CanvasTexture(c);
+}
+
+/** 欧洲密集区判定（聚合用）：英法德意西波兰等，俄罗斯/土耳其不入簇 */
+export function isEuropeCluster(lat: number, lon: number): boolean {
+  return lat >= 35 && lat <= 62 && lon >= -12 && lon <= 32;
+}
+
 function makeGlobeTexture(anisotropy: number): THREE.CanvasTexture {
   // 2.0 第三阶段：贴图 1024×512 → 2048×1024，掩码 360×180 → 720×360（见 landMask.ts）。
   // 贴图内存约 2MB → 约 8MB（含 mipmap），初始化 Canvas 绘制约 4 倍格子数，
@@ -354,6 +459,9 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
   // R-11：WebGL 初始化失败（无 WebGL2/驱动异常）时，effect 里抛错不会被
   // 错误边界捕获——改成记 state、在渲染阶段 throw，边界才能兜底显示。
   const [webglError, setWebglError] = useState<Error | null>(null);
+  // 欧洲聚合：相机拉远（z>7.8）时欧洲标记聚合为一簇，拉近（z<7.2）展开（迟滞防抖）
+  const [clusterMode, setClusterMode] = useState(false);
+  const clusterRef = useRef(false);
   if (webglError) throw webglError;
   const stateRef = useRef<{
     renderer: THREE.WebGLRenderer;
@@ -466,6 +574,11 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     };
     /** 星空两层（2.0 第三阶段建，第五阶段持有引用以便 Low 档降点）：
         暗星 860 点（setDrawRange 截到 300）、亮星 40 点（Low 档隐藏）。 */
+    cloud: THREE.Mesh;
+    /** 悬停标记时自转减速（不暂停）：hover 候选/显示期间为 true */
+    hoverSlow: boolean;
+    /** 选中标记精灵（呼吸脉动用），标记重建时更新 */
+    selMarker: THREE.Sprite | null;
     dimStars: THREE.Points;
     brightStars: THREE.Points;
     /** 亮星层材质（2.0 第三阶段）：animate 渲染分支里做轻微透明度脉动；
@@ -514,36 +627,47 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     // 地球本体
     const globeMat = new THREE.MeshPhongMaterial({
       map: makeGlobeTexture(renderer.capabilities.getMaxAnisotropy()),
-      shininess: 18,
-      specular: new THREE.Color(0x1e3a5f),
+      // 海洋镜面、陆地哑光：specularMap 海洋亮陆地黑
+      specularMap: makeSpecularTexture(),
+      shininess: 22,
+      specular: new THREE.Color(0x2a4a73),
     });
-    // 昼夜明暗分界（静态版，2.0 第三阶段评估后决定做）：太阳方向固定为
-    // 平行光方向 (5,3,5)，不按真实时间算太阳位置——夜半球固定在惯性空间，
-    // 地球自转时同一块大陆会转进转出夜半球，这在物理上是对的（太阳相对
-    // 惯性空间不动，地球在太阳下自转）。实现：onBeforeCompile 注入世界
-    // 法线 varying，片元里按 dot(N, sunDir) 平滑压暗背光面（夜半球约 0.45
-    // 亮度并略偏蓝），明暗界线约 17° 宽，避免硬切显假。只改地球本体材质，
-    // 不碰标记/标签/弧线（独立精灵/线，不受影响），不改光照本身。
-    const SUN_DIR = new THREE.Vector3(5, 3, 5).normalize();
+    // 昼夜晨昏线（真实 UTC 太阳位置）+ 夜面城市灯光：
+    // 太阳方向取直射点在球体局部坐标的方向，uniform 每分钟更新；
+    // 片元按 dot(局部法线, sunDir) 平滑压暗夜面并叠加灯光纹理。
+    // 用局部法线而非世界法线：拖动旋转是视角变化，晨昏线应钉在地表上。
+    const sunLocal = () => {
+      const sp = subsolarPoint(new Date());
+      return latLonToVec3(sp.lat, sp.lon, 1).normalize();
+    };
+    const sunUniform = { value: sunLocal() };
+    const nightUniform = { value: makeNightLightsTexture() };
+    const sunTimer = window.setInterval(() => {
+      sunUniform.value.copy(sunLocal());
+      if (stateRef.current) stateRef.current.dirty = true;
+    }, 60000);
+    (renderer.domElement as unknown as { __sunTimer?: number }).__sunTimer = sunTimer;
     globeMat.onBeforeCompile = (shader) => {
-      shader.uniforms.uSunDir = { value: SUN_DIR };
+      shader.uniforms.uSunDir = sunUniform;
+      shader.uniforms.uNight = nightUniform;
       shader.vertexShader = shader.vertexShader
-        .replace("#include <common>", "#include <common>\nvarying vec3 vWorldNormal;")
+        .replace("#include <common>", "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec2 vGlobeUv;")
         .replace(
           "#include <begin_vertex>",
-          "#include <begin_vertex>\nvWorldNormal = normalize(mat3(modelMatrix) * normal);",
+          "#include <begin_vertex>\nvLocalNormal = normal;\nvGlobeUv = uv;",
         );
       shader.fragmentShader = shader.fragmentShader
         .replace(
           "#include <common>",
-          "#include <common>\nvarying vec3 vWorldNormal;\nuniform vec3 uSunDir;",
+          "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec2 vGlobeUv;\nuniform vec3 uSunDir;\nuniform sampler2D uNight;",
         )
         .replace(
           "#include <opaque_fragment>",
           `
-          float sunAmt = dot(normalize(vWorldNormal), uSunDir);
+          float sunAmt = dot(normalize(vLocalNormal), uSunDir);
           float dayF = smoothstep(-0.12, 0.18, sunAmt);
-          outgoingLight *= mix(vec3(0.45, 0.52, 0.65), vec3(1.0), dayF);
+          outgoingLight *= mix(vec3(0.38, 0.46, 0.62), vec3(1.0), dayF);
+          outgoingLight += texture2D(uNight, vGlobeUv).rgb * (1.0 - dayF) * 0.85;
           #include <opaque_fragment>`,
         );
     };
@@ -583,6 +707,21 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     );
     halo.renderOrder = -1;
     group.add(halo);
+
+    // 云层：独立球面低透明缓慢漂移，只做氛围不挡标记（depthWrite 关）；
+    // 窄屏/低档隐藏保帧率（applyTier 与初始化宽度共同决定）。
+    const cloud = new THREE.Mesh(
+      new THREE.SphereGeometry(RADIUS * 1.012, 48, 32),
+      new THREE.MeshLambertMaterial({
+        map: makeCloudTexture(),
+        transparent: true,
+        opacity: 0.55,
+        depthWrite: false,
+      }),
+    );
+    cloud.renderOrder = 1;
+    if (width < 640) cloud.visible = false;
+    group.add(cloud);
 
     // 星空背景（2.0 第三阶段）：点数不变（仍 900 点），分两层——
     // 860 颗暗星：逐点亮度分级（vertexColors，0.45–0.85 的蓝白），尺寸 0.055；
@@ -707,6 +846,9 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         lastFrameNow: performance.now(),
         history: [] as { tier: QualityTier; fps60: number; at: number }[],
       },
+      cloud,
+      hoverSlow: false,
+      selMarker: null as THREE.Sprite | null,
       dimStars,
       brightStars,
       brightStarMat,
@@ -747,6 +889,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     let hoverShown: string | null = null;
     let lastHoverCheck = 0;
     const clearHover = () => {
+      st.hoverSlow = false;
       window.clearTimeout(hoverTimer);
       hoverCandidate = null;
       if (hoverShown !== null) {
@@ -865,9 +1008,8 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         return;
       }
       el.style.cursor = "pointer";
+      st.hoverSlow = true; // 悬停减速自转（不暂停，方便点中）
       if (hit.id === hoverShown) {
-        // 已显示：只更新位置（标记随自转微移），并刷新空闲计时避免地球转走
-        st.lastInteract = now;
         propsRef.current.onHover?.({ id: hit.id, x: hit.x, y: hit.y });
         return;
       }
@@ -878,7 +1020,6 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       hoverTimer = window.setTimeout(() => {
         if (hoverCandidate !== id || st.dragging || st.focusAnim) return;
         hoverShown = id;
-        st.lastInteract = performance.now();
         propsRef.current.onHover?.({ id, x, y });
       }, 300);
     };
@@ -905,6 +1046,20 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         return;
       }
       if (st.dragging && st.moved < 6) {
+        // 欧洲聚合簇点击：拉近展开，不选国家
+        if (clusterRef.current) {
+          const rect = el.getBoundingClientRect();
+          const cv = latLonToVec3Into(50, 12, RADIUS * 1.05, _tmpV1)
+            .applyEuler(st.group.rotation).project(st.camera);
+          const cxp = rect.left + ((cv.x + 1) / 2) * rect.width;
+          const cyp = rect.top + ((1 - cv.y) / 2) * rect.height;
+          if (cv.z < 1 && Math.hypot(e.clientX - cxp, e.clientY - cyp) < 56) {
+            st.targetDist = 5.2;
+            st.dragging = false;
+            st.lastInteract = performance.now();
+            return;
+          }
+        }
         // 点击（非拖动）：点中则打开国家，点中空白球面则回到全球综合
         const hit = pickChannelAt(e.clientX, e.clientY);
         if (hit) {
@@ -1148,6 +1303,15 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
           }
         }
       }
+      // 欧洲聚合迟滞：拉远聚合、拉近展开
+      {
+        const z = st.camera.position.z;
+        const want = clusterRef.current ? z > 7.2 : z > 7.8;
+        if (want !== clusterRef.current) {
+          clusterRef.current = want;
+          setClusterMode(want);
+        }
+      }
       // 聚焦动画：easeInOutCubic 定时缓动，时长按角距离自适应
       // （focusDurationFor，400–1200ms，存在 anim.duration 里）。
       // 可打断：新聚焦以当前插值角度为起点重开（见聚焦 effect），
@@ -1203,7 +1367,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         now - st.lastInteract > 3000 &&
         now > st.holdUntil
       ) {
-        st.group.rotation.y += dt * 0.03 * (p.rotationSpeed ?? 1);
+        st.group.rotation.y += dt * 0.03 * (p.rotationSpeed ?? 1) * (st.hoverSlow ? 0.2 : 1);
       }
       // 空闲停渲（2026-12-11 修）：只有本帧在动（聚焦/拖动/惯性/缩放插值/自转）
       // 或场景变脏（数据重建/缩放/尺寸变化）时才更新标签与弧线并渲染；
@@ -1235,6 +1399,13 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         // 减速模式下固定 0.8 不闪。
         if (st.brightStarMat) {
           st.brightStarMat.opacity = st.reducedMotion ? 0.8 : 0.65 + 0.25 * Math.sin(now / 900);
+        }
+        // 云层缓慢漂移（只在渲染帧推进，静态定格，不破空闲停渲）
+        if (st.cloud.visible && !st.reducedMotion) st.cloud.rotation.y += dt * 0.004;
+        // 选中标记呼吸脉动
+        if (st.selMarker && !st.reducedMotion) {
+          const bs = 0.24 + 0.035 * Math.sin(now / 420);
+          st.selMarker.scale.set(bs, bs, 1);
         }
         st.renderer.render(st.scene, st.camera);
         st.dirty = false;
@@ -1297,6 +1468,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       const totalStars = (dimGeo.getAttribute("position") as THREE.BufferAttribute).count;
       dimGeo.setDrawRange(0, tier === "low" ? Math.min(LOW_STAR_COUNT, totalStars) : totalStars);
       st.brightStars.visible = tier !== "low";
+      st.cloud.visible = tier !== "low" && mount.clientWidth >= 640;
       st.lastLabelKey = null; // 档位变了，标签必须重算一次（Low 裁剪 / 恢复）
       st.dirty = true; // 档位切换后立即渲染一帧，降级效果不拖到下一轮
       propsRef.current.onQualityTier?.(tier);
@@ -1352,6 +1524,8 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     const stopLoop = () => {
       if (st.raf === 0) return;
       cancelAnimationFrame(st.raf);
+      const sunT = (el as unknown as { __sunTimer?: number }).__sunTimer;
+      if (sunT) window.clearInterval(sunT);
       st.raf = 0;
     };
     const onVisibilityChange = () => {
@@ -1469,19 +1643,47 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       }
       return t;
     };
+    st.selMarker = null;
+    const europe = channels.filter((c) => isEuropeCluster(c.lat, c.lon));
+    if (clusterMode && europe.length > 1) {
+      const cpos = latLonToVec3(50, 12, RADIUS * 1.03);
+      const cluster = new THREE.Sprite(
+        new THREE.SpriteMaterial({ map: dotTex, transparent: true, opacity: 0.9, depthTest: true }),
+      );
+      cluster.position.copy(cpos);
+      cluster.scale.set(0.42, 0.42, 1);
+      cluster.userData = { channelId: "__europe_cluster" };
+      st.markerGroup.add(cluster);
+      const ctex = makeLabelTexture(`欧洲 · ${europe.length}`, false);
+      const clabel = new THREE.Sprite(
+        new THREE.SpriteMaterial({ map: ctex, transparent: true, depthTest: true }),
+      );
+      clabel.position.copy(latLonToVec3(50, 12, RADIUS * 1.14));
+      const chH = 0.15;
+      clabel.scale.set(chH * (ctex.image.width / 64), chH, 1);
+      clabel.userData = { channelId: "__europe_cluster", hasNew: false, lat: 50, lon: 12, baseW: chH * (ctex.image.width / 64), baseH: chH };
+      st.labelGroup.add(clabel);
+    }
     for (const ch of channels) {
+      if (clusterMode && ch.id !== selectedId && isEuropeCluster(ch.lat, ch.lon)) continue;
       const pos = latLonToVec3(ch.lat, ch.lon, RADIUS * 1.01);
       const isSel = ch.id === selectedId;
+      // 标记三级：选中（金、放大呼吸）/ 有新闻（亮）/ 无新闻（暗）；
+      // 大小按热度分档封顶 0.17，避免大国标记盖住邻国。
+      const heat = ch.heat ?? 10;
+      const noNews = heat <= 0;
       const marker = new THREE.Sprite(
         new THREE.SpriteMaterial({
           map: isSel ? selTex : ch.hasNew ? newTex : dotTex,
           transparent: true,
+          opacity: isSel ? 1 : noNews ? 0.35 : 0.95,
           depthTest: true,
         }),
       );
       marker.position.copy(pos);
-      const s = isSel ? 0.22 : 0.15;
+      const s = isSel ? 0.24 : noNews ? 0.09 : Math.min(0.17, 0.11 + heat * 0.004);
       marker.scale.set(s, s, 1);
+      if (isSel) st.selMarker = marker;
       marker.userData = { channelId: ch.id };
       st.markerGroup.add(marker);
       // NEW 光晕
@@ -1534,7 +1736,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     }
     st.markerGroup.visible = layers.markers;
     st.labelGroup.visible = layers.labels;
-  }, [channels, selectedId, layers.markers, layers.labels]);
+  }, [channels, selectedId, layers.markers, layers.labels, clusterMode]);
 
   // ---- 弧线：选中国家连向其他国家 ----
   // （2.0 第二阶段：33 条独立 Line 合批为一条 LineSegments + 一个材质，
