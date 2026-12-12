@@ -412,12 +412,14 @@ export default function App() {
   const [readerTranslated, setReaderTranslated] = useState<string[] | null>(null);
   const [readerShowTranslated, setReaderShowTranslated] = useState(false);
   const [readerTranslating, setReaderTranslating] = useState(false);
-  const [readerTranslateFailed, setReaderTranslateFailed] = useState(false);
+  // 正文翻译失败时存服务端返回的真实 warning（质量校验/额度/服务不可用
+  // 服务端已区分），前端不再写死“免费额度不足”误导排查
+  const [readerTranslateWarning, setReaderTranslateWarning] = useState<string | null>(null);
   useEffect(() => {
     setReaderTranslated(null);
     setReaderShowTranslated(false);
     setReaderTranslating(false);
-    setReaderTranslateFailed(false);
+    setReaderTranslateWarning(null);
   }, [reader?.item.url]);
   const channelLangOf = useCallback(
     (item: NewsItem) =>
@@ -433,7 +435,7 @@ export default function App() {
       return;
     }
     setReaderTranslating(true);
-    setReaderTranslateFailed(false);
+    setReaderTranslateWarning(null);
     try {
       const res = await translateArticle(
         r.article.finalUrl,
@@ -442,14 +444,16 @@ export default function App() {
         channelLangOf(r.item),
       );
       if (!res.ok) {
-        // 诚实降级：失败留原文，并明示失败原因（不编译文）
-        setReaderTranslateFailed(true);
+        // 诚实降级：失败留原文，显示服务端真实失败原因（不编译文）
+        setReaderTranslateWarning(
+          res.warning ?? "正文翻译失败，当前显示原文，未编造译文。",
+        );
         return;
       }
       setReaderTranslated(res.translated);
       setReaderShowTranslated(true);
     } catch {
-      setReaderTranslateFailed(true);
+      setReaderTranslateWarning("正文翻译失败（网络或服务异常），当前显示原文，未编造译文。");
     } finally {
       setReaderTranslating(false);
     }
@@ -590,6 +594,9 @@ export default function App() {
   const lastTranslateDetailRef = useRef<string | null>(null);
   // 本小时翻译成功率（服务端计数，缓存命中不计分母，重启清零）
   const [translateStats, setTranslateStats] = useState<TranslateStats | null>(null);
+  // 服务端标题翻译失败的真实 warning（质量校验/额度已在服务端区分），
+  // 成功率提示里原样显示，不再前端写死归因
+  const [translateWarning, setTranslateWarning] = useState<string | null>(null);
   const targetLangRef = useRef(targetLang);
   targetLangRef.current = targetLang;
   const mergeTranslations = useCallback((updates: Record<string, TransState>) => {
@@ -601,11 +608,16 @@ export default function App() {
   const applyTranslateResults = useCallback(
     (
       lang: string,
-      rs: { results: { url: string; translated: string; ok: boolean }[]; stats?: TranslateStats }[],
+      rs: {
+        results: { url: string; translated: string; ok: boolean }[];
+        stats?: TranslateStats;
+        warning?: string;
+      }[],
     ) => {
       if (targetLangRef.current !== lang) return;
       const updates: Record<string, TransState> = {};
       let stats: TranslateStats | undefined;
+      let warning: string | undefined;
       for (const r of rs) {
         for (const res of r.results) {
           updates[res.url] = res.ok
@@ -613,9 +625,11 @@ export default function App() {
             : { status: "failed" };
         }
         if (r.stats && (!stats || r.stats.attempted >= stats.attempted)) stats = r.stats;
+        if (r.warning) warning = r.warning;
       }
       mergeTranslations(updates);
       if (stats) setTranslateStats(stats);
+      setTranslateWarning(warning ?? null);
     },
     [mergeTranslations],
   );
@@ -633,6 +647,7 @@ export default function App() {
   const [translateNoticeDismissed, setTranslateNoticeDismissed] = useState(false);
   useEffect(() => {
     setTranslateNoticeDismissed(false);
+    setTranslateWarning(null);
     // 切换目标语言：旧语言译文全部作废，重新翻译
     translationsRef.current = {};
     setTranslations({});
@@ -1076,7 +1091,8 @@ export default function App() {
       {showTranslateNotice && (
         <div className="notice" role="status">
           <span>
-            翻译成功率较低（{translateRateText}，免费额度不足或接口失败），失败条目已逐条标注并显示原文，未伪造翻译。
+            翻译成功率较低（{translateRateText}），失败条目已逐条标注并显示原文，未伪造翻译。
+            {translateWarning ? `${translateWarning} ` : ""}
             可配置 TRANSLATION_API_KEY 走 LLM 翻译，或切回“原文”。
           </span>
           <button
@@ -1610,9 +1626,9 @@ export default function App() {
                 </span>
               </div>
             )}
-            {readerTranslateFailed && (
+            {readerTranslateWarning && (
               <div className="notice" role="status">
-                正文翻译失败（免费额度不足或接口失败），当前显示原文，未编造译文。
+                {readerTranslateWarning}
               </div>
             )}
             <div className="reader-body">

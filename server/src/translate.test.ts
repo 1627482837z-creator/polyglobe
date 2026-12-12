@@ -20,6 +20,7 @@ import {
   isUntranslatableSegment,
   resolveChain,
   splitIntoChunks,
+  stripInlineCodeJunk,
   translateArticle,
   translateTitles,
 } from "./translate";
@@ -779,5 +780,135 @@ describe("MyMemory 邮箱参数名 de（2026-12-12 额度层修复）", () => {
     const params = new URL(urls[0]).searchParams;
     expect(params.has("de")).toBe(false);
     expect(params.has("email")).toBe(false);
+  });
+});
+
+describe("段内广告 JS 剥离（2026-12-12 PPTV 正文翻译失败修复）", () => {
+  // 线上实测 PPTV 段落（18 段 5502 字中的第 10 段）：泰文正文中间嵌
+  // 整段广告 JS，旧逻辑切块后含代码块汉字占比跌破红线，整篇回原文。
+  const pptvPara = "เตือนเฝ้าระวังค่าฝุ่นพุ่งเกินมาตรฐานช่วง 7 วัน! 12 – 18 ธ.ค.นี้ 11 ธ.ค. 2569 “อนุทิน” แจงสถานการณ์ฝุ่น PM2.5 กำชับผู้ว่าฯ ใช้กฎหมายควบคุม 11 ธ.ค. 2569 if(typeof runGoogleAds!=='undefined'){if((news_config_testing_ads!==undefined)&&(news_config_testing_ads==true)){}else{function runAdsInarticleDynamic_2(){googletag.cmd.push(function(){googletag.display('div-gpt-ppn-inarticle2');});}runGoogleAds.then(runAdsInarticleDynamic_2);}} ส่วนระบบแจ้งเตือน Alert ที่จะแจ้งเตือนไปยังมือถือประชาชนในพื้นที่ต่างๆ ทางด้านอธิบดีป้องกันและบรรเทาสาธารณภัย จะทำเลยทันที พร้อมมีข้อสั่งการเพิ่มเติมคือ จะไม่ใช่แค่การ Alert ไปถึงประชาชนอย่างเดียว แต่ต้อง Alert ไปถึงหน่วยงานราชการผู้ว่าฯ เพราะต้องบอกว่าเรื่องฝุ่น PM 2.5 เป็นภัยที่บางทีไม่ได้เกิดในจังหวัด แต่อาจจะลามหรือพัดมาจากจังหวัดอื่น หรือประเทศอื่นด้วยซ้ำเพราะมันเป็นภัยทางธรรมชาติ รวมถึงแต่ละจังหวัดจะต้องเช็คลิสต์เป็นข้อสั่งการว่าถ้าเกิดเรื่องนี้ต้องทำอะไรบ้าง";
+  const thSource =
+    "นายเอกนิติเปิดเผยหลังการประชุมคณะกรรมการป้องกันและแก้ไขปัญหาภัยพิบัติในพื้นที่ภาคกลางว่าสถานการณ์ฝุ่นในวันนี้ยังสามารถควบคุมได้และรัฐบาลเตรียมระบบแจ้งเตือนประชาชนในพื้นที่ต่างๆให้เตรียมความพร้อมรับมือ";
+
+  test("PPTV 混排段：广告 JS 被剥，泰文正文与专名保留", () => {
+    const stripped = stripInlineCodeJunk(pptvPara);
+    expect(stripped).not.toContain("googletag");
+    expect(stripped).not.toContain("runGoogleAds");
+    expect(stripped).not.toContain("news_config_testing_ads");
+    expect(stripped).toContain("เตือนเฝ้าระวังค่าฝุ่น");
+    expect(stripped).toContain("ส่วนระบบแจ้งเตือน Alert");
+    expect(stripped).toContain("PM 2.5");
+  });
+
+  test("正常英文引文/专名/数字不误删", () => {
+    const para =
+      'เมื่อถามว่าสถานการณ์ตอนนี้ถึงขั้นจะต้องมีการ Work from Home หรือไม่ นายเอกนิติกล่าวว่ายังไม่ถึงขั้นนั้น โดย GISTDA รายงานค่าฝุ่น PM 2.5 ในปี 2570 จะมาเร็วกว่าปกติ และประชาชนควรติดตามประกาศอย่างใกล้ชิด';
+    expect(stripInlineCodeJunk(para)).toBe(para);
+    const en =
+      'The minister said "Work from Home" preparations would begin in 2570, and GISTDA reported that PM 2.5 levels in Bangkok remained under control for the seventh consecutive day.';
+    expect(stripInlineCodeJunk(en)).toBe(en);
+  });
+
+  test("科技正文单特征引用不剥（window 赋值一句）", () => {
+    const para =
+      '工程师解释说，旧代码里 window.location.href = "https://example.com/some/long/path"; 这一句会在部分机型上触发跳转，导致页面白屏，修复版已经推送给全部用户。';
+    expect(stripInlineCodeJunk(para)).toBe(para);
+  });
+
+  test("var 配置对象与 googletag 调用混排时剥离，正文保留", () => {
+    const para =
+      thSource +
+      ' var news_config = {ads: "enabled", slot: "inarticle2"}; googletag.cmd.push(function(){googletag.display("div-gpt-1");}); ' +
+      thSource;
+    const stripped = stripInlineCodeJunk(para);
+    expect(stripped).not.toContain("news_config");
+    expect(stripped).not.toContain("googletag");
+    expect(stripped).toContain("นายเอกนิติเปิดเผย");
+  });
+
+  test("连排 CSS 规则剥离，单条规则保留", () => {
+    const css = ".ad-box{width:100%;height:250px} .ad-title{font-size:16px;color:red} ";
+    expect(stripInlineCodeJunk(css + thSource)).not.toContain(".ad-box");
+    const one = "文章讨论了 .ad-box{width:100%} 这种写法为什么会撑破移动端布局，并给出了替代方案供读者参考。";
+    expect(stripInlineCodeJunk(one)).toBe(one);
+  });
+
+  test("防垃圾阈值未放宽：近无汉字/复读/回显垃圾仍被拦截", () => {
+    // 近无汉字：泰文源译文几乎全是英文（非回显）仍拦
+    expect(
+      isPlausibleTranslation(
+        thSource,
+        "This is a long English rendering that contains almost no Chinese characters at all and keeps going with more and more words to fill the paragraph length.",
+        "zh-Hans",
+      ),
+    ).toBe(false);
+    // 复读垃圾仍拦
+    expect(
+      isPlausibleTranslation(thSource, "巴扎尔巴德巴里".repeat(20), "zh-Hans"),
+    ).toBe(false);
+    // 整段回显原文仍拦
+    expect(isPlausibleTranslation(thSource, thSource, "zh-Hans")).toBe(false);
+  });
+
+  const realFetch = globalThis.fetch;
+  let savedKeys: Record<string, string | undefined> = {};
+  let n = 5000;
+  const zhPara =
+    "副总理兼财政部长在中央地区灾害防治委员会会议后表示，今天的粉尘形势仍可控制，政府已准备好预警系统，通知各地区民众提前做好应对准备，并要求各府密切监测空气质量变化，及时向公众发布最新情况。";
+
+  beforeEach(() => {
+    savedKeys = {
+      TRANSLATION_API_KEY: process.env.TRANSLATION_API_KEY,
+      TRANSLATION_AZURE_KEY: process.env.TRANSLATION_AZURE_KEY,
+      TRANSLATION_AZURE_REGION: process.env.TRANSLATION_AZURE_REGION,
+      TRANSLATION_PROVIDER: process.env.TRANSLATION_PROVIDER,
+    };
+    delete process.env.TRANSLATION_API_KEY;
+    delete process.env.TRANSLATION_AZURE_KEY;
+    delete process.env.TRANSLATION_AZURE_REGION;
+    process.env.TRANSLATION_PROVIDER = "auto";
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    for (const [k, v] of Object.entries(savedKeys)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  test("正文：PPTV 混排段整篇 ok=true，送翻译的块不含广告代码，译文不带代码", async () => {
+    const sent: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("translate.googleapis.com")) {
+        sent.push(new URL(url).searchParams.get("q") ?? "");
+        return new Response(JSON.stringify([[[zhPara, "orig"]]]), { status: 200 });
+      }
+      if (url.includes("api.mymemory.translated.net")) {
+        sent.push(new URL(url).searchParams.get("q") ?? "");
+        return new Response(
+          JSON.stringify({ responseData: { translatedText: zhPara }, responseStatus: 200 }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`桩 fetch 未覆盖的地址：${url}`);
+    }) as typeof fetch;
+    const url = `https://example.com/article-inline-code/${++n}`;
+    const r = await translateArticle(url, [pptvPara], "zh-Hans", "th");
+    expect(r.ok).toBe(true);
+    expect(r.translated[0]).toContain("副总理");
+    expect(r.translated[0]).not.toContain("googletag");
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent.join("")).not.toContain("googletag");
+    expect(sent.join("")).not.toContain("runGoogleAds");
+    // 缓存二次读取命中（对照剥离后输入复检，不误判好缓存）
+    globalThis.fetch = (() => {
+      throw new Error("缓存命中不应调接口");
+    }) as unknown as typeof fetch;
+    const r2 = await translateArticle(url, [pptvPara], "zh-Hans", "th");
+    expect(r2.ok).toBe(true);
+    expect(r2.fromCache).toBe(true);
+    expect(r2.translated[0]).toBe(r.translated[0]);
   });
 });

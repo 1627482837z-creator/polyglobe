@@ -283,6 +283,136 @@ export function isUntranslatableSegment(t: string): boolean {
   return isCodeJunk(t);
 }
 
+/**
+ * 段内强代码形态剥离（2026-12-12 PPTV 正文翻译失败修复）。
+ *
+ * 整段代码已有 isUntranslatableSegment 透传，但广告 JS 混进正文段
+ * 中间时整段判定不成立：PPTV 泰文段中段嵌
+ * `if(typeof runGoogleAds!=='undefined'){...googletag.cmd.push(...)}`，
+ * 切块后含代码的一块拉丁字母占 71%，Google/MyMemory 译文保留代码
+ * 后汉字占比跌破红线双双被质量校验拦下，正文全有或全无整篇回原文。
+ * 服务端 warning 本是“质量校验未通过”，与额度/超时/缓存无关。
+ *
+ * 修法：切块前只从“翻译输入”里剥掉强代码形态的连续片段，原文
+ * 展示不变（阅读弹窗原文仍是抓取到的段落，译文里不再带广告代码）。
+ * 不放宽防垃圾阈值：汉字占比校验不做“扣除原文拉丁份额”——英文源
+ * 文章拉丁占比近 100%，扣除等于废掉近无汉字拦截；剥离已治根因。
+ *
+ * 保守判定，防误删正常正文中的专名/数字/英文引文：
+ * - 起点必须是强代码形态（typeof 守卫、var/let/const 赋值、
+ *   function 定义、IIFE、window/document/googletag 调用或赋值、
+ *   *.cmd.push(function)），普通英文句子/引文不触发；
+ * - 片段按括号配平扫描（引号内不计），在语句边界结束；
+ * - 片段须 ≥40 字且命中 ≥2 类代码特征，单特征（如科技正文引用
+ *   一句 window.location 赋值）不剥；
+ * - 片段内引号外出现 >24 个非拉丁字母（泰/汉等自然语言）即放弃
+ *   剥离——代码里不会夹整句正文，夹了说明扫描越界进正文了。
+ */
+const INLINE_CODE_START =
+  /\bif\s*\(\s*typeof\s+[\w$]+|\b(?:var|let|const)\s+[\w$]+\s*=|\bfunction\s+[\w$]+\s*\([^)]*\)\s*\{|\(function\s*\(|\b(?:window|document|googletag)(?:\.[\w$]+)+\s*(?:=|\()|[\w$]+(?:\.[\w$]+)*\.cmd\.push\s*\(\s*function/g;
+
+const INLINE_CODE_FEATURES: RegExp[] = [
+  /\btypeof\s+[\w$]+\s*!==?/,
+  /\b(?:var|let|const)\s+[\w$]+\s*=/,
+  /\bfunction\s*[\w$]*\s*\([^)]*\)\s*\{/,
+  /\b(?:window|document|googletag)\.[\w$]+/,
+  /[\w$]+\.cmd\.push\s*\(/,
+  /=>\s*\{/,
+  /\baddEventListener\s*\(|\bquerySelector(?:All)?\s*\(/,
+  /!==|===/,
+  /;\s*(?:var|let|const|if|for|return|window|document|function)\b/,
+  /[\w$]+\s*:\s*["'][^"']*["']\s*[,}]/,
+];
+
+/** 代码片段之后紧跟的仍是代码语句（连续多条语句一起剥）。 */
+const INLINE_CODE_CONTINUATION =
+  /^(?:else\b|if\s*\(\s*typeof\s+[\w$]+|(?:var|let|const)\s+[\w$]+\s*=|function\s+[\w$]+\s*\(|\(function\s*\(|(?:window|document|googletag)(?:\.[\w$]+)+\s*(?:=|\()|[\w$]+(?:\.[\w$]+)*\()/;
+
+/**
+ * 从强代码起点扫描片段终点（括号配平、引号内不计）。
+ * 返回终点下标（不含），扫描越界进自然语言或括号不配平返回 null。
+ */
+function scanInlineCodeSpan(text: string, start: number): number | null {
+  let brace = 0;
+  let paren = 0;
+  let bracket = 0;
+  let sawBrace = false;
+  let quote: string | null = null;
+  let nonLatinLetters = 0;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      if (c === "\\") i++;
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`") {
+      quote = c;
+      continue;
+    }
+    if (/\p{L}/u.test(c) && !/\p{Script=Latin}/u.test(c)) {
+      // 引号外的泰/汉等自然语言字母：代码片段里不该成句出现
+      if (++nonLatinLetters > 24) return null;
+    }
+    if (c === "{") {
+      brace++;
+      sawBrace = true;
+    } else if (c === "}") brace--;
+    else if (c === "(") paren++;
+    else if (c === ")") paren--;
+    else if (c === "[") bracket++;
+    else if (c === "]") bracket--;
+    if (brace < 0 || paren < 0 || bracket < 0) {
+      // 撞上不属于本片段的闭合符：片段在此之前结束（须已配平过）
+      return sawBrace || i > start ? i : null;
+    }
+    if (brace === 0 && paren === 0 && bracket === 0) {
+      if (c === ";") {
+        const rest = text.slice(i + 1).trimStart();
+        if (!INLINE_CODE_CONTINUATION.test(rest)) return i + 1;
+      } else if (c === "}" && sawBrace) {
+        const rest = text.slice(i + 1).trimStart();
+        // } 后接 else/;/./) 说明语句还没完，继续扫；接正文则到此结束
+        if (!/^(?:else\b|[;.)])/.test(rest) && !INLINE_CODE_CONTINUATION.test(rest)) {
+          return i + 1;
+        }
+      }
+    }
+  }
+  // 扫到段尾：括号配平才算完整片段，不配平宁可不剥
+  return brace === 0 && paren === 0 && bracket === 0 && !quote
+    ? text.length
+    : null;
+}
+
+export function stripInlineCodeJunk(text: string): string {
+  let out = text;
+  // 连排 ≥2 条 CSS 规则是样式表残留；单条规则可能是正文讨论，保留
+  out = out.replace(
+    /(?:[.#][a-zA-Z][\w-]*[^{}]*\{[^}]*:[^}]*\}\s*){2,}/g,
+    " ",
+  );
+  let result = "";
+  let cursor = 0;
+  INLINE_CODE_START.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = INLINE_CODE_START.exec(out)) !== null) {
+    const start = m.index;
+    if (start < cursor) continue;
+    const end = scanInlineCodeSpan(out, start);
+    if (end === null || end - start < 40) continue;
+    const span = out.slice(start, end);
+    const features = INLINE_CODE_FEATURES.filter((re) => re.test(span)).length;
+    if (features < 2) continue;
+    result += out.slice(cursor, start) + " ";
+    cursor = end;
+    INLINE_CODE_START.lastIndex = end;
+  }
+  if (cursor === 0) return out;
+  result += out.slice(cursor);
+  return result.replace(/\s{2,}/g, " ").trim();
+}
+
 /** 比较两种语言是否相同（zh / zh-Hans / zh-CN 视为同一种）。 */
 function sameLang(a: string, b: string): boolean {
   const norm = (c: string) => (c === "zh-Hans" || c === "zh" ? "zh-CN" : c);
@@ -870,11 +1000,16 @@ export async function translateArticle(
   if (sameLang(sourceLang, targetLang)) {
     return { translated: paragraphs, fromCache: false, ok: true, provider: "none" };
   }
-  // 代码段透传：先标出不翻译的段，后面缓存复检、切块、整篇复检都跳过它
-  const skipped = paragraphs.map((p) => isUntranslatableSegment(p));
+  // 代码段透传 + 段内代码剥离：翻译输入先剥强代码形态片段（原文
+  // paragraphs 不变，展示/失败回原文仍用它）；剥完为空或整段代码
+  // 的段标为透传，后面缓存复检、切块、整篇复检都跳过它。
+  const cleanParas = paragraphs.map((p) => stripInlineCodeJunk(p));
+  const skipped = cleanParas.map(
+    (p) => !p.trim() || isUntranslatableSegment(p),
+  );
   const workIndex = new Map<number, number>();
   const workParas: string[] = [];
-  paragraphs.forEach((p, i) => {
+  cleanParas.forEach((p, i) => {
     if (skipped[i]) return;
     workIndex.set(i, workParas.length);
     workParas.push(p);
@@ -912,9 +1047,11 @@ export async function translateArticle(
       cached &&
       cached.every(
         (t, i) =>
-          !paragraphs[i].trim() ||
+          !cleanParas[i].trim() ||
           skipped[i] ||
-          isPlausibleTranslation(paragraphs[i], t, targetLang),
+          // 对照剥离后的翻译输入复检：缓存译文里没有广告代码，
+          // 拿含代码的原文对照会因长度/汉字占比误判好缓存
+          isPlausibleTranslation(cleanParas[i], t, targetLang),
       ) &&
       isPlausibleTranslation(
         workParas.join("\n"),
