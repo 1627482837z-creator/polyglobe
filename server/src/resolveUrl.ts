@@ -27,13 +27,21 @@
 import net from "node:net";
 import {
 ProxyTunnelError,
-fetchTextViaProxy,
+fetchTextViaProxyDetailed,
 invalidateProxyCache,
 resolveProxyConfig,
 } from "./proxyFetch";
 import { decodeEntities } from "./decodeEntities";
 import { decodeBuffer } from "./charset";
-import { checkResponseHeaders } from "./limits";
+import {
+BoundedSemaphore,
+MAX_ARTICLE_BODY_BYTES,
+MAX_ARTICLE_COMPRESSED_BYTES,
+MAX_CONCURRENT_ARTICLE_FETCHES,
+ResponseTooLargeError,
+checkResponseHeaders,
+readArticleBodyCapped,
+} from "./limits";
 import { resolveGoogleNewsUrl } from "./googleNews";
 
 export type UrlFailureCode =
@@ -66,6 +74,10 @@ urlResolveStatus?: "resolved" | "failed";
 title: string;
 /** 抓到的 HTML（已按 charset 解码） */
 html: string;
+/** V2：页面超 6MB 被截断读取（正文质量校验在 article.ts，不过则降级） */
+truncated?: boolean;
+/** V2：实际读取的解压后字节数 */
+bodyBytes?: number;
 contentType: string | null;
 }
 | {
@@ -93,7 +105,11 @@ this.status = status;
 }
 
 const FETCH_TIMEOUT_MS = 15_000;
-const MAX_BYTES = 2_000_000;
+// V2：文章页解压后硬上限 6MB（默认 2MB 口径不变，见 limits.ts 文件头依据）
+const MAX_BYTES = MAX_ARTICLE_BODY_BYTES;
+/** 文章抓取并发上限（4 × 6MB 缓冲），排队超时如实降级 */
+const articleFetchSemaphore = new BoundedSemaphore(MAX_CONCURRENT_ARTICLE_FETCHES);
+const SEMAPHORE_WAIT_MS = 10_000;
 const MAX_REDIRECTS = 5;
 const BROWSER_UA =
 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
@@ -178,8 +194,13 @@ return decodeEntities(s.replace(/<[^>]*>/g, " "))
 
 /** 取 <title> 或 og:title。 */
 export function extractPageTitle(html: string): string {
+// content 引号须成对匹配：旧正则 [^"'] 会被标题里的撇号截断
+//（2026-12-12 ANSA 意大利语标题 "Morto l'attentatore…" 被截成 "Morto l"
+// 造成标题校验误杀），双引号值内允许单引号、反之亦然。
 const og = html.match(
-/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i,
+/<meta[^>]+property=["']og:title["'][^>]+content="([^"]+)"/i,
+) ?? html.match(
+/<meta[^>]+property=["']og:title["'][^>]+content='([^']+)'/i,
 );
 const m =
 og??
@@ -198,9 +219,13 @@ return t;
 /** 取 <link rel="canonical" href="...">，只接受同站（同 eTLD+1 近似判断：后两段相同）。 */
 export function extractCanonical(html: string, finalUrl: string): string | undefined {
 const m = html.match(
-/<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']/i,
+/<link[^>]+rel=["']canonical["'][^>]+href="([^"]+)"/i,
 )?? html.match(
-/<link[^>]+href=["']([^"']+)["'][^>]+rel=["']canonical["']/i,
+/<link[^>]+rel=["']canonical["'][^>]+href='([^']+)'/i,
+)?? html.match(
+/<link[^>]+href="([^"]+)"[^>]+rel=["']canonical["']/i,
+)?? html.match(
+/<link[^>]+href='([^']+)'[^>]+rel=["']canonical["']/i,
 );
 if (!m) return undefined;
 let c: URL;
@@ -267,10 +292,15 @@ if (bigramDice(es, a) >= 0.5) return true;
 return false;
 }
 
-/** 直连抓取：手动跟随重定向，每跳都校验；超时 15 秒，正文上限 2MB。 */
+/**
+* 直连抓取：手动跟随重定向，每跳都校验；超时 15 秒。
+* V2：文章页有界流式读取，解压后硬上限 6MB、压缩上限 2MB（双上限
+* 见 limits.ts），读到上限即停并标记 truncated，不再因超 2MB 整页
+* 失败；401/403/429 照旧如实失败，不绕访问控制。
+*/
 async function fetchDirect(
 startUrl: string,
-): Promise<{ html: string; finalUrl: string; contentType: string | null}> {
+): Promise<{ html: string; finalUrl: string; contentType: string | null; truncated: boolean; bodyBytes: number}> {
 let current = startUrl;
 for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
 const ctrl = new AbortController();
@@ -337,28 +367,25 @@ throw new UrlResolveError(
 if (!res.body) {
 throw new UrlResolveError("http-error", 502, "原文站返回空响应");
 }
-const reader = res.body.getReader();
-const chunks: Uint8Array[] = [];
-let size = 0;
-for (;;) {
-const { done, value} = await reader.read();
-if (done) break;
-size += value.byteLength;
-if (size > MAX_BYTES) {
-reader.cancel().catch(() => {});
+let capped;
+try {
+capped = await readArticleBodyCapped(res);
+} catch (err) {
+if (err instanceof ResponseTooLargeError) {
 throw new UrlResolveError(
 "http-error",
 502,
-"原文页面超过 2MB，未抓取",
+`原文页面压缩后超过 ${MAX_ARTICLE_COMPRESSED_BYTES / 1_000_000}MB，未抓取`,
 );
 }
-chunks.push(value);
+throw err;
 }
-const buf = Buffer.concat(chunks);
 return {
-html: decodeBuffer(buf, contentType),
+html: decodeBuffer(capped.buf, contentType),
 finalUrl: current,
 contentType,
+truncated: capped.truncated,
+bodyBytes: capped.bytes,
 };
 } catch (err) {
 if (err instanceof UrlResolveError) throw err;
@@ -452,20 +479,38 @@ urlResolveStatus: "resolved",
 let html: string;
 let finalUrl = target;
 let contentType: string | null = null;
-const proxy = await resolveProxyConfig();
+let truncated = false;
+let bodyBytes: number | undefined;
+// V2 并发保护：同时最多 4 个文章抓取（每份缓冲 ≤6MB），排队 10 秒
+// 仍无空位如实降级，不无限堆积。
+const release = await articleFetchSemaphore.acquire(SEMAPHORE_WAIT_MS);
+if (!release) {
+return {
+status: "failed",
+url: target,
+failureCode: "timeout",
+failureReason: "同时抓取的文章过多，请稍后重试",
+};
+}
 try {
+const proxy = await resolveProxyConfig();
 // 代理只支持 https（fetchTextViaProxy 对 http 会直接报错），http 链接走直连。
 if (proxy && u.protocol === "https:") {
 try {
-html = await fetchTextViaProxy(target, proxy, FETCH_TIMEOUT_MS);
-if (html.length > MAX_BYTES) {
-return { status: "failed", url: target, failureCode: "http-error", failureReason: "原文页面超过 2MB，未抓取"};
-}
+const detailed = await fetchTextViaProxyDetailed(target, proxy, FETCH_TIMEOUT_MS, {
+maxBodyBytes: MAX_BYTES,
+compressedMaxBytes: MAX_ARTICLE_COMPRESSED_BYTES,
+allowTruncate: true,
+acceptEncoding: true,
+});
+html = detailed.text;
+truncated = detailed.truncated;
+bodyBytes = detailed.bytes;
 } catch (err) {
 if (err instanceof ProxyTunnelError) {
 invalidateProxyCache();
 console.warn(`[resolve] 代理不可用（${err.message}），回退直连`);
-({ html, finalUrl, contentType} = await fetchDirect(target));
+({ html, finalUrl, contentType, truncated, bodyBytes} = await fetchDirect(target));
 } else {
 const msg = (err as Error).message;
 const blocked = /HTTP 40[13]|HTTP 429/.test(msg);
@@ -480,13 +525,15 @@ failureReason: blocked
 }
 }
 } else {
-({ html, finalUrl, contentType} = await fetchDirect(target));
+({ html, finalUrl, contentType, truncated, bodyBytes} = await fetchDirect(target));
 }
 } catch (err) {
 if (err instanceof UrlResolveError) {
 return { status: "failed", url: target, failureCode: err.code, failureReason: err.message};
 }
 return { status: "failed", url: target, failureCode: "http-error", failureReason: `抓取原文失败（${(err as Error).message}）`};
+} finally {
+release();
 }
 
 // 最终地址再校验一次（直连路径）；代理路径 finalUrl 即请求 URL，已校验过。
@@ -531,5 +578,5 @@ failureReason: `最终页面标题与新闻标题不一致（页面标题：“$
 };
 }
 const canonicalUrl = extractCanonical(html, finalUrl);
-return { status: "ok", url: target, finalUrl, canonicalUrl, title, html, contentType};
+return { status: "ok", url: target, finalUrl, canonicalUrl, title, html, contentType, truncated, bodyBytes};
 }

@@ -44,6 +44,8 @@ export type ArticleResult = {
   publishedAt?: string;
   source?: string;
   fetchedAt: string;
+  /** V2：原文页超 6MB 被截断读取，正文为已读部分提取（已过质量校验） */
+  truncated?: boolean;
 };
 
 export class ArticleError extends Error {
@@ -170,7 +172,11 @@ const CODE_FEATURES: RegExp[] = [
   /;\s*(var|let|const|if|for|return|window|document)\b/, // 分号后接代码语句
 ];
 
-export function isCodeJunk(t: string): boolean {
+export function isCodeJunk(full: string): boolean {
+  // V2：只测前 8000 字。截断/超大页面会产生 MB 级"段落"（未闭合
+  // 注释/脚本块），CSS 规则正则对其二次回溯可挂住 CPU 数十秒；
+  // 代码特征必然出现在段落开头，输出段落本就截断到 2000 字。
+  const t = full.length > 8000 ? full.slice(0, 8000) : full;
   // 多条 CSS 规则连排就是样式表残留，不是正文讨论 CSS
   const cssRules = t.match(/[.#][a-zA-Z][\w-]*[^{}]*\{[^}]*:[^}]*\}/g);
   if (cssRules && cssRules.length >= 2) return true;
@@ -245,8 +251,10 @@ export function extractArticleRegex(
     .replace(/<(script|style|noscript|template|iframe|svg)[^>]*>[\s\S]*?<\/\1>/gi, " ")
     .replace(/<(nav|header|footer|aside|form)[^>]*>[\s\S]*?<\/\1>/gi, " ");
 
+  // content 引号成对匹配，标题内撇号不截断（ANSA "Morto l'attentatore" 误杀修复）
   const titleMatch =
-    noScript.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) ||
+    noScript.match(/<meta[^>]+property=["']og:title["'][^>]+content="([^"]+)"/i) ||
+    noScript.match(/<meta[^>]+property=["']og:title["'][^>]+content='([^']+)'/i) ||
     noScript.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   let title = titleMatch ? stripTags(titleMatch[1]) : fallbackTitle;
   title = title.replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim() || fallbackTitle;
@@ -444,9 +452,11 @@ function extractContent(
     const useS = !useR && sChars >= xChars;
     let images = useR ? rImages : [];
     if (images.length === 0) {
-      const og = html.match(
-        /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
-      )?.[1];
+      const og = (html.match(
+        /<meta[^>]+property=["']og:image["'][^>]+content="([^"]+)"/i,
+      ) ?? html.match(
+        /<meta[^>]+property=["']og:image["'][^>]+content='([^']+)'/i,
+      ))?.[1];
       if (og && !IMG_JUNK_RE.test(og)) {
         try {
           images = [{ src: new URL(og, finalUrl).toString(), alt: "" }];
@@ -489,6 +499,16 @@ function extractContent(
     "未提取到正文（可能为付费墙、反爬或 JS 渲染页面），请点“打开原文”在浏览器里看",
     PAYWALL_HINT_RE.test(html) ? "paywall" : "no-content",
   );
+}
+
+/**
+ * V2 截断正文质量门：页面超 6MB 只读了前段时，提取出的正文必须
+ * ≥3 段且 ≥600 字才算可读（正常新闻正文量级）；不够说明正文主体
+ * 在截断点之后或提取到的是导航/推荐碎片，如实降级不虚标可读。
+ * 非截断页面不走此门（短讯 ≥60 字旧口径不变）。
+ */
+export function truncatedContentIsReadable(paragraphs: string[]): boolean {
+  return paragraphs.length >= 3 && paragraphs.join("").length >= 600;
 }
 
 /**
@@ -539,6 +559,14 @@ export async function fetchArticle(
     }
     throw err;
   }
+  if (resolved.truncated && !truncatedContentIsReadable(content.paragraphs)) {
+    await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", "no-content");
+    throw new ArticleError(
+      502,
+      "原文页面过大（超过 6MB），已读部分未提取到足够正文，请点“打开原文”在浏览器里看",
+      "no-content",
+    );
+  }
   if (
     expected?.title &&
     content.title &&
@@ -568,6 +596,7 @@ export async function fetchArticle(
     images: content.images,
     source: expected?.source,
     fetchedAt: new Date().toISOString(),
+    ...(resolved.truncated ? { truncated: true } : {}),
   };
   // publishedAt 优先用页面提取的，缺失时不编造
   if (content.publishedAt) result.publishedAt = content.publishedAt;

@@ -22,6 +22,7 @@
  */
 import net from "node:net";
 import tls from "node:tls";
+import zlib from "node:zlib";
 import { checkRawHeadSize, MAX_BODY_BYTES, ResponseTooLargeError } from "./limits";
 import { decodeBuffer } from "./charset";
 
@@ -248,6 +249,7 @@ function parseHeaders(head: string): {
   contentLength: number | null;
   location: string | null;
   contentType: string | null;
+  contentEncoding: string | null;
   retryAfterMs: number | null;
 } {
   const lines = head.split("\r\n");
@@ -256,6 +258,7 @@ function parseHeaders(head: string): {
   let contentLength: number | null = null;
   let location: string | null = null;
   let contentType: string | null = null;
+  let contentEncoding: string | null = null;
   let retryAfterMs: number | null = null;
   for (const line of lines.slice(1)) {
     const [k, ...rest] = line.split(":");
@@ -265,12 +268,13 @@ function parseHeaders(head: string): {
     if (key === "content-length") contentLength = Number(v) || null;
     if (key === "location") location = v;
     if (key === "content-type") contentType = v;
+    if (key === "content-encoding") contentEncoding = v.toLowerCase();
     if (key === "retry-after") {
       const secs = Number(v);
       if (Number.isFinite(secs) && secs >= 0) retryAfterMs = secs * 1000;
     }
   }
-  return { status, chunked, contentLength, location, contentType, retryAfterMs };
+  return { status, chunked, contentLength, location, contentType, contentEncoding, retryAfterMs };
 }
 
 /** 代理路径的 HTTP 状态错误：message 保持 `HTTP <status>` 旧格式（调用方有正则匹配），
@@ -304,6 +308,72 @@ function decodeChunked(body: Buffer): Buffer {
 }
 
 /**
+ * 有界解压（V2）：流式解 gzip/deflate/br，解压后硬上限 maxBytes，
+ * 读到上限即停。allowTruncate 时返回已解出的前 maxBytes 并标记
+ * truncated；否则抛 ResponseTooLargeError。解压炸弹在此被截断，
+ * 内存最多攒 maxBytes + 一个 chunk。
+ */
+export function decompressCapped(
+  buf: Buffer,
+  encoding: string,
+  maxBytes: number,
+  allowTruncate: boolean,
+): Promise<{ buf: Buffer; truncated: boolean }> {
+  const stream =
+    encoding === "gzip"
+      ? zlib.createGunzip()
+      : encoding === "deflate"
+        ? zlib.createInflate()
+        : encoding === "br"
+          ? zlib.createBrotliDecompress()
+          : null;
+  if (!stream) return Promise.resolve({ buf, truncated: false });
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let settled = false;
+    const finish = (truncated: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve({ buf: Buffer.concat(chunks), truncated });
+    };
+    stream.on("data", (c: Buffer) => {
+      if (size + c.length > maxBytes) {
+        const keep = maxBytes - size;
+        if (keep > 0) chunks.push(c.subarray(0, keep));
+        stream.destroy();
+        if (allowTruncate) finish(true);
+        else if (!settled) {
+          settled = true;
+          reject(new ResponseTooLargeError("响应体（解压后）"));
+        }
+        return;
+      }
+      size += c.length;
+      chunks.push(c);
+    });
+    stream.on("end", () => finish(false));
+    stream.on("error", (err) => {
+      // 截断的压缩流解到一半报错：已解出足够内容且允许截断时按截断处理
+      if (allowTruncate && size > 0) finish(true);
+      else if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    stream.end(buf);
+  });
+}
+
+export type ProxyFetchResult = {
+  text: string;
+  /** V2：读到上限即停，body 不完整 */
+  truncated: boolean;
+  /** 解压后保留字节数 */
+  bytes: number;
+};
+
+/**
  * 经 HTTP 代理 CONNECT 隧道拉取一个 https URL 的全文。
  * 隧道建不起来抛 ProxyTunnelError（调用方可回退直连）；
  * 隧道已建但目标拉取失败直接抛错（直连大概率同样不通，不再浪费一次超时）。
@@ -323,6 +393,35 @@ export async function fetchTextViaProxy(
     headers?: Record<string, string>;
   } = {},
 ): Promise<string> {
+  const { text } = await fetchTextViaProxyDetailed(targetUrl, proxy, timeoutMs, opts);
+  return text;
+}
+
+/**
+ * 同 fetchTextViaProxy，另支持 V2 文章页有界读取：
+ * opts.maxBodyBytes 解压后硬上限（默认 2MB 口径不变）、
+ * opts.compressedMaxBytes 压缩上限、opts.allowTruncate 读到上限即停
+ * 并标记 truncated（默认超限抛 ResponseTooLargeError）、
+ * opts.acceptEncoding 时请求 gzip/deflate/br 并有界解压。
+ * socket 读取本身也设原始字节上限（上限 + 响应头/分块开销余量），
+ * 不再把整个响应无界攒进内存后才检查大小。
+ */
+export async function fetchTextViaProxyDetailed(
+  targetUrl: string,
+  proxy: ProxyConfig,
+  timeoutMs: number,
+  opts: {
+    method?: "GET" | "POST";
+    body?: string;
+    headers?: Record<string, string>;
+    maxBodyBytes?: number;
+    compressedMaxBytes?: number;
+    allowTruncate?: boolean;
+    acceptEncoding?: boolean;
+  } = {},
+): Promise<ProxyFetchResult> {
+  const maxBodyBytes = opts.maxBodyBytes ?? MAX_BODY_BYTES;
+  const allowTruncate = opts.allowTruncate ?? false;
   const method = opts.method ?? "GET";
   const deadline = Date.now() + timeoutMs;
   const remaining = () => Math.max(1, deadline - Date.now());
@@ -430,15 +529,34 @@ export async function fetchTextViaProxy(
           `Host: ${targetHost}\r\n` +
           `User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36\r\n` +
           `Accept: application/rss+xml, application/xml, text/xml, */*\r\n` +
+          (opts.acceptEncoding ? `Accept-Encoding: gzip, deflate, br\r\n` : "") +
           extraHeaders +
           (reqBody ? `Content-Length: ${reqBody.length}\r\n` : "") +
           `Connection: close\r\n\r\n`,
       );
       if (reqBody) secure.write(reqBody);
+      // 原始字节上限：解压上限 + 64KB 响应头 + 64KB chunked 框架余量。
+      // 压缩响应原始量通常远小于解压量，此上限同时约束线缆/内存；
+      // 超过即停读（截断模式保留已读部分，非截断模式抛超限）。
+      const rawCap = maxBodyBytes + 128 * 1024;
+      let rawTruncated = false;
       const raw = await withTimeout(
         new Promise<Buffer>((resolve, reject) => {
           const chunks: Buffer[] = [];
-          secure.on("data", (c: Buffer) => chunks.push(c));
+          let total = 0;
+          secure.on("data", (c: Buffer) => {
+            if (total + c.length > rawCap) {
+              const keep = rawCap - total;
+              if (keep > 0) chunks.push(c.subarray(0, keep));
+              rawTruncated = true;
+              secure.destroy();
+              if (allowTruncate) resolve(Buffer.concat(chunks));
+              else reject(new ResponseTooLargeError("响应体"));
+              return;
+            }
+            total += c.length;
+            chunks.push(c);
+          });
           secure.once("end", () => resolve(Buffer.concat(chunks)));
           secure.once("error", reject);
         }),
@@ -448,7 +566,7 @@ export async function fetchTextViaProxy(
       const text = raw.toString("latin1");
       const sep = text.indexOf("\r\n\r\n");
       if (sep === -1) throw new Error("代理返回的响应没有完整响应头");
-      const { status, chunked, contentLength, location, contentType, retryAfterMs } =
+      const { status, chunked, contentLength, location, contentType, contentEncoding, retryAfterMs } =
         parseHeaders(text.slice(0, sep));
       if (method === "GET" && status >= 300 && status < 400 && location && hop < 3) {
         url = new URL(location, url).toString();
@@ -457,25 +575,48 @@ export async function fetchTextViaProxy(
       if (status < 200 || status >= 300) {
         throw new ProxyHttpError(status, retryAfterMs);
       }
-      const bodyBuf = raw.subarray(sep + 4);
-      // R-04：响应体超过 2MB 直接失败（chunked 解码前先按原始长度判断）
-      if (bodyBuf.length > MAX_BODY_BYTES) {
-        throw new ResponseTooLargeError("响应体");
+      let bodyBuf: Buffer = raw.subarray(sep + 4);
+      if (!rawTruncated && contentLength !== null) {
+        bodyBuf = bodyBuf.subarray(0, contentLength);
+      }
+      // chunked 解码（截断时 decodeChunked 只取完整/已有部分，不编造）
+      if (chunked) bodyBuf = decodeChunked(bodyBuf);
+      const encoded =
+        contentEncoding && contentEncoding !== "identity"
+          ? contentEncoding
+          : null;
+      // 压缩上限（V2 双上限之一）：压缩体积超限直接失败，不解压
+      if (
+        encoded &&
+        opts.compressedMaxBytes !== undefined &&
+        bodyBuf.length > opts.compressedMaxBytes
+      ) {
+        throw new ResponseTooLargeError("响应体（压缩后）");
+      }
+      let truncated = rawTruncated;
+      if (encoded) {
+        const out = await decompressCapped(
+          bodyBuf,
+          encoded,
+          maxBodyBytes,
+          allowTruncate,
+        );
+        bodyBuf = out.buf;
+        truncated = truncated || out.truncated;
+      } else if (bodyBuf.length > maxBodyBytes) {
+        // R-04 默认口径：超限直接失败；V2 文章页截断保留前 maxBodyBytes
+        if (!allowTruncate) throw new ResponseTooLargeError("响应体");
+        bodyBuf = bodyBuf.subarray(0, maxBodyBytes);
+        truncated = true;
       }
       // charset 解码与直连共用 decodeBuffer（响应头 → meta → UTF-8，
       // � 异常时试 gb18030/shift_jis/euc-kr）：旧版这里强制 UTF-8，
       // 走代理看 GBK/Shift_JIS 站必乱码（2026-12-11 修）。
-      if (chunked) {
-        const decoded = decodeChunked(bodyBuf);
-        if (decoded.length > MAX_BODY_BYTES) {
-          throw new ResponseTooLargeError("响应体");
-        }
-        return decodeBuffer(decoded, contentType);
-      }
-      if (contentLength !== null) {
-        return decodeBuffer(bodyBuf.subarray(0, contentLength), contentType);
-      }
-      return decodeBuffer(bodyBuf, contentType);
+      return {
+        text: decodeBuffer(bodyBuf, contentType),
+        truncated,
+        bytes: bodyBuf.length,
+      };
     } finally {
       secure.destroy();
     }
