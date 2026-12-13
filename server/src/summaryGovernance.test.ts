@@ -25,6 +25,17 @@ describe("标题回声拦截（第三批）", () => {
       ),
     ).toBe(true);
   });
+  test("各语言Google News样板尾巴与相关报道列表是回声", () => {
+    expect(isTitleEchoSummary(
+      "El expresidente de la Generalitat Pasqual Maragall, en estado grave RTVE.es Ver más titulares y perspectivas en Google News",
+      "El expresidente de la Generalitat Pasqual Maragall, en estado grave", "RTVE.es")).toBe(true);
+    expect(isTitleEchoSummary(
+      "Cape Town restaurants probed for imposing 10% service fees despite recent ruling News24 NCC cracks down on restaurants adding automatic 10% service fees to customers’ bills IOL Cape Town restaurants face investigation over 10% service fees Cape Town ETC",
+      "Cape Town restaurants probed for imposing 10% service fees despite recent ruling", "News24")).toBe(true);
+    expect(isTitleEchoSummary(
+      "밤사이 전국 대부분 비…강원 산지 최대 40cm 대설 KBS 뉴스 Google 뉴스에서 헤드라인 및 의견 더보기",
+      "밤사이 전국 대부분 비…강원 산지 최대 40cm 대설", "KBS 뉴스")).toBe(true);
+  });
   test("标题后跟真实增量内容不误杀", () => {
     expect(
       isTitleEchoSummary(

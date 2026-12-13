@@ -66,13 +66,26 @@ export function isTitleEchoSummary(
   // 摘要可能以媒体名开头：先剥媒体名/样板再比对
   const stripped = stripBoilerplateAndSource(s, source);
   if (stripped === t) return true;
-  if (stripped.startsWith(t)) {
-    const remainder = stripped.slice(t.length);
-    return remainder.length < 12;
-  }
-  if (s.startsWith(t)) {
-    const remainder = stripBoilerplateAndSource(s.slice(t.length), source);
-    return remainder.length < 12;
+  const remainderOf = (base: string) =>
+    base.startsWith(t) ? base.slice(t.length) : null;
+  for (const base of [stripped, s]) {
+    const r = remainderOf(base);
+    if (r === null) continue;
+    if (stripBoilerplateAndSource(r, source).length < 12) return true;
+    // 各语言 Google News 样板尾巴（Google Berita/Noticias/뉴스/Новости…）
+    if (r.includes("google")) return true;
+    // 相关报道列表形态：标题 + 媒体名 + 其他标题…，剩余部分无新增
+    // 句末标点（真实摘要增量通常成句），或媒体名在剩余中重复出现
+    const src = normalizeSummaryText(source);
+    if (src && r.startsWith(src)) {
+      const rest = r.slice(src.length);
+      if (rest.includes(src)) return true;
+      const punct = (x: string) =>
+        (x.match(/[.!?。！？](?=\s|$)/g) ?? []).length;
+      if (rest.length > 0 && punct(summary ?? "") <= punct(title ?? "")) {
+        return true;
+      }
+    }
   }
   return false;
 }
