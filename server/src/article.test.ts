@@ -112,3 +112,41 @@ test("无结构化正文返回空数组不编造", () => {
 expect(extractStructuredBody("<html><body><p>短</p></body></html>")).toEqual([]);
 });
 });
+
+import { ARTICLE_PARSER_VERSION, assessPollution, extractDomContainer } from "./article";
+describe("阶段1 DOM预清理+容器评分（2026-12-13）", () => {
+const P1 = "中新网正文第一段，讲述事件经过和各方反应，记者从现场发回详细报道，内容足够长通过过滤。";
+const P2 = "正文第二段继续补充背景与后续安排，相关部门表示将跟进处理并及时公布进展，群众对此表示关注。";
+test("中新网：正文后推荐列表/广告/侧栏不混入", () => {
+const html = `<html><body><header><p>导航标题不应进入正文内容区域啊啊啊</p></header>
+<div class="left_zw"><p>${P1}</p><h3>现场情况</h3><p>${P2}</p><blockquote>目击者说当时情况很紧急。</blockquote>
+<div class="related-news"><p>完全无关的推荐新闻标题一二三四五六七八九十</p><p>另一条热门新闻标题也不该出现在这里啊</p></div>
+<div class="advertisement"><p>广告推广文字买买买优惠大酬宾活动进行中</p></div></div>
+<aside class="sidebar"><p>侧栏热门排行标题列表不该进入正文区域</p></aside>
+<footer><p>页脚链接和版权信息不该进入正文区域啊</p></footer></body></html>`;
+const out = extractDomContainer(html, "https://www.chinanews.com.cn/gn/2026/12-13/1.shtml", "测试");
+expect(out.paragraphs.join("")).toContain("正文第一段");
+expect(out.paragraphs.join("")).toContain("现场情况");
+expect(out.paragraphs.join("")).toContain("目击者说");
+expect(out.paragraphs.join("")).not.toContain("推荐新闻标题");
+expect(out.paragraphs.join("")).not.toContain("广告推广");
+expect(out.paragraphs.join("")).not.toContain("侧栏热门");
+expect(assessPollution(out.paragraphs)).toBe(0);
+});
+test("保护小标题/列表/短段/链接文本", () => {
+const html = `<html><body><article><p>${P1}</p><h2>关键细节</h2><ul><li>第一点说明</li><li>第二点说明</li></ul><p>短段。</p><p>正文含<a href="/x">正常链接文本</a>继续叙述事件后续发展和官方回应内容，长度足够。</p></article></body></html>`;
+const out = extractDomContainer(html, "https://example.com/a", "");
+expect(out.paragraphs).toContain("关键细节");
+expect(out.paragraphs).toContain("第一点说明");
+expect(out.paragraphs.join("")).toContain("正常链接文本");
+});
+test("无可信容器禁止整body：只有推荐区返回空", () => {
+const html = `<html><body><div class="recommend"><p>${P1}</p><p>${P2}</p></div></body></html>`;
+expect(extractDomContainer(html, "https://example.com/a", "").paragraphs).toEqual([]);
+expect(() => extractArticleRegex(`<html><head><title>t</title></head><body><p>${P1}</p><p>${P2}</p></body></html>`, "t")).toThrow();
+});
+test("相关阅读标题后截断", () => {
+expect(cleanTextParagraphs([P1, P2, "相关阅读", "无关标题段落内容足够长也不该被收进正文里面来啊"])).toEqual([P1, P2]);
+});
+test("解析器版本已递增", () => { expect(ARTICLE_PARSER_VERSION).toBeGreaterThanOrEqual(2); });
+});

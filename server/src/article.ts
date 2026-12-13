@@ -37,7 +37,19 @@ import {
   type ArticleFailureCategory,
 } from "./articleVerdicts";
 
+/** 解析器版本：提取规则变更时递增，正文内存缓存与译文缓存键含版本，
+ * 旧污染正文/译文缓存随版本升级自动失效重解析（硬性要求2）。 */
+export const ARTICLE_PARSER_VERSION = 2;
+
+export type ArticleContentStatus =
+  | "SUCCESS_FULL" | "SUCCESS_SUMMARY" | "TIMEOUT" | "PAYWALL"
+  | "BOT_BLOCKED" | "JS_REQUIRED" | "HTTP_ERROR" | "EMPTY_BODY"
+  | "PARSE_FAILED" | "SOURCE_UNAVAILABLE";
+
 export type ArticleResult = {
+  parserVersion: number;
+  contentStatus: ArticleContentStatus;
+  extraction?: { strategy: string; pollutionRate: number };
   url: string;
   finalUrl: string;
   canonicalUrl?: string;
@@ -169,8 +181,8 @@ const JUNK_RE =
  * 否则 Readability 只剩 150 字页脚也能“赢”过真正的短正文
  *（2026-12-10 央视普京文实测：3 句正文约 170 字，正则阈值 200 未达，
  *  Readability 的标题+来源+热线+备案号 150 字反而胜出）。 */
-function isBoilerplate(t: string, title = ""): boolean {
-  if (t.length < 20) return true;
+function isBoilerplate(t: string, title = "", preserveShort = false): boolean {
+  if (t.length < (preserveShort ? 4 : 20)) return true;
   if (JUNK_RE.test(t)) return true;
   if (/版权所有|京ICP备|备案号|©|Copyright/i.test(t)) return true;
   if (/^来源：/.test(t)) return true;
@@ -239,7 +251,14 @@ const TRUNCATE_RE = /【编辑[:：]|发表评论|\bvar\s+_config\s*=/;
  * 实体解码 → 样板/代码杂质过滤 → 截断标记处理 → 去重。
  * Readability 旧版不走 decodeEntities、不滤代码段，是杂质入口之一。
  */
-export function cleanTextParagraphs(raw: string[], title = ""): string[] {
+const RELATED_HEADING_RE =
+  /^(相关阅读|相关新闻|推荐阅读|热门推荐|猜你喜欢|延伸阅读|related (stories|articles|news)|recommended( for you)?|most popular|more from .+|read next)\s*[:：]?$/i;
+
+export function cleanTextParagraphs(
+  raw: string[],
+  title = "",
+  opts?: { preserveShort?: boolean },
+): string[] {
   const out: string[] = [];
   for (const p of raw) {
     let t = decodeEntities(p).replace(/\s+/g, " ").trim();
@@ -250,12 +269,18 @@ export function cleanTextParagraphs(raw: string[], title = ""): string[] {
     const cut = t.search(TRUNCATE_RE);
     if (cut !== -1) {
       t = t.slice(0, cut).trim();
-      if (t.length >= 20 && !isBoilerplate(t, title) && !isCodeJunk(t)) {
+      if (t.length >= 20 && !isBoilerplate(t, title, opts?.preserveShort) && !isCodeJunk(t)) {
         if (out[out.length - 1] !== t) out.push(t.slice(0, 2000));
       }
       break; // 截断标记之后全是评论/脚本/署名区，不再收
     }
-    if (isBoilerplate(t, title)) continue;
+    // 正文后推荐区标题：已有正文时其后全是推荐列表，截断；
+    // 文章开头出现同名小标题则只丢该行不误杀全文。
+    if (RELATED_HEADING_RE.test(t)) {
+      if (out.length >= 2) break;
+      continue;
+    }
+    if (isBoilerplate(t, title, opts?.preserveShort)) continue;
     if (isCodeJunk(t)) continue;
     if (out[out.length - 1] === t) continue;
     out.push(t.slice(0, 2000));
@@ -273,13 +298,129 @@ function paragraphsFrom(html: string): string[] {
   return cleanParagraphs(blocks);
 }
 
+/** 只认 article/main 可信容器；找不到返回空，禁止退回整页 body（硬性要求3）。 */
 function pickRegion(html: string): string {
   return (
     html.match(/<article[^>]*>([\s\S]*?)<\/article>/i)?.[1] ??
     html.match(/<main[^>]*>([\s\S]*?)<\/main>/i)?.[1] ??
-    html.match(/<body[^>]*>([\s\S]*?)<\/body>/i)?.[1] ??
-    html
+    ""
   );
+}
+
+/** 污染率：样板/代码/广告推荐标记段落占比（质量检测，阶段1）。 */
+export function assessPollution(paragraphs: string[]): number {
+  if (paragraphs.length === 0) return 1;
+  const bad = paragraphs.filter(
+    (t) =>
+      isBoilerplate(t, "", true) ||
+      isCodeJunk(t) ||
+      RELATED_HEADING_RE.test(t) ||
+      /(广告|advertisement|sponsored content)/i.test(t.slice(0, 40)),
+  ).length;
+  return bad / paragraphs.length;
+}
+
+// ---- DOM 预清理 + 容器评分（阶段1污染专项） ----
+const JUNK_CLASS_RE =
+  /(^|[-_ ])(advertisement|advert|ads|ad-container|sponsored|recommend(ed|ation)?s?|related(-news|-stories|-articles)?|trending|popular-posts|sidebar|side-bar|comments?|social-share|share-bar|newsletter|paywall|subscribe|subscription|promo|outbrain|taboola|breadcrumb|pagination|tag-list|topic-list)([-_ ]|$)/i;
+const TRUSTED_CLASS_RE = /(article[-_ ]?(body|content|text)|story[-_ ]?body|post[-_ ]?content|entry[-_ ]?content)/i;
+
+function precleanDocument(document: any): void {
+  for (const el of [...document.querySelectorAll(
+    "script,style,noscript,template,iframe,svg,form,button,nav,header,footer,aside,select,textarea,input",
+  )]) el.remove();
+  // class/id 语义为广告/推荐/侧栏/评论/分享的节点移除；正文容器类名受保护，
+  // 不无差别删同名节点（元素自身是 article/main 或带 articleBody 时保留）。
+  for (const el of [...document.querySelectorAll("*")].reverse()) {
+    const tag = String(el.tagName || "").toLowerCase();
+    if (tag === "article" || tag === "main" || tag === "body" || tag === "html") continue;
+    if (el.getAttribute?.("itemprop") === "articleBody") continue;
+    const ident = `${el.getAttribute?.("class") ?? ""} ${el.getAttribute?.("id") ?? ""}`;
+    if (TRUSTED_CLASS_RE.test(ident)) continue;
+    if (JUNK_CLASS_RE.test(ident)) el.remove();
+  }
+}
+
+const SITE_CONTAINER_SELECTORS: [string, string[]][] = [
+  ["chinanews.com", [".left_zw", "#cont_1_1_2", ".content", "#detail"]],
+  ["cctv.com", [".cnt_bd", "#content_area", ".content_area", "#detail"]],
+  ["xinhuanet.com", ["#detail", ".detail", "#content"]],
+  ["people.com.cn", [".rm_txt_con", ".box_con", "#rwb_zw", ".article"]],
+  ["bbc.", ["article", "[data-component='text-block']"]],
+  ["reuters.com", ["article", "[data-testid='ArticleBody']"]],
+  ["cnn.com", ["article", ".article__content", "#article-content"]],
+  ["washingtonpost.com", ["article", ".article-body", "#article-body"]],
+  ["cbsnews.com", ["article", ".content__body", "main"]],
+  ["nbcnews.com", ["article", ".article-body__content", "main"]],
+];
+
+export function extractDomContainer(
+  html: string,
+  finalUrl: string,
+  title = "",
+): { paragraphs: string[]; strategy: string; pollutionRate: number } {
+  let document: any;
+  try {
+    document = parseHTML(html).document;
+  } catch {
+    return { paragraphs: [], strategy: "dom-none", pollutionRate: 1 };
+  }
+  precleanDocument(document);
+  let host = "";
+  try { host = new URL(finalUrl).hostname.toLowerCase(); } catch { /* ignore */ }
+  const siteSelectors = SITE_CONTAINER_SELECTORS.find(([h]) => host.includes(h))?.[1] ?? [];
+  const selectorGroups: [string, string][] = [
+    ...siteSelectors.map((s): [string, string] => [`site:${s}`, s]),
+    ["itemprop", "[itemprop='articleBody']"],
+    ["article", "article"],
+    ["main", "main"],
+    ["class", ".article-body,.article__content,.article-content,.story-body,.post-content,.entry-content"],
+    ["id", "#detail,#content,#article,#article-body,#article-content"],
+  ];
+  type Cand = { paragraphs: string[]; strategy: string; score: number; pollutionRate: number };
+  const candidates: Cand[] = [];
+  const seenEl = new Set<any>();
+  for (const [strategy, selector] of selectorGroups) {
+    let els: any[] = [];
+    try { els = [...document.querySelectorAll(selector)]; } catch { continue; }
+    for (const el of els.slice(0, 8)) {
+      if (seenEl.has(el)) continue;
+      seenEl.add(el);
+      const blocks: string[] = [];
+      let linkChars = 0;
+      let totalChars = 0;
+      for (const b of [...el.querySelectorAll("p,h2,h3,h4,blockquote,li")]) {
+        // li 内含 p 时只取 p，避免重复
+        if (String(b.tagName).toLowerCase() === "li" && b.querySelector?.("p")) continue;
+        const text = decodeEntities(String(b.textContent ?? "")).replace(/\s+/g, " ").trim();
+        if (!text) continue;
+        const linkText = [...(b.querySelectorAll?.("a") ?? [])]
+          .map((a: any) => String(a.textContent ?? "").trim()).join("").length;
+        linkChars += linkText;
+        totalChars += text.length;
+        // 链接密度过高的短块是推荐标题列；正文段含正常链接（低密度）保留
+        if (text.length < 200 && linkText / Math.max(1, text.length) > 0.65) continue;
+        blocks.push(text);
+      }
+      // 容器本身无块级子元素时（如 div 正文整块）退到其文本按行切
+      const rawParas = blocks.length
+        ? blocks
+        : String(el.textContent ?? "").split(/\n+/).map((x: string) => x.trim()).filter(Boolean);
+      const paragraphs = cleanTextParagraphs(rawParas, title, { preserveShort: true });
+      const chars = paragraphs.join("").length;
+      if (chars < 60) continue;
+      const linkDensity = totalChars ? linkChars / totalChars : 0;
+      if (linkDensity > 0.6) continue;
+      const pollutionRate = assessPollution(paragraphs);
+      const titleBonus = title && paragraphs.join("").includes(title.slice(0, 12)) ? 50 : 0;
+      const score = chars * (1 - linkDensity) * (1 - pollutionRate) + paragraphs.length * 10 + titleBonus;
+      candidates.push({ paragraphs, strategy: `dom-${strategy}`, score, pollutionRate });
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  const best = candidates[0];
+  if (!best) return { paragraphs: [], strategy: "dom-none", pollutionRate: 1 };
+  return { paragraphs: best.paragraphs, strategy: best.strategy, pollutionRate: best.pollutionRate };
 }
 
 /**
@@ -305,6 +446,13 @@ export function extractArticleRegex(
   title = title.replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim() || fallbackTitle;
 
   let paragraphs = paragraphsFrom(pickRegion(html));
+  if (paragraphs.length === 0) {
+    // 央视等站正文 <p> 写在 script 字符串里：只取 script 内的 <p> 段，
+    // 不是退回整页 body（硬性要求3），段落仍过统一清洗。
+    const scriptParas = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)]
+      .flatMap((m) => [...m[1].matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)].map((x) => x[1]));
+    paragraphs = cleanParagraphs(scriptParas);
+  }
   // 短正文（如央视 3 句约 170 字）也要接受：阈值 200 会把它漏掉，
   // 然后 Readability 的页脚反而胜出。段落已过 cleanParagraphs 过滤，
   // 120 字 + ≥2 段即为真实短文。
@@ -430,6 +578,8 @@ function extractContent(
   paragraphs: string[];
   images: { src: string; alt: string }[];
   publishedAt?: string;
+  strategy: string;
+  pollutionRate: number;
 } {
   const publishedAt = extractPublishedAt(html);
   // 按句切段：linkedom 下 Readability 的 textContent 常常是一整块无换行文本。
@@ -456,6 +606,7 @@ function extractContent(
   let rImages: { src: string; alt: string }[] = [];
   try {
     const { document } = parseHTML(html);
+    precleanDocument(document);
     const parsed = new Readability(document).parse();
     if (parsed?.textContent) {
       let paras = parsed.textContent
@@ -489,12 +640,21 @@ function extractContent(
   // 取三者中正文总字数多的（结构化兜底接 RIA 类 div/JSON-LD 正文）；
   // 都不够 60 字才走三级短讯兜底。
   const sParas = extractStructuredBody(html);
-  const rChars = rParas.join("").length;
-  const xChars = xParas.join("").length;
-  const sChars = sParas.join("").length;
-  if (Math.max(rChars, xChars, sChars) >= 60) {
-    const useR = rChars >= xChars && rChars >= sChars;
-    const useS = !useR && sChars >= xChars;
+  const dom = extractDomContainer(html, finalUrl, fallbackTitle);
+  // 质量调整字数：污染率高的候选打折；DOM 容器可信度加权，
+  // 避免 Readability 把推荐区算进字数而胜出（阶段1）。
+  const cand = [
+    { paras: dom.paragraphs, strategy: dom.strategy, pollution: dom.pollutionRate, weight: 1.15 },
+    { paras: rParas, strategy: "readability", pollution: assessPollution(rParas), weight: 1 },
+    { paras: xParas, strategy: "regex-container", pollution: assessPollution(xParas), weight: 1 },
+    { paras: sParas, strategy: "structured", pollution: assessPollution(sParas), weight: 1.05 },
+  ]
+    .map((c) => ({ ...c, chars: c.paras.join("").length }))
+    .filter((c) => c.chars >= 60 && c.pollution <= 0.34)
+    .sort((a, b) => b.chars * (1 - b.pollution) * b.weight - a.chars * (1 - a.pollution) * a.weight);
+  const chosen = cand[0];
+  if (chosen) {
+    const useR = chosen.strategy === "readability";
     let images = useR ? rImages : [];
     if (images.length === 0) {
       const og = (html.match(
@@ -513,9 +673,11 @@ function extractContent(
     const title = (useR ? rTitle : xTitle) || fallbackTitle;
     return {
       title: title.replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim() || fallbackTitle,
-      paragraphs: (useR ? rParas : useS ? sParas : xParas).map((x) => x.slice(0, 2000)),
+      paragraphs: chosen.paras.map((x) => x.slice(0, 2000)),
       images,
       publishedAt,
+      strategy: chosen.strategy,
+      pollutionRate: chosen.pollution,
     };
   }
   // 三级：短讯兜底——有些站（如新华网快讯）正文只有一句话（约 80 字），
@@ -537,6 +699,8 @@ function extractContent(
       paragraphs: cleanTextParagraphs(splitSentences(best)).slice(0, 10),
       images: [],
       publishedAt,
+      strategy: "short-trusted-region",
+      pollutionRate: 0,
     };
   }
   throw new ArticleError(
@@ -567,7 +731,8 @@ export async function fetchArticle(
 ): Promise<ArticleResult> {
   const u = validateArticleUrl(rawUrl);
   const key = normalizeUrl(u.toString());
-  const cached = getCached(key);
+  const cacheKey = `parser-v${ARTICLE_PARSER_VERSION}:${key}`;
+  const cached = getCached(cacheKey);
   if (cached) return cached;
   // 负缓存（修复 B）：失败判定有效期内直接返回缓存原因，不再请求
   // 原文站；force=true（用户点重试）才绕过负缓存强制重新抓取。
@@ -668,6 +833,9 @@ export async function fetchArticle(
   }
 
   const result: ArticleResult = {
+    parserVersion: ARTICLE_PARSER_VERSION,
+    contentStatus: "SUCCESS_FULL",
+    extraction: { strategy: content.strategy, pollutionRate: content.pollutionRate },
     url: resolved.googleNewsUrl ? finalUrl : key,
     finalUrl,
     canonicalUrl: resolved.canonicalUrl,
@@ -693,6 +861,6 @@ export async function fetchArticle(
     verdict: "ok",
     canonicalUrl: resolved.canonicalUrl ?? finalUrl,
   });
-  setCached(key, result);
+  setCached(cacheKey, result);
   return result;
 }

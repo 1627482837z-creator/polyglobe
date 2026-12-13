@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { db } from "./db";
 import { normalizeUrl } from "./rss";
 import { decodeEntities } from "./decodeEntities";
-import { isCodeJunk } from "./article";
+import { ARTICLE_PARSER_VERSION, isCodeJunk } from "./article";
 import { articleTranslations, translations } from "./schema";
 
 /**
@@ -929,7 +929,11 @@ export async function translateTitles(
 
 /** 正文翻译缓存键：归一化 URL 的 SHA-256 前 24 位（去追踪参数后稳定）。 */
 export function articleKey(url: string): string {
-  return createHash("sha256").update(normalizeUrl(url)).digest("hex").slice(0, 24);
+  // 解析器版本进键：旧污染正文的译文缓存随版本升级失效（硬性要求2）
+  return createHash("sha256")
+    .update(`parser-v${ARTICLE_PARSER_VERSION}:${normalizeUrl(url)}`)
+    .digest("hex")
+    .slice(0, 24);
 }
 
 /**
