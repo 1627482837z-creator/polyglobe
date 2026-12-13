@@ -21,6 +21,13 @@ export type NewsItem = {
   /** 每篇文章独立的阅读状态（与 readable 同义的显式字段，供前端直接判断） */
   readerStatus?: "readable" | "google-news-unresolvable" | "unknown";
   articleReadable?: boolean;
+  /** 正文抓取判定（修复 B）：已验证可读/已验证失败；无此字段=待验证 */
+  articleVerdict?: "verified-readable" | "verified-failed";
+  articleFailureCategory?: string;
+  articleFailureLabel?: string;
+  articleHttpStatus?: number;
+  articleCheckedAt?: string;
+  articleVerdictExpiresAt?: string;
 };
 
 export type Channel = {
@@ -272,6 +279,7 @@ export async function fetchArticle(
     source: string;
     urlResolveError?: string;
   },
+  opts?: { force?: boolean },
 ): Promise<Article> {
   // 优先用已验证的 canonicalUrl，其次 originalUrl；Google News 中转链接
   // 永远不作为原文 URL 传给接口——服务端解析失败、没有真实 URL 时
@@ -290,6 +298,8 @@ export async function fetchArticle(
     url: readUrl,
     title: item.title,
     source: item.source,
+    // force=1：用户点重试，绕过服务端负缓存强制重新抓取
+    ...(opts?.force ? { force: "1" } : {}),
   });
   const res = await fetch(`/api/article?${q.toString()}`);
   const data = await res.json().catch(() => ({}));
@@ -298,6 +308,12 @@ export async function fetchArticle(
       (data as { error?: string }).error ?? `HTTP ${res.status}`,
     ) as Error & { code?: string };
     err.code = (data as { code?: string }).code;
+    (err as Error & { category?: string }).category = (
+      data as { category?: string }
+    ).category;
+    (err as Error & { cachedFailure?: boolean }).cachedFailure = (
+      data as { cachedFailure?: boolean }
+    ).cachedFailure;
     throw err;
   }
   return data as Article;

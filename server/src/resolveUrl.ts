@@ -50,6 +50,10 @@ export type UrlFailureCode =
 | "http-error"
 | "timeout"
 | "blocked"
+| "rate-limited"
+| "not-found"
+| "server-error"
+| "network"
 | "title-mismatch"
 | "no-content"
 | "js-required"
@@ -85,6 +89,8 @@ status: "failed";
 url: string;
 failureCode: UrlFailureCode;
 failureReason: string;
+/** 原文站 HTTP 状态（403/404/5xx 等，分类与 TTL 分级用） */
+httpStatus?: number;
 /** 原始 Google News 中转链接（经签名解析进入时才有） */
 googleNewsUrl?: string;
 /** 解析出的真实 URL（解析成功但正文抓取/校验失败时才有） */
@@ -97,10 +103,12 @@ urlResolveError?: string;
 export class UrlResolveError extends Error {
 code: UrlFailureCode;
 status: number;
-constructor(code: UrlFailureCode, status: number, message: string) {
+httpStatus?: number;
+constructor(code: UrlFailureCode, status: number, message: string, httpStatus?: number) {
 super(message);
 this.code = code;
 this.status = status;
+this.httpStatus = httpStatus;
 }
 }
 
@@ -337,13 +345,31 @@ throw new UrlResolveError(
 "blocked",
 502,
 `原文站拒绝访问（HTTP ${res.status}，可能需 JS 验证或有反爬）`,
+res.status,
 );
 }
 if (res.status === 429) {
 throw new UrlResolveError(
-"blocked",
+"rate-limited",
 502,
 "原文站限流（HTTP 429），稍后重试",
+429,
+);
+}
+if (res.status === 404 || res.status === 410) {
+throw new UrlResolveError(
+"not-found",
+502,
+`原文不存在（HTTP ${res.status}，可能已被删除或链接失效）`,
+res.status,
+);
+}
+if (res.status >= 500) {
+throw new UrlResolveError(
+"server-error",
+502,
+`原文站服务器错误（HTTP ${res.status}），稍后重试`,
+res.status,
 );
 }
 if (!res.ok) {
@@ -351,6 +377,7 @@ throw new UrlResolveError(
 "http-error",
 502,
 `原文站返回 HTTP ${res.status}`,
+res.status,
 );
 }
 const contentType = res.headers.get("content-type");
@@ -400,9 +427,9 @@ throw new UrlResolveError(
 );
 }
 throw new UrlResolveError(
-"http-error",
+"network",
 502,
-`抓取原文失败（${(err as Error).message}）`,
+`抓取原文失败（网络错误：${(err as Error).message}）`,
 );
 } finally {
 clearTimeout(timer);
@@ -433,7 +460,7 @@ try {
 u = validateArticleUrl(rawUrl);
 } catch (err) {
 if (err instanceof UrlResolveError) {
-return { status: "failed", url: rawUrl?? "", failureCode: err.code, failureReason: err.message};
+return { status: "failed", url: rawUrl?? "", failureCode: err.code, failureReason: err.message, httpStatus: err.httpStatus};
 }
 throw err;
 }
@@ -513,12 +540,21 @@ console.warn(`[resolve] 代理不可用（${err.message}），回退直连`);
 ({ html, finalUrl, contentType, truncated, bodyBytes} = await fetchDirect(target));
 } else {
 const msg = (err as Error).message;
-const blocked = /HTTP 40[13]|HTTP 429/.test(msg);
+const httpStatus = Number(msg.match(/HTTP (\d{3})/)?.[1]) || undefined;
+const failureCode: UrlFailureCode =
+httpStatus === 401 || httpStatus === 403 ? "blocked"
+: httpStatus === 429 ? "rate-limited"
+: httpStatus === 404 || httpStatus === 410 ? "not-found"
+: httpStatus !== undefined && httpStatus >= 500 ? "server-error"
+: /timeout|timed out|超时/i.test(msg) ? "timeout"
+: "network";
 return {
 status: "failed",
 url: target,
-failureCode: blocked ? "blocked" : "http-error",
-failureReason: blocked
+failureCode,
+httpStatus,
+failureReason:
+failureCode === "blocked"
 ? `原文站拒绝访问（${msg}，可能需 JS 验证或有反爬）`
 : `抓取原文失败（${msg}）`,
 };
@@ -529,9 +565,9 @@ failureReason: blocked
 }
 } catch (err) {
 if (err instanceof UrlResolveError) {
-return { status: "failed", url: target, failureCode: err.code, failureReason: err.message};
+return { status: "failed", url: target, failureCode: err.code, failureReason: err.message, httpStatus: err.httpStatus};
 }
-return { status: "failed", url: target, failureCode: "http-error", failureReason: `抓取原文失败（${(err as Error).message}）`};
+return { status: "failed", url: target, failureCode: "network", failureReason: `抓取原文失败（网络错误：${(err as Error).message}）`};
 } finally {
 release();
 }

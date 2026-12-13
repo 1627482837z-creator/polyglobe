@@ -579,3 +579,10 @@ html[data-theme="dark"] .badge-readable {
   margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--glass-border);
   font-size: 12.5px; line-height: 1.5; color: var(--muted);
 }
+/* 已验证失败徽章（修复 B）：失败回写后显示类别+HTTP 状态，不再标已解析 */
+.badge-failed {
+  font-size: 10px; font-weight: 700; color: #b42318; background: rgba(240, 68, 56, 0.12);
+  border: 1px solid rgba(240, 68, 56, 0.4); border-radius: 999px; padding: 1px 6px;
+  white-space: nowrap;
+}
+html[data-theme="dark"] .badge-failed { color: #fda29b; background: rgba(240, 68, 56, 0.2); }

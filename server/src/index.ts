@@ -158,17 +158,29 @@ const server = Bun.serve({
       }
       if (pathname === "/api/article" && req.method === "GET") {
         try {
-          const data = await fetchArticle(url.searchParams.get("url"), {
-            title: url.searchParams.get("title") ?? undefined,
-            source: url.searchParams.get("source") ?? undefined,
-          });
+          const data = await fetchArticle(
+            url.searchParams.get("url"),
+            {
+              title: url.searchParams.get("title") ?? undefined,
+              source: url.searchParams.get("source") ?? undefined,
+            },
+            // force=1：用户点重试，绕过负缓存强制重新抓取
+            { force: url.searchParams.get("force") === "1" },
+          );
           recordArticleOutcome(url.searchParams.get("source") ?? undefined, true);
           return json(data);
         } catch (err) {
           recordArticleOutcome(url.searchParams.get("source") ?? undefined, false);
           if (err instanceof ArticleError) {
             return json(
-              { error: err.message, code: err.code ?? null },
+              {
+                error: err.message,
+                code: err.code ?? null,
+                category: err.category ?? null,
+                httpStatus: err.httpStatus ?? null,
+                cachedFailure: err.cachedFailure ?? false,
+                verdictExpiresAt: err.verdictExpiresAt ?? null,
+              },
               err.status,
             );
           }

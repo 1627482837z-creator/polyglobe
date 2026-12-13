@@ -83,6 +83,18 @@ export const viewEvents = sqliteTable("view_events", {
   createdAt: integer("created_at").notNull(),
 });
 
+/** 正文抓取判定（2026-12-13 修复 B）：失败回写 + 负缓存，独立于快照。 */
+export const articleVerdicts = sqliteTable("article_verdicts", {
+  urlKey: text("url_key").primaryKey(),
+  canonicalUrl: text("canonical_url"),
+  verdict: text("verdict").notNull(),
+  category: text("category"),
+  httpStatus: integer("http_status"),
+  reason: text("reason"),
+  checkedAt: integer("checked_at").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+});
+
 /** 正文翻译缓存，(article_key, lang) 复合主键；translated_json 为译文段落 JSON 数组。 */
 export const articleTranslations = sqliteTable(
   "article_translations",
@@ -130,4 +142,11 @@ export type NewsItem = {
   /** 每篇文章独立的阅读状态（与 readable 同义的显式字段） */
   readerStatus?: "readable" | "google-news-unresolvable" | "unknown";
   articleReadable?: boolean;
+  /** 正文抓取判定叠加（2026-12-13 修复 B）：已验证可读/已验证失败；无此字段=待验证 */
+  articleVerdict?: "verified-readable" | "verified-failed";
+  articleFailureCategory?: string;
+  articleFailureLabel?: string;
+  articleHttpStatus?: number;
+  articleCheckedAt?: string;
+  articleVerdictExpiresAt?: string;
 };

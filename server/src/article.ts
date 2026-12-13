@@ -29,6 +29,13 @@ import {
   type UrlFailureCode,
 } from "./resolveUrl";
 import { urlResolutions } from "./schema";
+import {
+  classifyArticleFailure,
+  FAILURE_CATEGORY_LABELS,
+  getFreshVerdict,
+  recordVerdict,
+  type ArticleFailureCategory,
+} from "./articleVerdicts";
 
 export type ArticleResult = {
   url: string;
@@ -51,10 +58,25 @@ export type ArticleResult = {
 export class ArticleError extends Error {
   status: number;
   code?: UrlFailureCode;
-  constructor(status: number, message: string, code?: UrlFailureCode) {
+  /** 错误类别（403/404/超时/5xx 分级，见 articleVerdicts.ts） */
+  category?: ArticleFailureCategory;
+  httpStatus?: number;
+  /** 命中负缓存：有效期内未再请求原文站 */
+  cachedFailure?: boolean;
+  verdictExpiresAt?: string;
+  constructor(
+    status: number,
+    message: string,
+    code?: UrlFailureCode,
+    extra?: { httpStatus?: number; cachedFailure?: boolean; verdictExpiresAt?: string },
+  ) {
     super(message);
     this.status = status;
     this.code = code;
+    this.httpStatus = extra?.httpStatus;
+    this.category = classifyArticleFailure(code, extra?.httpStatus);
+    this.cachedFailure = extra?.cachedFailure;
+    this.verdictExpiresAt = extra?.verdictExpiresAt;
   }
 }
 
@@ -70,6 +92,10 @@ export const FAILURE_LABELS: Record<UrlFailureCode, string> = {
   "http-error": "原文站返回错误",
   timeout: "抓取超时",
   blocked: "原文站拒绝访问",
+  "rate-limited": "原文站限流",
+  "not-found": "原文不存在",
+  "server-error": "原文站服务器错误",
+  network: "网络错误",
   "title-mismatch": "标题不一致",
   "no-content": "未提取到正文",
   "js-required": "页面依赖 JavaScript",
@@ -537,11 +563,46 @@ export function truncatedContentIsReadable(paragraphs: string[]): boolean {
 export async function fetchArticle(
   rawUrl: string | null,
   expected?: { title?: string; source?: string },
+  opts?: { force?: boolean },
 ): Promise<ArticleResult> {
   const u = validateArticleUrl(rawUrl);
   const key = normalizeUrl(u.toString());
   const cached = getCached(key);
   if (cached) return cached;
+  // 负缓存（修复 B）：失败判定有效期内直接返回缓存原因，不再请求
+  // 原文站；force=true（用户点重试）才绕过负缓存强制重新抓取。
+  if (!opts?.force) {
+    const verdict = await getFreshVerdict(key);
+    if (verdict?.verdict === "failed") {
+      const category = verdict.category ?? "http-error";
+      const expires = new Date(verdict.expiresAt).toISOString();
+      throw new ArticleError(
+        502,
+        `${verdict.reason ?? FAILURE_CATEGORY_LABELS[category]}（负缓存：${new Date(verdict.checkedAt).toLocaleString("zh-CN")} 已验证失败，有效期内未再请求原文站；点“重试”可强制重新抓取）`,
+        category as UrlFailureCode,
+        {
+          httpStatus: verdict.httpStatus ?? undefined,
+          cachedFailure: true,
+          verdictExpiresAt: expires,
+        },
+      );
+    }
+  }
+  const fail = async (
+    keys: string[],
+    code: UrlFailureCode | undefined,
+    httpStatus: number | undefined,
+    reason: string,
+    canonicalUrl?: string,
+  ) => {
+    await recordVerdict(keys, {
+      verdict: "failed",
+      category: classifyArticleFailure(code, httpStatus),
+      httpStatus,
+      reason,
+      canonicalUrl,
+    });
+  };
 
   const resolved = await resolveArticleUrl(rawUrl, expected);
   if (resolved.status === "failed") {
@@ -559,7 +620,17 @@ export async function fetchArticle(
     } else if (!resolved.googleNewsUrl) {
       await recordResolution(key, undefined, expected?.source, "failed", resolved.failureCode);
     }
-    throw new ArticleError(502, resolved.failureReason, resolved.failureCode);
+    // 失败回写：请求键 + canonical 键都记，列表叠加与负缓存都能命中
+    await fail(
+      [key, ...(resolved.canonicalUrl ? [normalizeUrl(resolved.canonicalUrl)] : [])],
+      resolved.failureCode,
+      resolved.httpStatus,
+      resolved.failureReason,
+      resolved.canonicalUrl,
+    );
+    throw new ArticleError(502, resolved.failureReason, resolved.failureCode, {
+      httpStatus: resolved.httpStatus,
+    });
   }
   // 解析记录键：Google News 条目记在真实 URL 名下，不覆盖 GN 缓存行
   const recordKey = resolved.googleNewsUrl
@@ -574,17 +645,16 @@ export async function fetchArticle(
   } catch (err) {
     if (err instanceof ArticleError) {
       await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", err.code);
+      await fail([key, recordKey], err.code, err.httpStatus, err.message, resolved.canonicalUrl);
       throw err;
     }
     throw err;
   }
   if (resolved.truncated && !truncatedContentIsReadable(content.paragraphs)) {
     await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", "no-content");
-    throw new ArticleError(
-      502,
-      "原文页面过大（超过 6MB），已读部分未提取到足够正文，请点“打开原文”在浏览器里看",
-      "no-content",
-    );
+    const msg = "原文页面过大（超过 6MB），已读部分未提取到足够正文，请点“打开原文”在浏览器里看";
+    await fail([key, recordKey], "no-content", undefined, msg, resolved.canonicalUrl);
+    throw new ArticleError(502, msg, "no-content");
   }
   if (
     expected?.title &&
@@ -592,11 +662,9 @@ export async function fetchArticle(
     !titlesMatch(expected.title, content.title)
   ) {
     await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", "title-mismatch");
-    throw new ArticleError(
-      502,
-      `最终页面标题与新闻标题不一致（页面标题：“${content.title.slice(0, 60)}”），为防止张冠李戴，不展示该文`,
-      "title-mismatch",
-    );
+    const msg = `最终页面标题与新闻标题不一致（页面标题：“${content.title.slice(0, 60)}”），为防止张冠李戴，不展示该文`;
+    await fail([key, recordKey], "title-mismatch", undefined, msg, resolved.canonicalUrl);
+    throw new ArticleError(502, msg, "title-mismatch");
   }
 
   const result: ArticleResult = {
@@ -620,6 +688,11 @@ export async function fetchArticle(
   // publishedAt 优先用页面提取的，缺失时不编造
   if (content.publishedAt) result.publishedAt = content.publishedAt;
   await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "resolved");
+  // 成功回写已验证，覆盖旧失败判定
+  await recordVerdict([key, recordKey], {
+    verdict: "ok",
+    canonicalUrl: resolved.canonicalUrl ?? finalUrl,
+  });
   setCached(key, result);
   return result;
 }

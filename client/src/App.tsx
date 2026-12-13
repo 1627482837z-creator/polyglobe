@@ -130,6 +130,10 @@ function failureLabel(code: string): string {
     "http-error": "原文站返回错误",
     timeout: "抓取超时",
     blocked: "原文站拒绝访问",
+    "rate-limited": "原文站限流",
+    "not-found": "原文不存在",
+    "server-error": "原文站服务器错误",
+    network: "网络错误",
     "title-mismatch": "标题不一致",
     "no-content": "未提取到正文",
     "js-required": "页面依赖 JavaScript",
@@ -371,7 +375,7 @@ export default function App() {
   // Google News 条目解析成功后带 canonicalUrl；解析失败没有真实 URL，
   // fetchArticle 直接本地失败并说明原因、不发请求。
   const openArticle = useCallback(
-    (item: NewsItem) => {
+    (item: NewsItem, opts?: { force?: boolean }) => {
       // 浏览上报粒度：点单篇标题/阅读时记一次（fire-and-forget，
       // 同一 URL 5 分钟内服务端只记一次）；只打开频道详情不记。
       const channelId =
@@ -379,18 +383,24 @@ export default function App() {
         "global";
       trackView(item, channelId);
       setReader({ item, status: "loading" });
-      fetchArticle(item)
-        .then((article) => setReader({ item, status: "ready", article }))
-        .catch((err: Error & { code?: string }) =>
+      fetchArticle(item, opts)
+        .then((article) => {
+          setReader({ item, status: "ready", article });
+          // 成功判定已回写，刷新列表徽章/计数
+          void queryClient.invalidateQueries({ queryKey: ["globe"] });
+        })
+        .catch((err: Error & { code?: string }) => {
           setReader({
             item,
             status: "error",
             error: err.message || "抓取原文失败",
             failureCode: err.code,
-          }),
-        );
+          });
+          // 失败判定已回写，刷新列表徽章/计数，不再显示过期成功状态
+          void queryClient.invalidateQueries({ queryKey: ["globe"] });
+        });
     },
-    [channels],
+    [channels, queryClient],
   );
 
   const closeReader = useCallback(() => setReader(null), []);
@@ -398,7 +408,8 @@ export default function App() {
     // 退出动画期间 reader 已置 null，用 ref 里留住的最后一次内容重试
     const r = reader ?? lastReaderRef.current;
     if (!r) return;
-    openArticle(r.item);
+    // 重试 = 强制重新抓取，绕过负缓存（负缓存期内普通点击不打原文站）
+    openArticle(r.item, { force: true });
   }, [reader, openArticle]);
 
   // ---------- 阅读弹窗正文翻译（2026-12-10 收窄新增） ----------
@@ -555,16 +566,26 @@ export default function App() {
   const detailItems = useMemo(() => {
     const items = renderDetailChannel?.items ?? [];
     if (detailSort === "rank") return [...items].sort((a, b) => a.rank - b.rank);
-    return [...items].sort((a, b) => {
-      const ra = a.readable ? 0 : 1;
-      const rb = b.readable ? 0 : 1;
-      return ra - rb || a.rank - b.rank;
-    });
+    const tier = (it: NewsItem) =>
+      it.articleVerdict === "verified-readable"
+        ? 0
+        : it.articleVerdict === "verified-failed"
+          ? 2
+          : it.readable
+            ? 1
+            : 2;
+    return [...items].sort((a, b) => tier(a) - tier(b) || a.rank - b.rank);
   }, [renderDetailChannel, detailSort]);
-  const detailReadableCount = useMemo(
-    () => (renderDetailChannel?.items ?? []).filter((it) => it.readable).length,
-    [renderDetailChannel],
-  );
+  const detailCounts = useMemo(() => {
+    const items = renderDetailChannel?.items ?? [];
+    return {
+      verified: items.filter((it) => it.articleVerdict === "verified-readable").length,
+      failed: items.filter((it) => it.articleVerdict === "verified-failed").length,
+      pending: items.filter(
+        (it) => it.readable && it.articleVerdict !== "verified-readable",
+      ).length,
+    };
+  }, [renderDetailChannel]);
   const globalChannel = channels.find((c) => c.id === "global");
 
   // ---------- 翻译（标题：只翻当前可见页面） ----------
@@ -1475,7 +1496,7 @@ export default function App() {
                 </h2>
                 <div className="detail-meta">
                   更新于 {fmtTime(renderDetailChannel.fetchedAt)} · {renderDetailChannel.en}
-                  {` · 已解析/直连 ${detailReadableCount} / 共 ${renderDetailChannel.items.length} 篇`}
+                  {` · 已验证可读 ${detailCounts.verified} · 待验证 ${detailCounts.pending} · 已验证失败 ${detailCounts.failed} / 共 ${renderDetailChannel.items.length} 篇`}
                   {targetLang !== "orig" && <> · {translateRateText}</>}
                 </div>
                 {renderDetailChannel.supplyLimited && (
@@ -1518,16 +1539,27 @@ export default function App() {
                     className="detail-link"
                     onClick={() => openArticle(it)}
                     title={
-                      it.readable
-                        ? "已拿到真实地址，点开在站内尝试阅读原文（原站可能反爬/付费墙）"
-                        : "这篇的真实地址解析失败，站内读不了正文，点开会明确说明原因"
+                      it.articleVerdict === "verified-failed"
+                        ? `已验证抓取失败：${it.articleFailureLabel ?? "抓取失败"}${it.articleHttpStatus ? `（HTTP ${it.articleHttpStatus}）` : ""}，负缓存有效期内点开不重复请求原文站，阅读弹窗里点重试可强制重新抓取`
+                        : it.articleVerdict === "verified-readable"
+                          ? "已验证可在站内读到正文"
+                          : it.readable
+                            ? "已拿到真实地址，正文尚未验证，点开在站内尝试阅读原文（原站可能反爬/付费墙）"
+                            : "这篇的真实地址解析失败，站内读不了正文，点开会明确说明原因"
                     }
                   >
                     <span className="detail-rank">{it.rank}</span>
                     {detailNewUrls.has(normalizeUrl(it.url)) && (
                       <span className="badge-item-new">新</span>
                     )}
-                    {it.readable ? (
+                    {it.articleVerdict === "verified-failed" ? (
+                      <span className="badge-failed">
+                        {it.articleFailureLabel ?? "抓取失败"}
+                        {it.articleHttpStatus ? ` ${it.articleHttpStatus}` : ""}
+                      </span>
+                    ) : it.articleVerdict === "verified-readable" ? (
+                      <span className="badge-readable">已验证可读</span>
+                    ) : it.readable ? (
                       <span className="badge-readable">{it.urlStatus === "direct" ? "直连" : "已解析"}</span>
                     ) : (
                       <span className="badge-external">外链</span>

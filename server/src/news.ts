@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CHANNELS, CHANNEL_MAP, type ChannelDef } from "./channels";
 import { db } from "./db";
+import { latestVerdictAt, overlayVerdicts } from "./articleVerdicts";
 import {
   MAX_PER_SOURCE,
   MAX_SUPPLEMENT_PER_CHANNEL,
@@ -119,15 +120,18 @@ export async function getGlobeData(since?: string): Promise<GlobeData> {
   const rows = await db.select().from(channelSnapshots);
   const byId = new Map(rows.map((r) => [r.channelId, r]));
   const maxFetched = rows.reduce((m, r) => Math.max(m, r.fetchedAt), 0);
-  const version = versionFrom(maxFetched || Date.now());
+  // 版本号含最新判定时间：正文抓取回写判定后，since 轮询也能拿到降级后的列表
+  const version = versionFrom(Math.max(maxFetched, await latestVerdictAt()) || Date.now());
   if (since && since === version) {
     return { unchanged: true, version };
   }
-  const channels: ChannelPayload[] = CHANNELS.map((ch) => {
+  const channels: ChannelPayload[] = await Promise.all(CHANNELS.map(async (ch) => {
     const row = byId.get(ch.id);
-    const items: NewsItem[] = row
-      ? (JSON.parse(row.itemsJson) as NewsItem[])
-      : [];
+    // 判定叠加（修复 B）：快照条目叠加独立存储的抓取判定，
+    // 已验证失败降级、已验证可读标记，刷新覆盖条目不丢判定。
+    const items: NewsItem[] = await overlayVerdicts(
+      row ? (JSON.parse(row.itemsJson) as NewsItem[]) : [],
+    );
     // NEW 只给全球新闻：非 global 频道即使库里还存着旧 newUrls，也一律返回空
     const newUrls = ch.id === NEW_ONLY_CHANNEL_ID && row ? parseNewUrls(row.newUrlsJson) : [];
     return {
@@ -146,7 +150,7 @@ export async function getGlobeData(since?: string): Promise<GlobeData> {
       ...(ch.supplyLimited ? { supplyLimited: ch.supplyLimited } : {}),
       items,
     };
-  });
+  }));
   return {
     unchanged: false,
     version,
