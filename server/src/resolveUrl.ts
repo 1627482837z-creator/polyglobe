@@ -449,7 +449,7 @@ status: "failed",
 url: target,
 failureCode: "google-news",
 failureReason:
-`Google News 中转链接解析失败（${gn.error}），请点“打开原文”在浏览器里看，或看本频道带“可读”标记的文章`,
+`Google News 中转链接解析失败（${gn.error}），请点“打开原文”在浏览器里看，或看本频道带“已解析/直连”标记的文章`,
 googleNewsUrl: target,
 urlResolveStatus: "failed",
 urlResolveError: gn.error,

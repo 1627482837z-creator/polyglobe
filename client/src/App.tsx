@@ -549,9 +549,9 @@ export default function App() {
   const renderDetailChannel = detailChannel ?? lastDetailChannelRef.current;
   const renderReader = reader ?? lastReaderRef.current;
   const [detailSort, setDetailSort] = useState<"readable" | "rank">("readable");
-  // 详情卡排序（紧急修复）：可读文章默认排在前面——Google News 条目占
+  // 详情卡排序（紧急修复）：已解析/直连文章默认排在前面——Google News 条目占
   // 绝大多数且读不了正文，按原 rank 排用户点到的前 10 条全是失败态；
-  // 可读优先让能读的文章先被看到，rank 顺序可用切换恢复。
+  // 已解析优先让拿到真实地址的文章先被看到（正文能否抓到取决于原站，未验证不承诺可读），rank 顺序可用切换恢复。
   const detailItems = useMemo(() => {
     const items = renderDetailChannel?.items ?? [];
     if (detailSort === "rank") return [...items].sort((a, b) => a.rank - b.rank);
@@ -1475,7 +1475,7 @@ export default function App() {
                 </h2>
                 <div className="detail-meta">
                   更新于 {fmtTime(renderDetailChannel.fetchedAt)} · {renderDetailChannel.en}
-                  {` · 可读 ${detailReadableCount} / 共 ${renderDetailChannel.items.length} 篇`}
+                  {` · 已解析/直连 ${detailReadableCount} / 共 ${renderDetailChannel.items.length} 篇`}
                   {targetLang !== "orig" && <> · {translateRateText}</>}
                 </div>
                 {renderDetailChannel.supplyLimited && (
@@ -1490,7 +1490,7 @@ export default function App() {
                     onClick={() => setDetailSort("readable")}
                     aria-pressed={detailSort === "readable"}
                   >
-                    可读优先
+                    已解析优先
                   </button>
                   <button
                     type="button"
@@ -1519,7 +1519,7 @@ export default function App() {
                     onClick={() => openArticle(it)}
                     title={
                       it.readable
-                        ? "在站内阅读原文（服务端抓取，不用代理）"
+                        ? "已拿到真实地址，点开在站内尝试阅读原文（原站可能反爬/付费墙）"
                         : "这篇的真实地址解析失败，站内读不了正文，点开会明确说明原因"
                     }
                   >
@@ -1528,7 +1528,7 @@ export default function App() {
                       <span className="badge-item-new">新</span>
                     )}
                     {it.readable ? (
-                      <span className="badge-readable">可读</span>
+                      <span className="badge-readable">{it.urlStatus === "direct" ? "直连" : "已解析"}</span>
                     ) : (
                       <span className="badge-external">外链</span>
                     )}
@@ -1692,7 +1692,7 @@ export default function App() {
                   </p>
                   <p>
                     {renderReader.failureCode === "google-news"
-                      ? "这篇来自 Google News 中转链接，真实地址解析失败。同一频道里带“可读”标记的文章可以直接在站内读，也可以点“打开原文”在浏览器里看。"
+                      ? "这篇来自 Google News 中转链接，真实地址解析失败。同一频道里带“已解析/直连”标记的文章已拿到真实地址，可点开尝试站内读，也可以点“打开原文”在浏览器里看。"
                       : "这篇可能有付费墙、反爬或需要 JS 渲染，服务端提炼不到正文，不编造内容。"}
                   </p>
                   <div className="reader-actions">
