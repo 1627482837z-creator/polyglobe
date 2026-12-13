@@ -847,6 +847,17 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         history: [] as { tier: QualityTier; fps60: number; at: number }[],
       },
       cloud,
+      // 地球视觉升级阶段1：Performance Debug（?perf=1 才启用，生产默认关）
+      perfDebug: {
+        enabled: typeof window !== "undefined" && new URLSearchParams(window.location.search).has("perf"),
+        manualTier: null as QualityTier | null,
+        samples: [] as number[],
+        renderFrames: 0,
+        action: null as { type: string; until: number } | null,
+        records: [] as Record<string, unknown>[],
+        panel: null as HTMLDivElement | null,
+        timer: 0,
+      },
       hoverSlow: false,
       selMarker: null as THREE.Sprite | null,
       dimStars,
@@ -860,6 +871,79 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     // 生产构建中 import.meta.env.DEV 为 false，分支会被 Vite 消除，不进线上包。
     if (import.meta.env.DEV) {
       (window as unknown as { __POLYGLOBE_GLOBE__?: unknown }).__POLYGLOBE_GLOBE__ = st;
+    }
+
+
+    // Performance Debug 面板：仅 ?perf=1 启用，生产默认关闭。
+    // 指标口径：FPS/帧时间来自 rAF 间隔真实采样；纹理内存为已加载纹理
+    // 宽×高×4×1.33(mipmap) 估算；CPU/GPU 占用浏览器无标准 API，标不可测，
+    // JS heap（Chrome performance.memory）仅作替代参考。
+    if (st.perfDebug.enabled) {
+      const pd = st.perfDebug;
+      const panel = document.createElement("div");
+      panel.style.cssText = "position:fixed;left:8px;bottom:8px;z-index:9999;background:rgba(2,6,23,.88);color:#e2e8f0;font:12px/1.5 monospace;padding:10px;border-radius:8px;max-width:92vw";
+      panel.innerHTML = `<b>POLYGLOBE Perf Debug</b> <span data-k="stats"></span><br/>
+        档位 <button data-tier="high">高</button><button data-tier="balanced">中</button><button data-tier="low">低</button><button data-tier="auto">自动</button><br/>
+        场景记录5s <button data-act="idle">空闲</button><button data-act="rotate">旋转</button><button data-act="zoom">缩放</button><button data-act="focus">聚焦</button>
+        <button data-k="export">导出JSON</button><div data-k="records"></div>
+        <div>CPU/GPU占用: 不可测(无浏览器API) · JS heap见导出</div>`;
+      document.body.appendChild(panel);
+      pd.panel = panel;
+      const statsEl = panel.querySelector('[data-k="stats"]') as HTMLElement;
+      const recEl = panel.querySelector('[data-k="records"]') as HTMLElement;
+      const texMemMB = () => {
+        let bytes = 0; const seen = new Set<unknown>();
+        st.scene.traverse((o) => {
+          const m = (o as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+          const mats = Array.isArray(m) ? m : m ? [m] : [];
+          for (const mat of mats) for (const v of Object.values(mat as unknown as Record<string, unknown>)) {
+            const img = (v as THREE.Texture)?.image as { width?: number; height?: number } | undefined;
+            if (img?.width && img?.height && !seen.has(v)) { seen.add(v); bytes += img.width * img.height * 4 * 1.33; }
+          }
+        });
+        return Math.round((bytes / 1048576) * 10) / 10;
+      };
+      const compute = (arr: number[]) => {
+        if (!arr.length) return { fps: 0, avgMs: 0, p95Ms: 0, frames: 0 };
+        const sorted = [...arr].sort((a, b) => a - b);
+        const avg = arr.reduce((a, b) => a + b, 0) / arr.length;
+        return { fps: Math.round((1000 / avg) * 10) / 10, avgMs: Math.round(avg * 100) / 100,
+          p95Ms: Math.round(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] * 100) / 100, frames: arr.length };
+      };
+      panel.querySelectorAll("[data-tier]").forEach((b) => b.addEventListener("click", () => {
+        const t = (b as HTMLElement).dataset.tier!;
+        pd.manualTier = t === "auto" ? null : (t as QualityTier);
+        if (pd.manualTier) applyTier(pd.manualTier, 0, performance.now());
+      }));
+      panel.querySelectorAll("[data-act]").forEach((b) => b.addEventListener("click", () => {
+        const type = (b as HTMLElement).dataset.act!;
+        pd.samples = []; pd.renderFrames = 0;
+        if (type === "focus") {
+          st.focusAnim = { startX: st.group.rotation.x, startY: st.group.rotation.y,
+            targetX: 0.5, targetY: st.group.rotation.y + 2.2, startTime: performance.now(), duration: 1200 };
+        }
+        pd.action = { type, until: performance.now() + 5000 };
+        window.setTimeout(() => {
+          const rec = { tier: st.quality.tier, manual: !!pd.manualTier, scenario: type,
+            ...compute(pd.samples), renderFrames: pd.renderFrames, texMemMB: texMemMB(),
+            dpr: st.renderer.getPixelRatio(), size: [mount.clientWidth, mount.clientHeight],
+            deviceDpr: window.devicePixelRatio, ua: navigator.userAgent,
+            jsHeapMB: (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory
+              ? Math.round((performance as unknown as { memory: { usedJSHeapSize: number } }).memory.usedJSHeapSize / 1048576) : null,
+            cpuGpu: "不可测", at: new Date().toISOString() };
+          pd.records.push(rec);
+          recEl.textContent = pd.records.map((r) => `${r.tier}/${r.scenario} ${r.fps}fps avg${r.avgMs}ms p95 ${r.p95Ms}ms`).join(" | ");
+        }, 5100);
+      }));
+      panel.querySelector('[data-k="export"]')!.addEventListener("click", () => {
+        const blob = new Blob([JSON.stringify(pd.records, null, 2)], { type: "application/json" });
+        const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
+        a.download = "polyglobe-perf.json"; a.click();
+      });
+      pd.timer = window.setInterval(() => {
+        const c = compute(pd.samples.slice(-300));
+        statsEl.textContent = `${st.quality.tier}${pd.manualTier ? "(手动)" : ""} ${c.fps}fps avg${c.avgMs}ms p95 ${c.p95Ms}ms 纹理~${texMemMB()}MB DPR${st.renderer.getPixelRatio()}`;
+      }, 500);
     }
 
     // ---- 减速模式跟随系统变化（2.0 第四阶段，I8）----
@@ -1264,6 +1348,20 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       // 用当时已采到的样本（不足 60 帧时按已有样本算），不等待采满 60 帧。
       // 采样的是 rAF 节奏（静态时循环空转也计入，不只渲染帧），故静态高帧率
       // 不会误降档；循环停止时不采样，恢复时窗口与缓冲都重置（见 startLoop）。
+      if (st.perfDebug.enabled) {
+        const pd = st.perfDebug;
+        const fdt2 = now - (pd as unknown as { lastNow?: number }).lastNow!;
+        if ((pd as unknown as { lastNow?: number }).lastNow && fdt2 > 0 && fdt2 <= 1000) {
+          pd.samples.push(fdt2);
+          if (pd.samples.length > 1200) pd.samples.shift();
+        }
+        (pd as unknown as { lastNow?: number }).lastNow = now;
+        if (pd.action && now < pd.action.until) {
+          if (pd.action.type === "rotate") { st.group.rotation.y += dt * 0.5; st.dirty = true; }
+          if (pd.action.type === "zoom") { st.targetDist = 6 + 2.2 * Math.sin(now / 700); st.dirty = true; }
+          if (pd.action.type === "idle") { st.holdUntil = now + 1000; }
+        } else if (pd.action) pd.action = null;
+      }
       {
         const perf = st.perf;
         perf.frames += 1;
@@ -1280,7 +1378,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
             for (let i = 0; i < q.count; i++) sum += q.times[i];
             fps60 = 1000 / (sum / q.count);
           }
-          evaluateTier(fps60, now);
+          if (!st.perfDebug.manualTier) evaluateTier(fps60, now);
         }
       }
       // 详情卡刚关闭：保持 8 秒不动再恢复（2.0 第四阶段，I4：旧值 20 秒）
@@ -1408,6 +1506,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
           st.selMarker.scale.set(bs, bs, 1);
         }
         st.renderer.render(st.scene, st.camera);
+        if (st.perfDebug.enabled) st.perfDebug.renderFrames += 1;
         st.dirty = false;
       }
     };
@@ -1551,6 +1650,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       cancelAnimationFrame(st.raf);
       // 2.0 第二阶段：断开可见性监听（否则卸载后回调仍会调 startLoop）
       io.disconnect();
+      if (st.perfDebug.panel) { window.clearInterval(st.perfDebug.timer); st.perfDebug.panel.remove(); }
       document.removeEventListener("visibilitychange", onVisibilityChange);
       // 2.0 第四阶段：解绑减速模式 change 监听
       rmMq.removeEventListener("change", onReducedMotionChange);
