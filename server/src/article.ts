@@ -578,7 +578,7 @@ export async function fetchArticle(
       const expires = new Date(verdict.expiresAt).toISOString();
       throw new ArticleError(
         502,
-        `${verdict.reason ?? FAILURE_CATEGORY_LABELS[category]}（负缓存：${new Date(verdict.checkedAt).toLocaleString("zh-CN")} 已验证失败，有效期内未再请求原文站；点“重试”可强制重新抓取）`,
+        `${verdict.reason ?? FAILURE_CATEGORY_LABELS[category]}（负缓存：${new Date(verdict.checkedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })} 已验证失败，有效期内未再请求原文站；点“重试”可强制重新抓取）`,
         category as UrlFailureCode,
         {
           httpStatus: verdict.httpStatus ?? undefined,
