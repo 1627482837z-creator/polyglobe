@@ -1,3 +1,10 @@
+export type ReaderState =
+  | "verified-full"
+  | "summary-only"
+  | "verified-failed"
+  | "unverified"
+  | "unresolvable";
+
 export type NewsItem = {
   /** 稳定 id：归一化后的原文/跳转 URL */
   id?: string;
@@ -24,8 +31,10 @@ export type NewsItem = {
   urlStatus?: "direct" | "google-news-unresolvable" | "resolved" | "failed" | "title-matched";
   /** 是否可在站内读到正文（直连源为 true） */
   readable?: boolean;
-  /** 每篇文章独立的阅读状态（与 readable 同义的显式字段，供前端直接判断） */
-  readerStatus?: "readable" | "google-news-unresolvable" | "unknown";
+  /** 五态阅读状态（阶段1.3第一批唯一口径，服务端单一派生函数写入） */
+  readerState?: ReaderState;
+  /** 兼容字段，与 readerState 同值 */
+  readerStatus?: ReaderState | "readable" | "google-news-unresolvable" | "unknown";
   articleReadable?: boolean;
   /** 正文抓取判定（修复 B）：已验证可读/已验证失败；无此字段=待验证 */
   articleVerdict?: "verified-readable" | "verified-failed";
@@ -355,23 +364,33 @@ export function readUrlForItem(item: {
   return null;
 }
 
-/** 每篇文章独立的阅读状态：readable=可站内读；google-news=无真实 URL；unknown=其他 */
-export function getReaderStatus(item: {
+/**
+ * 五态阅读状态（阶段1.3第一批唯一口径）：优先读服务端派生的
+ * readerState；旧载荷无此字段时按 articleVerdict/readable 回退派生，
+ * 规则与服务端 deriveReaderState 一致。徽章与计数只用本函数，
+ * 禁止再按 readable/articleVerdict 各自手写判断。
+ */
+export function getReaderState(item: {
   url: string;
   originalUrl?: string;
   canonicalUrl?: string;
   readable?: boolean;
-  urlSource?: string;
-  readerStatus?: "readable" | "google-news-unresolvable" | "unknown";
-}): "readable" | "google-news-unresolvable" | "unknown" {
-  if (item.readerStatus) return item.readerStatus;
-  if (readUrlForItem(item)) return "readable";
+  urlStatus?: string;
+  readerState?: ReaderState;
+  articleVerdict?: "verified-readable" | "verified-failed";
+}): ReaderState {
+  if (item.readerState) return item.readerState;
+  if (item.articleVerdict === "verified-readable") return "verified-full";
+  if (item.articleVerdict === "verified-failed") return "verified-failed";
   if (
-    item.urlSource === "google-news" ||
-    item.url.includes("news.google.com")
+    item.readable ||
+    readUrlForItem(item) ||
+    item.urlStatus === "direct" ||
+    item.urlStatus === "resolved" ||
+    item.urlStatus === "title-matched"
   )
-    return "google-news-unresolvable";
-  return "unknown";
+    return "unverified";
+  return "unresolvable";
 }
 
 export async function fetchIssPosition(): Promise<IssPosition> {

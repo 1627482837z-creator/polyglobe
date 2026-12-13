@@ -118,6 +118,17 @@ export const articleTranslations = sqliteTable(
   (t) => [primaryKey({ columns: [t.articleKey, t.lang] })],
 );
 
+/** 五态阅读状态（阶段1.3第一批，唯一口径）：
+ * verified-full 已验证全文 / summary-only 仅有合格摘要（永不计全文）/
+ * verified-failed 已验证失败且无合格摘要 / unverified 有真实地址未验证 /
+ * unresolvable 尚未取得真实原文地址。 */
+export type ReaderState =
+  | "verified-full"
+  | "summary-only"
+  | "verified-failed"
+  | "unverified"
+  | "unresolvable";
+
 export type NewsItem = {
   /** 稳定 id：归一化后的原文/跳转 URL */
   id?: string;
@@ -155,10 +166,15 @@ export type NewsItem = {
    * resolved=Google News 签名解析成功；failed=解析结果失败；
    * title-matched=Google News 条目靠标题匹配补上了直连源原文链接（可读，但不是原生直连条目） */
   urlStatus?: "direct" | "google-news-unresolvable" | "resolved" | "failed" | "title-matched";
-  /** 是否可在站内读到正文（直连源为 true） */
+  /** 派生输出（阶段1.3第一批）：已取得真实原文地址且未被判定失败；
+   * 不代表正文已验证可读，全文可读率只看 readerState=verified-full。 */
   readable?: boolean;
-  /** 每篇文章独立的阅读状态（与 readable 同义的显式字段） */
-  readerStatus?: "readable" | "google-news-unresolvable" | "unknown";
+  /** 五态阅读状态（阶段1.3第一批）：唯一口径，由 deriveReaderState 单一
+   * 派生函数在列表下发时写入；五态互斥、和=总数，摘要永不计全文。 */
+  readerState?: ReaderState;
+  /** 兼容字段：与 readerState 同值派生（旧值 readable/google-news-
+   * unresolvable/unknown 仅存在于采集层快照，下发时被派生覆盖）。 */
+  readerStatus?: ReaderState | "readable" | "google-news-unresolvable" | "unknown";
   articleReadable?: boolean;
   /** 正文抓取判定叠加（2026-12-13 修复 B）：已验证可读/已验证失败；无此字段=待验证 */
   articleVerdict?: "verified-readable" | "verified-failed";

@@ -22,7 +22,8 @@
 import { eq, inArray, lt, max } from "drizzle-orm";
 import { db } from "./db";
 import { normalizeUrl } from "./rss";
-import { articleVerdicts, type NewsItem } from "./schema";
+import { articleVerdicts, type NewsItem, type ReaderState } from "./schema";
+export type { ReaderState };
 
 export type ArticleFailureCategory =
   | "blocked"
@@ -114,6 +115,10 @@ export type ArticleVerdict = {
   reason: string | null;
   checkedAt: number;
   expiresAt: number;
+  /** 全文失败但有合格摘要（非标题回声、标题/来源核对通过）时为 true。
+   * 阶段1.3第一批只立契约：判定表尚无此列，恒 undefined，summary-only
+   * 实际计数为 0；第三批摘要治理才回写，届时才可能出现该态。 */
+  summaryQualified?: boolean;
 };
 
 /** 判定是否仍在有效期内（纯函数）。 */
@@ -204,20 +209,55 @@ export function verdictKeysForItem(item: NewsItem): string[] {
 }
 
 /**
- * 把判定叠加到条目（纯函数，供测试）：
- * - 已验证失败：readable/articleReadable 降为 false，带类别与 HTTP 状态，
- *   前端徽章显示失败原因，计数不计入已解析成功数。
- * - 已验证可读：readable=true 并标记 verified。
- * - 无判定/已过期：原样（待验证）。
+ * 单一派生函数（阶段1.3第一批）：五态阅读状态的唯一真相。
+ * 只修正系统如何表达判断，不改变判定合格标准（阈值冻结）。
+ * - 有效判定 ok -> verified-full
+ * - 有效判定 failed 且有合格摘要 -> summary-only（永不计全文）
+ * - 有效判定 failed 且无合格摘要 -> verified-failed
+ * - 无判定/判定过期 + 已取得真实原文地址 -> unverified
+ * - 无判定/判定过期 + 无真实地址 -> unresolvable
+ * 五态互斥，每条恰落一态，计数和恒等于总数。
+ */
+export function deriveReaderState(
+  item: Pick<NewsItem, "readable" | "canonicalUrl" | "originalUrl" | "urlStatus">,
+  v: ArticleVerdict | null,
+  now = Date.now(),
+): ReaderState {
+  if (v && verdictIsFresh(v, now)) {
+    if (v.verdict === "ok") return "verified-full";
+    return v.summaryQualified ? "summary-only" : "verified-failed";
+  }
+  const hasRealUrl = Boolean(
+    item.readable ||
+      item.canonicalUrl ||
+      item.originalUrl ||
+      item.urlStatus === "direct" ||
+      item.urlStatus === "resolved" ||
+      item.urlStatus === "title-matched",
+  );
+  return hasRealUrl ? "unverified" : "unresolvable";
+}
+
+/**
+ * 把判定叠加到条目（纯函数，供测试）：readerState/readerStatus 一律由
+ * deriveReaderState 派生写入（含无判定条目），禁止多处手写状态；
+ * readable/articleReadable 同为派生输出（有真实地址且未判定失败，
+ * 不代表正文已验证）。失败分支此前漏写 readerStatus（阶段1.3问题1），
+ * 现由派生统一覆盖，矛盾归零。
  */
 export function applyVerdictToItem(item: NewsItem, v: ArticleVerdict | null): NewsItem {
-  if (!v || !verdictIsFresh(v)) return item;
+  const state = deriveReaderState(item, v);
+  const base: NewsItem = {
+    ...item,
+    readerState: state,
+    readerStatus: state,
+    readable: state === "verified-full" || state === "unverified",
+    articleReadable: state === "verified-full" || state === "unverified",
+  };
+  if (!v || !verdictIsFresh(v)) return base;
   if (v.verdict === "ok") {
     return {
-      ...item,
-      readable: true,
-      articleReadable: true,
-      readerStatus: "readable",
+      ...base,
       articleVerdict: "verified-readable",
       articleCheckedAt: new Date(v.checkedAt).toISOString(),
       articleVerdictExpiresAt: new Date(v.expiresAt).toISOString(),
@@ -225,9 +265,7 @@ export function applyVerdictToItem(item: NewsItem, v: ArticleVerdict | null): Ne
   }
   const category = v.category ?? "http-error";
   return {
-    ...item,
-    readable: false,
-    articleReadable: false,
+    ...base,
     articleVerdict: "verified-failed",
     articleFailureCategory: category,
     articleFailureLabel: FAILURE_CATEGORY_LABELS[category],
@@ -249,33 +287,35 @@ export async function latestVerdictAt(): Promise<number> {
   }
 }
 
-/** 批量叠加：一次查全部条目的判定键，避免逐条查询。 */
+/** 批量叠加：一次查全部条目的判定键，避免逐条查询。
+ * 无论有无判定，每条都经 applyVerdictToItem 派生五态后下发，
+ * 保证 readerState 覆盖率 100%、五态和=总数。 */
 export async function overlayVerdicts(items: NewsItem[]): Promise<NewsItem[]> {
   if (items.length === 0) return items;
   const allKeys = [...new Set(items.flatMap(verdictKeysForItem))];
-  if (allKeys.length === 0) return items;
-  try {
-    const rows = await db
-      .select()
-      .from(articleVerdicts)
-      .where(inArray(articleVerdicts.urlKey, allKeys));
-    const byKey = new Map(
-      (rows as ArticleVerdict[])
-        .filter((r) => verdictIsFresh(r))
-        .map((r) => [r.urlKey, r]),
-    );
-    if (byKey.size === 0) return items;
-    return items.map((item) => {
-      for (const key of verdictKeysForItem(item)) {
-        const v = byKey.get(key);
-        if (v) return applyVerdictToItem(item, v);
-      }
-      return item;
-    });
-  } catch (err) {
-    console.warn("[verdict] 判定叠加失败（原样下发）:", (err as Error).message);
-    return items;
+  let byKey = new Map<string, ArticleVerdict>();
+  if (allKeys.length > 0) {
+    try {
+      const rows = await db
+        .select()
+        .from(articleVerdicts)
+        .where(inArray(articleVerdicts.urlKey, allKeys));
+      byKey = new Map(
+        (rows as ArticleVerdict[])
+          .filter((r) => verdictIsFresh(r))
+          .map((r) => [r.urlKey, r]),
+      );
+    } catch (err) {
+      console.warn("[verdict] 判定叠加失败（按无判定派生下发）:", (err as Error).message);
+    }
   }
+  return items.map((item) => {
+    for (const key of verdictKeysForItem(item)) {
+      const v = byKey.get(key);
+      if (v) return applyVerdictToItem(item, v);
+    }
+    return applyVerdictToItem(item, null);
+  });
 }
 
 /** 域名熔断（阶段3）：同域名近30分钟≥3次策略/超时/服务器失败，

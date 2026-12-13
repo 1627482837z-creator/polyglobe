@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   applyVerdictToItem,
+  deriveReaderState,
   classifyArticleFailure,
   VERDICT_TTL_MS,
   verdictIsFresh,
@@ -72,7 +73,9 @@ describe("分级 TTL", () => {
   test("过期判定恢复待验证", () => {
     const expired = verdict({ expiresAt: Date.now() - 1 });
     expect(verdictIsFresh(expired)).toBe(false);
-    expect(applyVerdictToItem(item, expired)).toEqual(item);
+    const out = applyVerdictToItem(item, expired);
+    expect(out.readerState).toBe("unverified");
+    expect(out.articleVerdict).toBeUndefined();
   });
 });
 
@@ -85,6 +88,9 @@ describe("失败回写叠加", () => {
     expect(out.articleFailureCategory).toBe("blocked");
     expect(out.articleFailureLabel).toBe("原文站拒绝访问");
     expect(out.articleHttpStatus).toBe(403);
+    // 阶段1.3问题1：失败分支 readerStatus 不再漏写，与五态一致
+    expect(out.readerState).toBe("verified-failed");
+    expect(out.readerStatus).toBe("verified-failed");
   });
   test("404/超时/5xx 文案各不相同", () => {
     const nf = applyVerdictToItem(item, verdict({ category: "not-found", httpStatus: 404 }));
@@ -101,9 +107,30 @@ describe("失败回写叠加", () => {
     );
     expect(out.readable).toBe(true);
     expect(out.articleVerdict).toBe("verified-readable");
+    expect(out.readerState).toBe("verified-full");
+    expect(out.readerStatus).toBe("verified-full");
   });
-  test("无判定原样（待验证）", () => {
-    expect(applyVerdictToItem(item, null)).toEqual(item);
+  test("无判定派生 unverified（有真实地址）", () => {
+    const out = applyVerdictToItem(item, null);
+    expect(out.readerState).toBe("unverified");
+    expect(out.readerStatus).toBe("unverified");
+    expect(out.articleVerdict).toBeUndefined();
+  });
+  test("无真实地址派生 unresolvable", () => {
+    const gn: NewsItem = {
+      rank: 1, title: "GN", url: "https://news.google.com/rss/articles/CBMiY",
+      source: "X", publishedAt: null, urlStatus: "google-news-unresolvable",
+      readable: false, articleReadable: false,
+    };
+    const out = applyVerdictToItem(gn, null);
+    expect(out.readerState).toBe("unresolvable");
+    expect(out.readable).toBe(false);
+  });
+  test("合格摘要派生 summary-only 且永不计全文", () => {
+    const out = applyVerdictToItem(item, verdict({ summaryQualified: true }));
+    expect(out.readerState).toBe("summary-only");
+    expect(out.readable).toBe(false);
+    expect(out.articleVerdict).toBe("verified-failed");
   });
 });
 
@@ -125,4 +152,31 @@ expect(domainCircuitDecision([v("apnews.com",1,"no-content"),v("apnews.com",1,"n
 test("熔断过期自动恢复", () => {
 expect(domainCircuitDecision([v("apnews.com",11),v("apnews.com",12),v("apnews.com",13)], "apnews.com", now).open).toBe(false);
 });
+});
+
+describe("deriveReaderState 五态互斥（阶段1.3第一批）", () => {
+  const gn: NewsItem = {
+    rank: 1, title: "GN", url: "https://news.google.com/rss/articles/CBMiZ",
+    source: "X", publishedAt: null, urlStatus: "google-news-unresolvable", readable: false,
+  };
+  test("判定×地址×摘要全组合恰落一态", () => {
+    const cases: [NewsItem, ArticleVerdict | null, string][] = [
+      [item, verdict({ verdict: "ok", category: null, httpStatus: null }), "verified-full"],
+      [item, verdict({ summaryQualified: true }), "summary-only"],
+      [item, verdict({}), "verified-failed"],
+      [item, null, "unverified"],
+      [item, verdict({ expiresAt: Date.now() - 1 }), "unverified"],
+      [gn, null, "unresolvable"],
+      [gn, verdict({ expiresAt: Date.now() - 1 }), "unresolvable"],
+      [{ ...gn, originalUrl: "https://example.com/a" }, null, "unverified"],
+    ];
+    for (const [it, v, want] of cases) expect(deriveReaderState(it, v)).toBe(want);
+    // 计数和=总数
+    const counts = new Map<string, number>();
+    for (const [it, v] of cases) {
+      const st = deriveReaderState(it, v);
+      counts.set(st, (counts.get(st) ?? 0) + 1);
+    }
+    expect([...counts.values()].reduce((a, b) => a + b, 0)).toBe(cases.length);
+  });
 });

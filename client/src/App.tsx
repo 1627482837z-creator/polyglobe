@@ -5,6 +5,7 @@ import {
   fetchGlobeData,
   fetchHotTopics,
   fetchIssPosition,
+  getReaderState,
   markChannelRead,
   normalizeUrl,
   refreshNews,
@@ -587,25 +588,31 @@ export default function App() {
   const detailItems = useMemo(() => {
     const items = renderDetailChannel?.items ?? [];
     if (detailSort === "rank") return [...items].sort((a, b) => a.rank - b.rank);
-    const tier = (it: NewsItem) =>
-      it.articleVerdict === "verified-readable"
-        ? 0
-        : it.articleVerdict === "verified-failed"
-          ? 2
-          : it.readable
-            ? 1
-            : 2;
+    const tier = (it: NewsItem) => {
+      const st = getReaderState(it);
+      return st === "verified-full" ? 0 : st === "unverified" ? 1 : 2;
+    };
     return [...items].sort((a, b) => tier(a) - tier(b) || a.rank - b.rank);
   }, [renderDetailChannel, detailSort]);
+  // 五态计数（阶段1.3第一批）：互斥、和=总数；摘要永不计入全文。
   const detailCounts = useMemo(() => {
     const items = renderDetailChannel?.items ?? [];
-    return {
-      verified: items.filter((it) => it.articleVerdict === "verified-readable").length,
-      failed: items.filter((it) => it.articleVerdict === "verified-failed").length,
-      pending: items.filter(
-        (it) => it.readable && it.articleVerdict !== "verified-readable",
-      ).length,
+    const counts = {
+      verifiedFull: 0,
+      summaryOnly: 0,
+      verifiedFailed: 0,
+      unverified: 0,
+      unresolvable: 0,
     };
+    for (const it of items) {
+      const st = getReaderState(it);
+      if (st === "verified-full") counts.verifiedFull++;
+      else if (st === "summary-only") counts.summaryOnly++;
+      else if (st === "verified-failed") counts.verifiedFailed++;
+      else if (st === "unverified") counts.unverified++;
+      else counts.unresolvable++;
+    }
+    return counts;
   }, [renderDetailChannel]);
   const globalChannel = channels.find((c) => c.id === "global");
 
@@ -1517,7 +1524,7 @@ export default function App() {
                 </h2>
                 <div className="detail-meta">
                   更新于 {fmtTime(renderDetailChannel.fetchedAt)} · {renderDetailChannel.en}
-                  {` · 已验证可读 ${detailCounts.verified} · 待验证 ${detailCounts.pending} · 已验证失败 ${detailCounts.failed} / 共 ${renderDetailChannel.items.length} 篇`}
+                  {` · 已验证全文 ${detailCounts.verifiedFull} · 仅摘要 ${detailCounts.summaryOnly} · 待验证 ${detailCounts.unverified} · 已验证失败 ${detailCounts.verifiedFailed} · 无法解析 ${detailCounts.unresolvable} / 共 ${renderDetailChannel.items.length} 篇`}
                   {targetLang !== "orig" && <> · {translateRateText}</>}
                 </div>
                 {renderDetailChannel.supplyLimited && (
@@ -1559,32 +1566,42 @@ export default function App() {
                     type="button"
                     className="detail-link"
                     onClick={() => openArticle(it)}
-                    title={
-                      it.articleVerdict === "verified-failed"
-                        ? `已验证抓取失败：${it.articleFailureLabel ?? "抓取失败"}${it.articleHttpStatus ? `（HTTP ${it.articleHttpStatus}）` : ""}，负缓存有效期内点开不重复请求原文站，阅读弹窗里点重试可强制重新抓取`
-                        : it.articleVerdict === "verified-readable"
-                          ? "已验证可在站内读到正文"
-                          : it.readable
-                            ? "已拿到真实地址，正文尚未验证，点开在站内尝试阅读原文（原站可能反爬/付费墙）"
-                            : "这篇的真实地址解析失败，站内读不了正文，点开会明确说明原因"
-                    }
+                    title={(() => {
+                      const st = getReaderState(it);
+                      if (st === "verified-failed")
+                        return `已验证抓取失败：${it.articleFailureLabel ?? "抓取失败"}${it.articleHttpStatus ? `（HTTP ${it.articleHttpStatus}）` : ""}，负缓存有效期内点开不重复请求原文站，阅读弹窗里点重试可强制重新抓取`;
+                      if (st === "verified-full") return "已验证可在站内读到全文";
+                      if (st === "summary-only") return "全文抓取失败，仅有合格摘要（非全文）";
+                      if (st === "unverified")
+                        return "已拿到真实地址，正文尚未验证，点开在站内尝试阅读原文（原站可能反爬/付费墙）";
+                      return "这篇的真实地址解析失败，站内读不了正文，点开会明确说明原因";
+                    })()}
                   >
                     <span className="detail-rank">{it.rank}</span>
                     {detailNewUrls.has(normalizeUrl(it.url)) && (
                       <span className="badge-item-new">新</span>
                     )}
-                    {it.articleVerdict === "verified-failed" ? (
-                      <span className="badge-failed">
-                        {it.articleFailureLabel ?? "抓取失败"}
-                        {it.articleHttpStatus ? ` ${it.articleHttpStatus}` : ""}
-                      </span>
-                    ) : it.articleVerdict === "verified-readable" ? (
-                      <span className="badge-readable">已验证可读</span>
-                    ) : it.readable ? (
-                      <span className="badge-readable">{it.urlStatus === "direct" ? "直连" : "已解析"}</span>
-                    ) : (
-                      <span className="badge-external">外链</span>
-                    )}
+                    {(() => {
+                      const st = getReaderState(it);
+                      if (st === "verified-failed")
+                        return (
+                          <span className="badge-failed">
+                            {it.articleFailureLabel ?? "抓取失败"}
+                            {it.articleHttpStatus ? ` ${it.articleHttpStatus}` : ""}
+                          </span>
+                        );
+                      if (st === "verified-full")
+                        return <span className="badge-readable">已验证全文</span>;
+                      if (st === "summary-only")
+                        return <span className="badge-external">仅摘要</span>;
+                      if (st === "unverified")
+                        return (
+                          <span className="badge-readable">
+                            {it.urlStatus === "direct" ? "直连" : "已解析"}
+                          </span>
+                        );
+                      return <span className="badge-external">外链</span>;
+                    })()}
                     <span className="detail-title">{renderTitle(it)}</span>
                     <span className="detail-source">
                       {it.source} · {fmtItemTime(it)}
