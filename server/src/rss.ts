@@ -1,6 +1,7 @@
 import type { ChannelDef } from "./channels";
 import type { NewsItem } from "./schema";
 import { decodeEntities } from "./decodeEntities";
+import { classifyPublishedTime } from "./publishedTime";
 import { readBodyCapped } from "./limits";
 import {
   ProxyTunnelError,
@@ -85,8 +86,11 @@ function pickTag(block: string, tag: string): string | null {
   return m ? decodeEntities(m[1]).trim() : null;
 }
 
-export function parseRssItems(xml: string): NewsItem[] {
-  return parseRss(xml);
+export function parseRssItems(
+  xml: string,
+  opts: { sourceId?: string; fetchedAtMs?: number } = {},
+): NewsItem[] {
+  return parseRss(xml, opts);
 }
 
 /**
@@ -120,6 +124,19 @@ export function parseArabicFeedDate(raw: string): number {
   );
 }
 
+/** Tuổi Trẻ pubDate 无时区本地串（M/D/YYYY h:mm:ss AM/PM，越南 +07）：
+ * 当 UTC 解析会未来 4-5h（1.1 实证），按登记时区解析。 */
+export function parseTuoiTreFeedDate(raw: string): number {
+  const m = raw.replace(/\u202f/g, " ").match(
+    /^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)$/i,
+  );
+  if (!m) return NaN;
+  let hour = Number(m[4]) % 12;
+  if (/pm/i.test(m[7])) hour += 12;
+  return Date.UTC(Number(m[3]), Number(m[1]) - 1, Number(m[2]),
+    hour - 7, Number(m[5]), Number(m[6] ?? 0));
+}
+
 /** feed 日期统一入口：标准格式走 Date.parse，失败再试阿拉伯语本地化格式。 */
 export function parseFeedDate(raw: string): number {
   const std = Date.parse(raw);
@@ -141,7 +158,7 @@ export function cleanFeedSummary(raw: string | null, title: string): string | un
   return text.slice(0, 2000);
 }
 
-function parseRss(xml: string): NewsItem[] {
+function parseRss(xml: string, opts: { sourceId?: string; fetchedAtMs?: number } = {}): NewsItem[] {
   const items: NewsItem[] = [];
   const blocks = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) ?? [];
   for (const block of blocks) {
@@ -159,15 +176,19 @@ function parseRss(xml: string): NewsItem[] {
     // （如 Hankyoreh 无 pubDate、个别源本地化日期串）时以抓取时间近似，
     // 绝不因一条坏日期让整个 feed 解析抛错。
     const pubDate = pickTag(block, "pubDate") ?? pickTag(block, "dc:date");
-    const parsed = pubDate ? parseFeedDate(pubDate) : NaN;
-    const publishedAt = Number.isFinite(parsed)
-      ? new Date(parsed).toISOString()
-      : new Date().toISOString();
+    const parsed = !pubDate ? NaN
+      : opts.sourceId === "tuoi-tre-rss" ? parseTuoiTreFeedDate(pubDate)
+      : parseFeedDate(pubDate);
+    // 阶段1.2：缺失/非法不再用抓取时刻冒充，标 unknown 且展示时间为 null
+    const time = classifyPublishedTime({
+      sourceId: opts.sourceId, raw: pubDate, parsedMs: parsed,
+      fetchedAtMs: opts.fetchedAtMs,
+    });
     const encoded = pickTag(block, "content:encoded");
     const summaryFromContent = cleanFeedSummary(encoded, title);
     const summary = summaryFromContent ?? cleanFeedSummary(pickTag(block, "description"), title);
     items.push({
-      rank: 0, title, url: link, source, publishedAt,
+      rank: 0, title, url: link, source, ...time,
       ...(summary
         ? { summary, summaryKind: summaryFromContent ? "rss-content" as const : "rss-description" as const }
         : {}),
@@ -255,7 +276,7 @@ export async function fetchChannelTop10(ch: ChannelDef): Promise<NewsItem[]> {
 
 async function fetchChannelTop10Once(ch: ChannelDef): Promise<NewsItem[]> {
   const xml = await fetchText(ch.feedUrl);
-  let items = parseRss(xml);
+  let items = parseRss(xml, { sourceId: "google-news" });
   if (ch.excludeTitleContains) {
     const needle = ch.excludeTitleContains.toLowerCase();
     items = items.filter((it) => !it.title.toLowerCase().includes(needle));

@@ -125,7 +125,14 @@ export type NewsItem = {
   title: string;
   url: string;
   source: string;
-  publishedAt: string;
+  /** 展示时间（阶段1.2）：unknown 时为 null，不展示虚假时间 */
+  publishedAt: string | null;
+  publishedAtKind?: "exact" | "date-only" | "seen" | "estimated" | "unknown";
+  publishedAtRaw?: string | null;
+  publishedAtParsed?: string | null;
+  publishedAtPrecision?: "second" | "minute" | "hour" | "day" | "unknown";
+  publishedAtDowngradeReason?: string | null;
+  publishedAtEvidenceSource?: string | null;
   /**
    * 真实原文 URL（直连源条目原生有；Google News 条目经签名解析成功后补上，
    * 见 googleNews.ts）。站内阅读优先用 canonicalUrl，其次 originalUrl，

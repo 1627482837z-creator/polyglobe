@@ -5,7 +5,13 @@ export type NewsItem = {
   title: string;
   url: string;
   source: string;
-  publishedAt: string;
+  publishedAt: string | null;
+  publishedAtKind?: "exact" | "date-only" | "seen" | "estimated" | "unknown";
+  publishedAtRaw?: string | null;
+  publishedAtParsed?: string | null;
+  publishedAtPrecision?: "second" | "minute" | "hour" | "day" | "unknown";
+  publishedAtDowngradeReason?: string | null;
+  publishedAtEvidenceSource?: string | null;
   /** 真实原文 URL（直连原生 / Google News 签名解析成功后补上）；站内阅读优先用它 */
   originalUrl?: string;
   canonicalUrl?: string;

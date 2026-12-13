@@ -108,10 +108,31 @@ async function fetchGlobeCached(): Promise<Extract<GlobeData, { unchanged: false
   return data;
 }
 
-function fmtTime(iso: string): string {
+function fmtTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   const d = new Date(iso);
-  return d.toLocaleString("zh-CN", { hour12: false });
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleString("zh-CN", { hour12: false });
+}
+
+/** 阶段1.2 按时间可信度展示：date-only 只到日，seen 标收录，estimated 标估算，
+ * unknown/存量无 kind 不展示虚假时分。 */
+function fmtItemTime(it: {
+  publishedAt: string | null;
+  publishedAtKind?: string;
+  publishedAtPrecision?: string;
+}): string {
+  if (!it.publishedAt || it.publishedAtKind === "unknown") return "时间未提供";
+  const d = new Date(it.publishedAt);
+  if (Number.isNaN(d.getTime())) return "时间未提供";
+  if (it.publishedAtKind === "date-only")
+    return d.toLocaleDateString("zh-CN");
+  const base = it.publishedAtPrecision === "hour"
+    ? d.toLocaleString("zh-CN", { hour12: false, year: "numeric", month: "numeric", day: "numeric", hour: "numeric" }) + "时许"
+    : fmtTime(it.publishedAt);
+  if (it.publishedAtKind === "seen") return `${base} 被收录`;
+  if (it.publishedAtKind === "estimated") return `约 ${base}（估算）`;
+  if (!it.publishedAtKind) return `约 ${base}（未验证）`;
+  return base;
 }
 
 /** R-06：TLE 年龄文案（前端在 ISS 悬浮提示里显示缓存有多旧）。 */
@@ -1390,7 +1411,7 @@ export default function App() {
                   <span className="stream-body">
                     <span className="stream-title">{renderTitle(it)}</span>
                     <span className="stream-meta">
-                      {it.source} · {fmtTime(it.publishedAt)}
+                      {it.source} · {fmtItemTime(it)}
                     </span>
                   </span>
                 </button>
@@ -1566,7 +1587,7 @@ export default function App() {
                     )}
                     <span className="detail-title">{renderTitle(it)}</span>
                     <span className="detail-source">
-                      {it.source} · {fmtTime(it.publishedAt)}
+                      {it.source} · {fmtItemTime(it)}
                     </span>
                   </button>
                 </li>
@@ -1630,7 +1651,7 @@ export default function App() {
                   )}
                 </h2>
                 <div className="detail-meta">
-                  {renderReader.item.source} · {fmtTime(renderReader.item.publishedAt)}
+                  {renderReader.item.source} · {fmtItemTime(renderReader.item)}
                   {renderReader.article?.publishedAt
                     ? ` · 原文发表于 ${fmtTime(renderReader.article.publishedAt)}`
                     : ""}

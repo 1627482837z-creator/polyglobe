@@ -30,6 +30,7 @@
 import type { ChannelDef } from "./channels";
 import { fetchText, isHttpUrl, normalizeUrl } from "./rss";
 import type { NewsItem } from "./schema";
+import { classifyPublishedTime } from "./publishedTime";
 
 /** GDELT 调用之间最小间隔（毫秒），GDELT 要求至少 5 秒。 */
 export const GDELT_MIN_INTERVAL_MS = 5_000;
@@ -119,7 +120,12 @@ export function gdeltArticlesToItems(raw: unknown): NewsItem[] {
         typeof art.domain === "string" && art.domain.trim()
           ? art.domain.trim()
           : new URL(url).hostname,
-      publishedAt: parseGdeltSeendate(art.seendate) ?? new Date().toISOString(),
+      ...classifyPublishedTime({
+        sourceId: "gdelt",
+        raw: typeof art.seendate === "string" ? art.seendate : null,
+        parsedMs: (() => { const v = parseGdeltSeendate(art.seendate); return v ? Date.parse(v) : NaN; })(),
+        seen: true,
+      }),
       urlSource: "gdelt",
       urlStatus: "direct",
       readable: false,

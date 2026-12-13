@@ -41,6 +41,7 @@
 import { decodeEntities } from "./decodeEntities";
 import { fetchText, parseRssItems } from "./rss";
 import type { NewsItem } from "./schema";
+import { classifyPublishedTime, FUTURE_TOLERANCE_MS, type ClassifiedTime } from "./publishedTime";
 
 /** 直连源 id：旧源为固定字符串，配置化 RSS 源用配置里的 id（如 "yonhap-rss"）。 */
 export type DirectSourceId = string;
@@ -260,6 +261,8 @@ export const MAX_ITEM_AGE_MS = 72 * 3600_000;
 
 export function classifyFreshness(latestMs: number, nowMs: number): FreshnessTier {
   const age = nowMs - latestMs;
+  // 阶段1.2：负年龄（未来时间）不得判 fresh
+  if (Number.isFinite(latestMs) && age < -FUTURE_TOLERANCE_MS) return "stale";
   if (!Number.isFinite(latestMs) || age > DEAD_MS) return "dead";
   if (age > STALE_MS) return "stale";
   if (age > FRESH_MS) return "aging";
@@ -402,7 +405,7 @@ function toDirectItem(
   title: string,
   url: string,
   source: string,
-  publishedAt: string,
+  time: ClassifiedTime,
   urlSource: DirectSourceId,
 ): DirectItem | null {
   const t = cleanTitle(title);
@@ -420,7 +423,7 @@ function toDirectItem(
     title: t,
     url: abs,
     source,
-    publishedAt: publishedAt || new Date().toISOString(),
+    ...time,
     originalUrl: abs,
     canonicalUrl: abs,
     urlSource,
@@ -448,10 +451,13 @@ async function fetchCctv(
   const out: DirectItem[] = [];
   for (const it of list) {
     if (!it.title || !it.url) continue;
-    const pub = it.focus_date
-      ? new Date(it.focus_date.replace(" ", "T") + "+08:00").toISOString()
-      : new Date().toISOString();
-    const d = toDirectItem(it.title, it.url, "央视网", pub, "cctv-jsonp");
+    const parsed = it.focus_date
+      ? Date.parse(it.focus_date.replace(" ", "T") + "+08:00")
+      : NaN;
+    const time = classifyPublishedTime({
+      sourceId: "cctv-jsonp", raw: it.focus_date ?? null, parsedMs: parsed,
+    });
+    const d = toDirectItem(it.title, it.url, "央视网", time, "cctv-jsonp");
     if (d) out.push(d);
     if (out.length >= limit) break;
   }
@@ -488,12 +494,16 @@ async function fetchHomepageArticles(
     // 链接里的日期（/20261210/ 或 /n1/2026/1120/）当发布时间近似值
     const dm = abs.match(/\/20(\d{2})(\d{2})(\d{2})\//) ??
       abs.match(/\/n1\/20(\d{2})\/(\d{2})(\d{2})\//);
-    const pub = dm
-      ? new Date(
-          Date.UTC(2000 + Number(dm[1]), Number(dm[2]) - 1, Number(dm[3])),
-        ).toISOString()
-      : new Date().toISOString();
-    const d = toDirectItem(titleRaw, abs, source, pub, urlSource);
+    // 阶段1.2：URL 日期段只有日期，标 date-only 只展示日期；无日期段标 unknown
+    const time = dm
+      ? classifyPublishedTime({
+          sourceId: urlSource,
+          raw: `${2000 + Number(dm[1])}-${dm[2]}-${dm[3]}`,
+          parsedMs: Date.UTC(2000 + Number(dm[1]), Number(dm[2]) - 1, Number(dm[3])),
+          dateOnly: true,
+        })
+      : classifyPublishedTime({ sourceId: urlSource, raw: null });
+    const d = toDirectItem(titleRaw, abs, source, time, urlSource);
     if (d) out.push(d);
     if (out.length >= limit) break;
   }
@@ -509,13 +519,20 @@ async function fetchRssSource(
   excludeUrlContains: string[] = [],
 ): Promise<DirectItem[]> {
   const xml = await fetchText(feedUrl);
-  const items = parseRssItems(xml);
+  const items = parseRssItems(xml, { sourceId: urlSource });
   const out: DirectItem[] = [];
   for (const it of items) {
     // 广告/信息图等非正文条目（ANSA /native/、Al-Masry infographics）
     // 不进候选池，避免虚标可读
     if (excludeUrlContains.some((pat) => it.url.includes(pat))) continue;
-    const d = toDirectItem(it.title, it.url, source, it.publishedAt, urlSource);
+    const d = toDirectItem(it.title, it.url, source, {
+      publishedAt: it.publishedAt, publishedAtKind: it.publishedAtKind ?? "unknown",
+      publishedAtRaw: it.publishedAtRaw ?? null,
+      publishedAtParsed: it.publishedAtParsed ?? null,
+      publishedAtPrecision: it.publishedAtPrecision ?? "unknown",
+      publishedAtDowngradeReason: it.publishedAtDowngradeReason ?? null,
+      publishedAtEvidenceSource: it.publishedAtEvidenceSource ?? urlSource,
+    }, urlSource);
     if (d) out.push(d);
     if (out.length >= limit) break;
   }
@@ -671,10 +688,16 @@ export async function fetchCandidatesFromSpecs(
         const items = await withDirectSlot(() =>
           withTimeout(spec.run(perSourceLimit), DIRECT_SOURCE_TIMEOUT_MS, spec.label),
         );
-        const latestMs = items.reduce(
-          (m, it) => Math.max(m, Date.parse(it.publishedAt) || 0), 0,
-        );
-        const tier = items.length ? classifyFreshness(latestMs, nowMs) : "dead";
+        // 阶段1.2：新鲜度只认有证据且非未来的时间；unknown/date-only 不冒充 fresh，
+        // 无证据时间时 aging（可用但不虚标新鲜），一条未来时间不掩盖整源陈旧
+        const latestMs = items.reduce((m, it) => {
+          if (it.publishedAtKind && it.publishedAtKind !== "exact" && it.publishedAtKind !== "seen") return m;
+          const t = Date.parse(it.publishedAtParsed ?? it.publishedAt ?? "");
+          return Number.isFinite(t) && t <= nowMs + FUTURE_TOLERANCE_MS
+            ? Math.max(m, t) : m;
+        }, 0);
+        const tier = !items.length ? "dead"
+          : latestMs ? classifyFreshness(latestMs, nowMs) : "aging";
         health.lastCheckedAt = new Date(nowMs).toISOString();
         health.lastHttpStatus = 200;
         health.itemCount = items.length;
@@ -687,7 +710,11 @@ export async function fetchCandidatesFromSpecs(
         // 停用：最新条目超过 7 天（僵尸 feed）本轮一条不用；单条过旧同样丢弃
         const usable = tier === "dead"
           ? []
-          : items.filter((it) => nowMs - (Date.parse(it.publishedAt) || nowMs) <= MAX_ITEM_AGE_MS);
+          : items.filter((it) => {
+              const t = Date.parse(it.publishedAtParsed ?? it.publishedAt ?? "");
+              // unknown 无时间证据不因年龄被误删；有解析时间的按原 72h 上限
+              return !Number.isFinite(t) || nowMs - t <= MAX_ITEM_AGE_MS;
+            });
         return { spec, items: usable, tier };
       } catch (err) {
         const msg = (err as Error).message;
@@ -807,9 +834,9 @@ export async function probePendingSources(nowMs: number = Date.now()): Promise<P
         const xml = await withDirectSlot(() =>
           withTimeout(fetchText(src.url), DIRECT_SOURCE_TIMEOUT_MS, src.name),
         );
-        const items = parseRssItems(xml);
+        const items = parseRssItems(xml, { sourceId: urlSource });
         const latestMs = items.reduce(
-          (m, it) => Math.max(m, Date.parse(it.publishedAt) || 0), 0,
+          (m, it) => Math.max(m, Date.parse(it.publishedAt ?? "") || 0), 0,
         );
         return {
           ...src, ok: items.length > 0, httpStatus: 200,

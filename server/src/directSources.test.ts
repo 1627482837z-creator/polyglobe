@@ -205,6 +205,7 @@ describe("RSS 日期兼容", () => {
     const items = parseRssItems(xml);
     expect(items).toHaveLength(2);
     expect(items[0].publishedAt).toBe("2026-12-11T01:00:00.000Z");
-    expect(Number.isFinite(Date.parse(items[1].publishedAt))).toBe(true);
+    expect(items[1].publishedAt).toBeNull();
+    expect(items[1].publishedAtKind).toBe("unknown");
   });
 });
