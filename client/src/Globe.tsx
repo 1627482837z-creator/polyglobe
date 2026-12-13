@@ -619,8 +619,8 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     const group = new THREE.Group();
     scene.add(group);
 
-    scene.add(new THREE.AmbientLight(0xffffff, 0.75));
-    const dir = new THREE.DirectionalLight(0xffffff, 1.4);
+    scene.add(new THREE.AmbientLight(0xdfeaff, 0.55)); // 阶段1：自然纹理下压环境光，避免发灰
+    const dir = new THREE.DirectionalLight(0xfff1dd, 1.65); // 阶段1：暖白太阳光
     dir.position.set(5, 3, 5);
     scene.add(dir);
 
@@ -666,13 +666,37 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
           `
           float sunAmt = dot(normalize(vLocalNormal), uSunDir);
           float dayF = smoothstep(-0.12, 0.18, sunAmt);
-          outgoingLight *= mix(vec3(0.38, 0.46, 0.62), vec3(1.0), dayF);
+          outgoingLight *= mix(vec3(0.30, 0.38, 0.54), vec3(1.0), dayF);
           outgoingLight += texture2D(uNight, vGlobeUv).rgb * (1.0 - dayF) * 0.85;
           #include <opaque_fragment>`,
         );
     };
     const globe = new THREE.Mesh(new THREE.SphereGeometry(RADIUS, 72, 48), globeMat);
     group.add(globe);
+    // 地球视觉升级阶段1：NASA Blue Marble Next Generation（2004年7月，
+    // 纯自然色彩版 world.200407，无烘焙地形阴影，地形留阶段2）。
+    // 素材：NASA Earth Observatory, Blue Marble: Next Generation by
+    // Reto Stöckli。美国政府作品可再分发，需署名、不暗示背书。
+    // 程序化纹理先占位保证首屏，真实纹理异步加载成功后平滑替换，
+    // 失败保留占位不白屏。桌面 4096×2048，窄屏 2048×1024 控制显存。
+    // 经度对齐：球面 UV 在经度 L 处 u=(L+90)/360，等距圆柱图 x=(L+180)/360，
+    // 故 offset.x=0.25，与程序化纹理的画布偏移等价，标记落点不变。
+    new THREE.TextureLoader().load(
+      width < 640 ? "/earth-2048.webp" : "/earth-4096.webp",
+      (tex) => {
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.offset.x = 0.25;
+        tex.anisotropy = Math.max(1, Math.min(8, renderer.capabilities.getMaxAnisotropy()));
+        const old = globeMat.map;
+        globeMat.map = tex;
+        globeMat.needsUpdate = true;
+        old?.dispose();
+        if (stateRef.current) stateRef.current.dirty = true;
+      },
+      undefined,
+      () => { /* 加载失败保留程序化纹理 */ },
+    );
 
     // 大气光晕（2.0 第三阶段）：菲涅尔 Shader 替代单层纯色球。
     // BackSide 球体 + 经典大气公式 intensity = pow(0.75 - dot(N, 视线 z), 2.0)：
@@ -696,7 +720,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
           varying vec3 vNormal;
           void main() {
             float intensity = pow(max(0.75 - dot(vNormal, vec3(0.0, 0.0, 1.0)), 0.0), 2.0);
-            gl_FragColor = vec4(uColor, 1.0) * intensity;
+            gl_FragColor = vec4(uColor, 1.0) * intensity * 0.85; // 阶段1：大气辉光收敛，不过强
           }
         `,
         transparent: true,
