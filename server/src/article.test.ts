@@ -72,6 +72,29 @@ expect(out[0]).toContain("\u201c引号段落\u201d");
 });
 });
 
+describe("订阅推荐/分享页脚样板过滤（2026-12-13 NBC）", () => {
+const nbcJunk =
+"Subscribers FOR SUBSCRIBERS 21-year-old volunteer hailed for saving countless lives during deadly mosque attack FOR SUBSCRIBERS Authorities investigating white nationalist note attributed to mosque shooter FOR SUBSCRIBERS Two runoffs in deep-red Louisiana districts cap off the 2026 elections";
+const nbcFooter =
+"Elections Congress See your feed › Share Add NBC News to Google Ben Kamisar Ben Kamisar is a national political reporter for NBC News";
+const nbcBody =
+"Miguez will replace Democratic Rep. Cleo Fields, who decided not to seek re-election after redistricting, while Firment will replace GOP Rep. Julia Letlow, who won her Senate bid in November.";
+
+test("FOR SUBSCRIBERS 推荐列表与分享页脚被丢弃，正文保留", () => {
+expect(cleanTextParagraphs([nbcJunk, nbcBody, nbcFooter])).toEqual([nbcBody]);
+});
+
+test("页脚标记嵌在正文段尾时截断，正文保留", () => {
+expect(cleanTextParagraphs([nbcBody + " See your feed › Share"])).toEqual([nbcBody]);
+});
+
+test("正文偶然提一次 subscribers / Google 不误删", () => {
+const normal =
+"The streaming service said subscribers grew last quarter, and the company will add the channel to Google TV next month, executives told reporters on Tuesday.";
+expect(cleanTextParagraphs([normal, BODY])).toEqual([normal, BODY]);
+});
+});
+
 describe("结构化正文兜底（RIA 类 div/JSON-LD）", () => {
 test("div.article__text 段落块可提取（无 <p>）", () => {
 const html = `<html><body><div class="article__text">Это первый абзац новости, достаточно длинный для прохождения фильтра длины абзаца в извлечении.</div><div class="article__text">Это второй абзац с подробностями события и комментариями официальных лиц и очевидцев происшествия.</div></body></html>`;

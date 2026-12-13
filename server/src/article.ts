@@ -151,9 +151,24 @@ function isBoilerplate(t: string, title = ""): boolean {
   if (/^正在阅读：/.test(t)) return true;
   // BBC 等站的图注/视频样板（2026-12-11 实测混入正文）
   if (/^(Image source|Image caption|Media caption|To play this video)\b/i.test(t)) return true;
+  // 订阅推荐标题列表（2026-12-13 NBC 实测）：整段是
+  // “FOR SUBSCRIBERS + 推荐标题”连排，重复词触发翻译质量门，
+  // 整篇被拦回原文。标记出现 ≥2 次即样板；正文里偶然提一次
+  // subscribers 不误杀。
+  if ((t.match(/\bFOR SUBSCRIBERS\b/gi) ?? []).length >= 2) return true;
+  // 分享/订阅页脚样板（NBC 实测：“See your feed › Share Add
+  // NBC News to Google …”）。强标记单独出现即样板，正文叙述
+  // 里不会出现这类操作文案。
+  if (/\bSee your feed\b/i.test(t)) return true;
+  if (/\bAdd [\w ]{1,40} to Google\b/.test(t)) return true;
+  if (/^(Recommended|More from|Related stories|Most popular|Read more)\b/i.test(t))
+    return true;
   if (title && t === title) return true;
   return false;
 }
+
+/** 页脚样板标记嵌在正文段尾时截断标记之后（标记前正文保留）。 */
+const FOOTER_CUT_RE = /\bSee your feed\b|\bAdd [\w ]{1,40} to Google\b/;
 
 /**
  * JS/CSS 代码段判定（2026-12-11 乱码杂质修复）：央视播放器脚本、
@@ -202,6 +217,10 @@ export function cleanTextParagraphs(raw: string[], title = ""): string[] {
   const out: string[] = [];
   for (const p of raw) {
     let t = decodeEntities(p).replace(/\s+/g, " ").trim();
+    // 分享页脚标记嵌在段尾：截掉标记及其后，段首正文保留；
+    // 整段就是页脚时截后不足 20 字，下面的样板过滤会丢弃。
+    const footerCut = t.search(FOOTER_CUT_RE);
+    if (footerCut !== -1) t = t.slice(0, footerCut).trim();
     const cut = t.search(TRUNCATE_RE);
     if (cut !== -1) {
       t = t.slice(0, cut).trim();
