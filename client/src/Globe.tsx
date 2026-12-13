@@ -677,6 +677,8 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     // 纯自然色彩版 world.200407，无烘焙地形阴影，地形留阶段2）。
     // 素材：NASA Earth Observatory, Blue Marble: Next Generation by
     // Reto Stöckli。美国政府作品可再分发，需署名、不暗示背书。
+    // 海洋专项调亮（Ethan 反馈海洋过暗）：纹理层仅 remap 海洋色域，
+    // 深海 (3,5,20)→(13,42,84)，陆地/冰川像素不变，不整体提亮。
     // 程序化纹理先占位保证首屏，真实纹理异步加载成功后平滑替换，
     // 失败保留占位不白屏。桌面 4096×2048，窄屏 2048×1024 控制显存。
     // 经度对齐：球面 UV 在经度 L 处 u=(L+90)/360，等距圆柱图 x=(L+180)/360，
