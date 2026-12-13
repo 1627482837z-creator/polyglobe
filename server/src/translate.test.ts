@@ -23,6 +23,8 @@ import {
   stripInlineCodeJunk,
   translateArticle,
   translateTitles,
+  validateArticleTranslateInput,
+  MAX_ARTICLE_TRANSLATE_CHARS,
 } from "./translate";
 
 runMigrations();
@@ -272,6 +274,101 @@ describe("正文翻译走标题链（2026-12-11）", () => {
     await expect(
       translateArticle(uniqUrl(), ["Hello world"], "ja", "en"),
     ).rejects.toThrow(UnsupportedLanguageError);
+  });
+});
+
+describe("正文翻译上限与提取口径对齐（2026-12-13 CBS 长文）", () => {
+  test("60 段 21569 字量级长文不再被门口拒绝", () => {
+    // CBS Laura Costa 案实测：60 段共 21569 字，旧 20000 硬限直接 400
+    const paras = Array.from({ length: 60 }, (_, i) =>
+      `Paragraph ${i} ` + "the investigation continued through the night. ".repeat(7),
+    );
+    const total = paras.join("").length;
+    expect(total).toBeGreaterThan(20000);
+    expect(validateArticleTranslateInput(paras)).toBeNull();
+  });
+
+  test("超新上限诚实报错，文案带真实上限", () => {
+    const paras = ["x".repeat(MAX_ARTICLE_TRANSLATE_CHARS + 1)];
+    expect(validateArticleTranslateInput(paras)).toMatch(/正文过长/);
+    expect(validateArticleTranslateInput(paras)).toContain(
+      String(MAX_ARTICLE_TRANSLATE_CHARS),
+    );
+  });
+
+  test("超 20000 字整篇可译：Google 成功不调 MyMemory", async () => {
+    const saved = {
+      k: process.env.TRANSLATION_API_KEY,
+      ak: process.env.TRANSLATION_AZURE_KEY,
+      ar: process.env.TRANSLATION_AZURE_REGION,
+      p: process.env.TRANSLATION_PROVIDER,
+    };
+    delete process.env.TRANSLATION_API_KEY;
+    delete process.env.TRANSLATION_AZURE_KEY;
+    delete process.env.TRANSLATION_AZURE_REGION;
+    process.env.TRANSLATION_PROVIDER = "auto";
+    const realFetch = globalThis.fetch;
+    let googleCalls = 0;
+    let mymemoryCalls = 0;
+    // 桩译文：按块长生成比例合理、字面多样的中文，避免质量门误判复读
+    const pool =
+      "调查人员表示案件仍在审理之中家属等待官方通报记者在现场看到警戒线外聚集了不少居民" +
+      "邻居回忆她性格开朗工作认真警方呼吁知情者提供线索后续进展将及时公布社会各界持续关注";
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("api.mymemory.translated.net")) {
+        mymemoryCalls++;
+        throw new Error("Google 成功时不应调 MyMemory");
+      }
+      if (!url.includes("translate.googleapis.com"))
+        throw new Error(`桩 fetch 未覆盖：${url}`);
+      googleCalls++;
+      const q = new URL(url).searchParams.get("q") ?? "";
+      const target = Math.max(20, Math.floor(q.length * 0.45));
+      let seed = googleCalls * 7919 + q.length;
+      let text = "";
+      while (text.length < target) {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        text += pool[seed % pool.length];
+        if (text.length % 18 === 0) text += "，";
+      }
+      return new Response(JSON.stringify([[[text + "。", "orig"]]]), {
+        status: 200,
+      });
+    }) as typeof fetch;
+    try {
+      const paras = Array.from({ length: 60 }, (_, i) =>
+        `Paragraph ${i}: detectives said the search continued overnight ` +
+        "while relatives waited for answers from investigators. ".repeat(6),
+      );
+      expect(paras.join("").length).toBeGreaterThan(20000);
+      const r = await translateArticle(
+        `https://example.com/cbs-long/${Date.now()}`,
+        paras,
+        "zh-Hans",
+        "en",
+      );
+      expect(r.ok).toBe(true);
+      expect(r.translated).toHaveLength(60);
+      expect(googleCalls).toBeGreaterThan(50);
+      expect(mymemoryCalls).toBe(0);
+    } finally {
+      globalThis.fetch = realFetch;
+      if (saved.k === undefined) delete process.env.TRANSLATION_API_KEY;
+      else process.env.TRANSLATION_API_KEY = saved.k;
+      if (saved.ak === undefined) delete process.env.TRANSLATION_AZURE_KEY;
+      else process.env.TRANSLATION_AZURE_KEY = saved.ak;
+      if (saved.ar === undefined) delete process.env.TRANSLATION_AZURE_REGION;
+      else process.env.TRANSLATION_AZURE_REGION = saved.ar;
+      if (saved.p === undefined) delete process.env.TRANSLATION_PROVIDER;
+      else process.env.TRANSLATION_PROVIDER = saved.p;
+    }
+  });
+
+  test("段数超 60 / 空 / 非字符串仍拒绝", () => {
+    expect(validateArticleTranslateInput(Array(61).fill("hello world"))).toMatch(/60/);
+    expect(validateArticleTranslateInput([])).toMatch(/为空/);
+    expect(validateArticleTranslateInput(["ok", 42])).toMatch(/字符串/);
   });
 });
 

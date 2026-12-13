@@ -10,7 +10,7 @@ import { getGlobeData, loadSeedSnapshot, markChannelRead, refreshNews, hasAnySna
 import { describeProxy, resolveProxyConfig } from "./rss";
 import { getSourceHealth, probePendingSources, recordArticleOutcome } from "./directSources";
 import { getIssPosition, refreshTleCache } from "./tle";
-import { SUPPORTED_LANGS, UnsupportedLanguageError, translateArticle, translateTitles } from "./translate";
+import { SUPPORTED_LANGS, UnsupportedLanguageError, translateArticle, translateTitles, validateArticleTranslateInput } from "./translate";
 import { dbFileExists, runMigrations } from "./db";
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -128,7 +128,8 @@ const server = Bun.serve({
       if (pathname === "/api/translate-article" && req.method === "POST") {
         // 正文翻译（2026-12-10 收窄新增）：只在阅读弹窗里用户点了“翻译正文”
         // 才调；一次只翻当前这一篇，不自动翻、不批量翻。段落 ≤60 段、总字数
-        // ≤20000（与正文提炼上限一致），超了直接 400。
+        // ≤60000（2026-12-13 与提取口径对齐，见 translate.ts 上限注释），
+        // 超了直接 400 并透传真实原因。
         const body = (await req.json().catch(() => ({}))) as {
           url?: string;
           paragraphs?: string[];
@@ -138,18 +139,8 @@ const server = Bun.serve({
         if (!body.url || typeof body.url !== "string")
           return json({ error: "缺少 url" }, 400);
         if (!body.targetLang) return json({ error: "缺少 targetLang" }, 400);
-        if (!Array.isArray(body.paragraphs) || body.paragraphs.length === 0)
-          return json({ error: "paragraphs 为空" }, 400);
-        if (body.paragraphs.length > 60)
-          return json({ error: "单次最多翻译 60 段正文" }, 400);
-        const totalChars = body.paragraphs.reduce(
-          (n, p) => n + (typeof p === "string" ? p.length : 0),
-          0,
-        );
-        if (totalChars > 20000)
-          return json({ error: "正文过长（超过 20000 字），不翻译" }, 400);
-        if (body.paragraphs.some((p) => typeof p !== "string"))
-          return json({ error: "paragraphs 须为字符串数组" }, 400);
+        const inputError = validateArticleTranslateInput(body.paragraphs);
+        if (inputError) return json({ error: inputError }, 400);
         try {
           const result = await translateArticle(
             body.url,

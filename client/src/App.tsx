@@ -452,8 +452,17 @@ export default function App() {
       }
       setReaderTranslated(res.translated);
       setReaderShowTranslated(true);
-    } catch {
-      setReaderTranslateWarning("正文翻译失败（网络或服务异常），当前显示原文，未编造译文。");
+    } catch (err) {
+      // 服务端 400 等错误由 api.ts toJson 抛成 Error(message=服务端 error)，
+      // 透传真实原因（如“正文过长”）；只有 fetch 本身失败（TypeError，
+      // 断网/DNS）才显示网络异常，不再写死误导排查（2026-12-13）。
+      const detail =
+        err instanceof Error && err.message && !(err instanceof TypeError)
+          ? err.message
+          : "网络或服务异常";
+      setReaderTranslateWarning(
+        `正文翻译失败（${detail}），当前显示原文，未编造译文。`,
+      );
     } finally {
       setReaderTranslating(false);
     }

@@ -30,6 +30,32 @@ import { articleTranslations, translations } from "./schema";
  * 不支持的语言诚实报错；全部提供方失败时逐条回原文（ok=false，不缓存）。
  */
 
+/**
+ * 正文翻译输入上限（2026-12-13 与提取口径对齐）：提取层最多给
+ * 60 段（article.ts cleanTextParagraphs），CBS 长篇实测 60 段
+ * 21569 字，旧的 20000 字硬限把提取放行的正文在翻译门口拒掉，
+ * 且未进翻译链。60000 字约 150 个 400 字块、并发 4，正常长文
+ * 量级可覆盖；超限仍诚实 400，不无限放行烧免费额度。
+ */
+export const MAX_ARTICLE_PARAGRAPHS = 60;
+export const MAX_ARTICLE_TRANSLATE_CHARS = 60000;
+
+/** 正文翻译输入校验：合法返回 null，否则返回诚实错误文案。 */
+export function validateArticleTranslateInput(
+  paragraphs: unknown,
+): string | null {
+  if (!Array.isArray(paragraphs) || paragraphs.length === 0)
+    return "paragraphs 为空";
+  if (paragraphs.length > MAX_ARTICLE_PARAGRAPHS)
+    return `单次最多翻译 ${MAX_ARTICLE_PARAGRAPHS} 段正文`;
+  if (paragraphs.some((p) => typeof p !== "string"))
+    return "paragraphs 须为字符串数组";
+  const totalChars = paragraphs.reduce((n, p) => n + (p as string).length, 0);
+  if (totalChars > MAX_ARTICLE_TRANSLATE_CHARS)
+    return `正文过长（超过 ${MAX_ARTICLE_TRANSLATE_CHARS} 字），不翻译`;
+  return null;
+}
+
 /** 下拉框提供的目标语言（2026-12-11 收窄：只支持中文和英语）。 */
 export const SUPPORTED_LANGS = [
   { code: "zh-Hans", name: "简体中文" },
