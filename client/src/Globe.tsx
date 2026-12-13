@@ -649,14 +649,17 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       if (stateRef.current) stateRef.current.dirty = true;
     }, 60000);
     (renderer.domElement as unknown as { __sunTimer?: number }).__sunTimer = sunTimer;
-    globeMat.onBeforeCompile = (shader) => {
+    globeMat.userData = { uvUniform: { value: new THREE.Vector4(0, 0, 1, 1) } };
+    globeMat.customProgramCacheKey = () => "polyglobe-globe";
+    globeMat.onBeforeCompile = function (shader) {
       shader.uniforms.uSunDir = sunUniform;
       shader.uniforms.uNight = nightUniform;
+      shader.uniforms.uUvTransform = (this as THREE.MeshPhongMaterial).userData.uvUniform;
       shader.vertexShader = shader.vertexShader
-        .replace("#include <common>", "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec2 vGlobeUv;")
+        .replace("#include <common>", "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec2 vGlobeUv;\nuniform vec4 uUvTransform;")
         .replace(
           "#include <begin_vertex>",
-          "#include <begin_vertex>\nvLocalNormal = normal;\nvGlobeUv = uv;",
+          "#include <begin_vertex>\nvLocalNormal = normal;\nvGlobeUv = uv * uUvTransform.zw + uUvTransform.xy;",
         );
       shader.fragmentShader = shader.fragmentShader
         .replace(
@@ -722,6 +725,168 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       undefined,
       () => { /* 加载失败保留无地形效果 */ },
     );
+
+// 地球视觉升级阶段3：局部纹理 LOD（低成本瓦片，先验证视觉与性能）。
+    // 素材：NASA Blue Marble Next Generation 21600×10800 源图（同阶段1授权，
+    // 署名见页脚）离线切瓦片，海洋色域与 L0 同步调亮。L0 全球 4096 常驻；
+    // L1 4×2 瓦片 1536px（洲际，约1.5倍细节）、L2 8×4 瓦片 1024px（国家区域，
+    // 2倍）、L3 16×8 瓦片 1024px（有限城市级，4倍封顶，不再提高）。
+    // 瓦片以球面 patch 贴在 L0 之上（半径×1.0015），随 group 旋转，地理位置
+    // 与标记同一坐标系；加载失败不贴 patch，L0 照常显示，无白块黑块。
+    // 资源管理：请求去重、并发2、LRU 缓存带 GPU 内存上限、卸载统一释放；
+    // 相机运动/拖动/聚焦期间不发起新加载，静止 250ms 后按中心优先补瓦片。
+    const lodGroup = new THREE.Group();
+    group.add(lodGroup);
+    type LodEntry = { mesh: THREE.Mesh; tex: THREE.Texture; bytes: number; last: number };
+    const lodCache = new Map<string, LodEntry>();
+    const lodPending = new Set<string>();
+    const lodFailed = new Map<string, number>();
+    const lodActive = new Set<string>();
+    let lodLevel = 0;
+    let lodLastCheck = 0;
+    let lodStillSince = 0;
+    let lodLastRotX = 0, lodLastRotY = 0, lodLastDist = 0;
+    const LOD_SPEC = [
+      null,
+      { cols: 4, rows: 2, px: 1536, maxActive: 4 },
+      { cols: 8, rows: 4, px: 1024, maxActive: 6 },
+      { cols: 16, rows: 8, px: 1024, maxActive: 8 },
+    ] as const;
+    const lodBudgetBytes = () =>
+      (stateRef.current?.quality.tier === "low" ? 32 : stateRef.current?.quality.tier === "balanced" ? 64 : 96) * 1048576;
+    const lodEvict = () => {
+      let total = 0;
+      lodCache.forEach((e) => { total += e.bytes; });
+      if (total <= lodBudgetBytes()) return;
+      const sorted = [...lodCache.entries()].sort((a, b) => a[1].last - b[1].last);
+      for (const [key, e] of sorted) {
+        if (total <= lodBudgetBytes()) break;
+        if (lodActive.has(key)) continue;
+        lodGroup.remove(e.mesh);
+        e.mesh.geometry.dispose();
+        (e.mesh.material as THREE.Material).dispose();
+        e.tex.dispose();
+        lodCache.delete(key);
+        total -= e.bytes;
+      }
+    };
+    const lodDesiredLevel = (dist: number) => {
+      const tier = stateRef.current?.quality.tier ?? "high";
+      const cap = tier === "low" ? 1 : tier === "balanced" || mount.clientWidth < 640 ? 2 : 3;
+      // 相机距离→屏幕空间误差近似：距离越近，L0 纹素在屏幕上越大，
+      // 阈值带 0.15 迟滞防边界反复横跳。L3 为上限，不无限提高。
+      const raw = dist > 5.4 ? 0 : dist > 4.6 ? 1 : dist > 3.9 ? 2 : 3;
+      const hyst = raw > lodLevel && dist > [0, 5.25, 4.45, 3.75][raw] ? raw - 1 : raw;
+      return Math.min(cap, hyst);
+    };
+    const lodUpdate = (now: number) => {
+      // 淡入推进（平滑替换，不硬切）
+      let fading = false;
+      lodActive.forEach((key) => {
+        const e = lodCache.get(key);
+        if (!e) return;
+        const m = e.mesh.material as THREE.MeshPhongMaterial;
+        if (m.opacity < 1) { m.opacity = Math.min(1, m.opacity + 0.08); fading = true; }
+      });
+      if (fading && stateRef.current) stateRef.current.dirty = true;
+      if (now - lodLastCheck < 200) return;
+      lodLastCheck = now;
+      const st0 = stateRef.current;
+      if (!st0) return;
+      const dist = st0.camera.position.z;
+      const level = lodDesiredLevel(dist);
+      const moved = Math.abs(st0.group.rotation.x - lodLastRotX) + Math.abs(st0.group.rotation.y - lodLastRotY) > 0.002
+        || Math.abs(dist - lodLastDist) > 0.01;
+      lodLastRotX = st0.group.rotation.x; lodLastRotY = st0.group.rotation.y; lodLastDist = dist;
+      if (moved || st0.dragging || st0.focusAnim || st0.inertia) { lodStillSince = now; return; }
+      if (now - lodStillSince < 250 && level === lodLevel) return;
+      lodLevel = level;
+      if (level === 0) {
+        lodActive.forEach((key) => { const e = lodCache.get(key); if (e) lodGroup.remove(e.mesh); });
+        lodActive.clear();
+        st0.dirty = true;
+        return;
+      }
+      const spec = LOD_SPEC[level]!;
+      // 朝向相机的地表中心（group 局部坐标）：逆旋转 (0,0,1)
+      const center = new THREE.Vector3(0, 0, 1).applyEuler(
+        new THREE.Euler(-st0.group.rotation.x, -st0.group.rotation.y, 0, "YXZ"),
+      );
+      const cLat = THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(center.y, -1, 1)));
+      const cLon = THREE.MathUtils.radToDeg(Math.atan2(center.x, center.z));
+      const horizon = THREE.MathUtils.radToDeg(Math.acos(Math.min(1, RADIUS / dist)));
+      const tileW = 360 / spec.cols, tileH = 180 / spec.rows;
+      const halfDiag = Math.hypot(tileW, tileH) / 2;
+      const wanted: { key: string; x: number; y: number; d: number }[] = [];
+      for (let y = 0; y < spec.rows; y++) for (let x = 0; x < spec.cols; x++) {
+        const tLat = 90 - (y + 0.5) * tileH;
+        const tLon = -180 + (x + 0.5) * tileW;
+        const d = angularDistanceDeg(cLat, cLon, tLat, tLon);
+        if (d < horizon + halfDiag) wanted.push({ key: `${level}/${x}-${y}`, x, y, d });
+      }
+      wanted.sort((a, b) => a.d - b.d);
+      const keep = wanted.slice(0, spec.maxActive);
+      const keepKeys = new Set(keep.map((w) => w.key));
+      // 移除不再需要的 patch（纹理留 LRU 缓存，转回来可复用）
+      [...lodActive].forEach((key) => {
+        if (!keepKeys.has(key)) {
+          const e = lodCache.get(key);
+          if (e) lodGroup.remove(e.mesh);
+          lodActive.delete(key);
+          st0.dirty = true;
+        }
+      });
+      for (const w of keep) {
+        const hit = lodCache.get(w.key);
+        if (hit) {
+          hit.last = now;
+          if (!lodActive.has(w.key)) { lodGroup.add(hit.mesh); lodActive.add(w.key); st0.dirty = true; }
+          continue;
+        }
+        if (lodPending.has(w.key) || lodPending.size >= 2) continue;
+        if (now - (lodFailed.get(w.key) ?? -1e9) < 60000) continue; // 失败保留 L0，60s 后才重试
+        lodPending.add(w.key);
+        const lonMin = -180 + w.x * tileW, latMax = 90 - w.y * tileH;
+        const eps = 0.15; // 边缘微重叠防接缝，拉伸可忽略
+        new THREE.TextureLoader().load(
+          `/tiles/l${level}/${w.x}-${w.y}.webp`,
+          (tex) => {
+            lodPending.delete(w.key);
+            tex.colorSpace = THREE.SRGBColorSpace;
+            tex.anisotropy = Math.max(1, Math.min(8, renderer.capabilities.getMaxAnisotropy()));
+            const mat = globeMat.clone();
+            mat.map = tex;
+            mat.normalMap = null; // patch UV 与全球法线图不对齐， relief 由 L0 承担，见阶段报告
+            mat.specularMap = null;
+            mat.transparent = true;
+            mat.opacity = 0;
+            mat.onBeforeCompile = globeMat.onBeforeCompile;
+            mat.customProgramCacheKey = () => "polyglobe-globe";
+            (mat as unknown as { userData: Record<string, unknown> }).userData = {
+              uvUniform: { value: new THREE.Vector4(w.x / spec.cols, 1 - (w.y + 1) / spec.rows, 1 / spec.cols, 1 / spec.rows) },
+            };
+            const geo = new THREE.SphereGeometry(
+              RADIUS * 1.0015, 24, 16,
+              THREE.MathUtils.degToRad(90 + lonMin - eps), THREE.MathUtils.degToRad(tileW + eps * 2),
+              THREE.MathUtils.degToRad(90 - latMax - eps), THREE.MathUtils.degToRad(tileH + eps * 2),
+            );
+            const mesh = new THREE.Mesh(geo, mat);
+            mesh.renderOrder = 0;
+            const entry: LodEntry = { mesh, tex, bytes: spec.px * spec.px * 4 * 1.33, last: performance.now() };
+            lodCache.set(w.key, entry);
+            if (lodLevel === level) { lodGroup.add(mesh); lodActive.add(w.key); }
+            lodEvict();
+            if (stateRef.current) stateRef.current.dirty = true;
+          },
+          undefined,
+          () => { lodPending.delete(w.key); lodFailed.set(w.key, performance.now()); },
+        );
+      }
+    };
+    (renderer.domElement as unknown as { __lodDispose?: () => void }).__lodDispose = () => {
+      lodCache.forEach((e) => { e.mesh.geometry.dispose(); (e.mesh.material as THREE.Material).dispose(); e.tex.dispose(); });
+      lodCache.clear(); lodActive.clear();
+    };
 
     // 大气光晕（2.0 第三阶段）：菲涅尔 Shader 替代单层纯色球。
     // BackSide 球体 + 经典大气公式 intensity = pow(0.75 - dot(N, 视线 z), 2.0)：
@@ -1450,6 +1615,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
           }
         }
       }
+      lodUpdate(now); // 阶段3 LOD：节流检查，运动中不加载
       // 欧洲聚合迟滞：拉远聚合、拉近展开
       {
         const z = st.camera.position.z;
@@ -1746,6 +1912,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       mount.removeChild(renderer.domElement);
       // 2.0 第二阶段：缓存纹理中未挂在场景上的（理论上不应有，逐出时已 dispose）
       // 在此统一释放；Texture.dispose() 多次调用是安全的（只重复派发事件）。
+      (el as unknown as { __lodDispose?: () => void }).__lodDispose?.();
       st.labelCache.forEach((t) => t.dispose());
       st.glowCache.forEach((t) => t.dispose());
       st.issLabelTex?.dispose();
