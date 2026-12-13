@@ -631,8 +631,8 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       specularMap: makeSpecularTexture(),
       shininess: 22,
       specular: new THREE.Color(0x2a4a73),
-      // 地球阶段2地形：低强度法线（贴图异步加载后赋值），不做顶点位移
-      normalScale: new THREE.Vector2(0.7, 0.7),
+      // 地球阶段2地形：法线强度 1.0（Ethan 验收后加强一档，原 0.7），不做顶点位移
+      normalScale: new THREE.Vector2(1.0, 1.0),
     });
     // 昼夜晨昏线（真实 UTC 太阳位置）+ 夜面城市灯光：
     // 太阳方向取直射点在球体局部坐标的方向，uniform 每分钟更新；
