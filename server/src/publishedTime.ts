@@ -54,6 +54,7 @@ export const TIME_EVIDENCE_REGISTRY: Record<string, TimeEvidence> = {
   "chinanews-rss": { field: "pubDate", timezone: "+0800", precision: "second", evidence: "Sun, 13 Dec 2026 21:56:00 +0800", verifiedAt: "2026-12-13" },
   "bbc-rss": { field: "pubDate", timezone: "GMT", precision: "second", evidence: "Sun, 13 Dec 2026 06:01:25 GMT", verifiedAt: "2026-12-13" },
   "google-news": { field: "pubDate", timezone: "GMT", precision: "second", evidence: "Sun, 13 Dec 2026 12:04:23 GMT", verifiedAt: "2026-12-13" },
+  "arab-news-rss": { field: "pubDate", timezone: "GMT", precision: "second", evidence: "Sun, 13 Dec 2026 14:41:16 GMT", verifiedAt: "2026-12-13" },
   "tuoi-tre-rss": { field: "pubDate", timezone: "Asia/Ho_Chi_Minh (+07, 原串无时区)", precision: "minute", evidence: "12/13/2026 9:57:00 PM（无时区；当 UTC 解析晚于抓取 4-5h，实证为越南本地时间）", verifiedAt: "2026-12-13" },
   "youm7-rss": { field: "pubDate", timezone: "Africa/Cairo (阿拉伯语本地串)", precision: "minute", evidence: "الأحد، 13 ديسمبر 2026 05:00 م", verifiedAt: "2026-12-13" },
   "cctv-jsonp": { field: "focus_date", timezone: "Asia/Shanghai (+08, 原串无时区)", precision: "minute", evidence: "央视 JSONP list[].focus_date 本地时间串，代码按 +08:00 解析", verifiedAt: "2026-12-13" },
