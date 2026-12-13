@@ -1766,7 +1766,7 @@ export default function App() {
       )}
 
       <div style={{ position: "fixed", right: 8, bottom: 6, fontSize: 10, opacity: 0.45, pointerEvents: "none", zIndex: 5 }}>
-        Earth texture: NASA Earth Observatory, Blue Marble: Next Generation by Reto Stöckli
+        Earth texture: NASA Earth Observatory, Blue Marble: Next Generation by Reto Stöckli · Relief: NOAA ETOPO1
       </div>
       {toast && (
         <div

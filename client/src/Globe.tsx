@@ -631,6 +631,8 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       specularMap: makeSpecularTexture(),
       shininess: 22,
       specular: new THREE.Color(0x2a4a73),
+      // 地球阶段2地形：低强度法线（贴图异步加载后赋值），不做顶点位移
+      normalScale: new THREE.Vector2(0.7, 0.7),
     });
     // 昼夜晨昏线（真实 UTC 太阳位置）+ 夜面城市灯光：
     // 太阳方向取直射点在球体局部坐标的方向，uniform 每分钟更新；
@@ -698,6 +700,27 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       },
       undefined,
       () => { /* 加载失败保留程序化纹理 */ },
+    );
+    // 地球视觉升级阶段2：适度地形法线贴图。数据源 NOAA ETOPO1
+    // 1 弧分全球地形模型（CC0 公共领域，标注来源见页脚），等距圆柱
+    // 同投影。自生成法线：仅陆地高程参与，海平面以下钳制为平面，
+    // 海洋不凸起；高程 sqrt 压缩避免夸张。桌面 4096×2048、
+    // 窄屏 2048×1024，异步加载失败则无地形效果、不影响阅读。
+    // 经度偏移与彩色纹理一致 offset.x=0.25，标记落点不变。
+    new THREE.TextureLoader().load(
+      width < 640 ? "/earth-normal-2048.webp" : "/earth-normal-4096.webp",
+      (tex) => {
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.offset.x = 0.25;
+        tex.anisotropy = Math.max(1, Math.min(8, renderer.capabilities.getMaxAnisotropy()));
+        const old = globeMat.normalMap;
+        globeMat.normalMap = tex;
+        globeMat.needsUpdate = true;
+        old?.dispose();
+        if (stateRef.current) stateRef.current.dirty = true;
+      },
+      undefined,
+      () => { /* 加载失败保留无地形效果 */ },
     );
 
     // 大气光晕（2.0 第三阶段）：菲涅尔 Shader 替代单层纯色球。
