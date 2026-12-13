@@ -32,6 +32,7 @@ import { feedBodies, urlResolutions } from "./schema";
 import { eq, inArray } from "drizzle-orm";
 import {
   classifyArticleFailure,
+  domainCircuitOpen,
   FAILURE_CATEGORY_LABELS,
   getFreshVerdict,
   recordVerdict,
@@ -847,6 +848,22 @@ export async function fetchArticle(
       );
     }
   }
+  // 域名熔断（阶段3）：同域名近期多次失败时新 URL 不再打原文站；
+  // 有 RSS 摘要则降级摘要，force 重试绕过熔断。
+  if (!opts?.force) {
+    const circuit = await domainCircuitOpen(u.hostname.toLowerCase());
+    if (circuit.open) {
+      const summary = await lookupSummary([key]);
+      const reason = `原文站 ${u.hostname} 近期多次抓取失败（${circuit.failures} 次），已熔断至 ${new Date(circuit.until!).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}，期间不再请求原文站；点“重试”可强制抓取`;
+      if (summary) {
+        return summaryResult(
+          { url: key, finalUrl: key, title: expected?.title ?? "（无标题）", source: expected?.source },
+          summary, reason,
+        );
+      }
+      throw new ArticleError(502, reason, "blocked", { cachedFailure: true });
+    }
+  }
   const fail = async (
     keys: string[],
     code: UrlFailureCode | undefined,
@@ -908,8 +925,11 @@ export async function fetchArticle(
   const finalUrl = resolved.canonicalUrl ?? resolved.finalUrl;
   // 标题校验在 resolve 里已做（期望标题存在时）；这里再核对一次提取后的标题
   let content: ReturnType<typeof extractContent>;
+  const parseStarted = Date.now();
   try {
     content = extractContent(resolved.html, finalUrl, resolved.title || expected?.title || "");
+    const parseMs = Date.now() - parseStarted;
+    if (parseMs > 5000) console.warn(`[article] 解析耗时 ${parseMs}ms（解析超时观测）${finalUrl}`);
   } catch (err) {
     if (err instanceof ArticleError) {
       // 阶段2：canonical 提取失败后试页面声明的 AMP/移动版与同站 canonical

@@ -106,3 +106,23 @@ describe("失败回写叠加", () => {
     expect(applyVerdictToItem(item, null)).toEqual(item);
   });
 });
+
+import { domainCircuitDecision } from "./articleVerdicts";
+describe("阶段3 域名熔断", () => {
+const now = Date.now();
+const v = (host: string, minsAgo: number, category: any = "blocked") => ({
+canonicalUrl: `https://${host}/a`, verdict: "failed" as const, category, checkedAt: now - minsAgo * 60000,
+});
+test("同域名3次失败熔断10分钟", () => {
+const d = domainCircuitDecision([v("apnews.com",1),v("www.apnews.com",2),v("apnews.com",3)], "apnews.com", now);
+expect(d.open).toBe(true); expect(d.failures).toBe(3);
+});
+test("2次不熔断、他域名不计、内容类不计", () => {
+expect(domainCircuitDecision([v("apnews.com",1),v("apnews.com",2)], "apnews.com", now).open).toBe(false);
+expect(domainCircuitDecision([v("a.com",1),v("b.com",1),v("c.com",1)], "a.com", now).open).toBe(false);
+expect(domainCircuitDecision([v("apnews.com",1,"no-content"),v("apnews.com",1,"no-content"),v("apnews.com",1,"no-content")], "apnews.com", now).open).toBe(false);
+});
+test("熔断过期自动恢复", () => {
+expect(domainCircuitDecision([v("apnews.com",11),v("apnews.com",12),v("apnews.com",13)], "apnews.com", now).open).toBe(false);
+});
+});

@@ -113,6 +113,15 @@ this.httpStatus = httpStatus;
 }
 
 const FETCH_TIMEOUT_MS = 15_000;
+/** 阶段3：连接（建连+响应头）与读取（响应体）分开计时。 */
+export const CONNECT_TIMEOUT_MS = 8_000;
+export const READ_TIMEOUT_MS = 12_000;
+/** 有上限重试判定：仅 timeout/network/5xx、最多2次、首败耗时<8s才重试
+ * （WaPo式15s超时不再叠加等待）；403/429/付费墙永不重试。 */
+export function shouldRetryFetch(code: string, attempt: number, elapsedMs: number): boolean {
+  return attempt < 2 && elapsedMs < 8_000 && ["timeout", "network", "server-error"].includes(code);
+}
+export const retryBackoffMs = (attempt: number) => 600 * 2 ** (attempt - 1);
 // V2：文章页解压后硬上限 6MB（默认 2MB 口径不变，见 limits.ts 文件头依据）
 const MAX_BYTES = MAX_ARTICLE_BODY_BYTES;
 /** 文章抓取并发上限（4 × 6MB 缓冲），排队超时如实降级 */
@@ -312,7 +321,8 @@ startUrl: string,
 let current = startUrl;
 for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
 const ctrl = new AbortController();
-const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+let phase: "connect" | "read" = "connect";
+let timer = setTimeout(() => ctrl.abort(), CONNECT_TIMEOUT_MS);
 try {
 const res = await fetch(current, {
 signal: ctrl.signal,
@@ -394,6 +404,9 @@ throw new UrlResolveError(
 if (!res.body) {
 throw new UrlResolveError("http-error", 502, "原文站返回空响应");
 }
+phase = "read";
+clearTimeout(timer);
+timer = setTimeout(() => ctrl.abort(), READ_TIMEOUT_MS);
 let capped;
 try {
 capped = await readArticleBodyCapped(res);
@@ -423,7 +436,9 @@ if (
 throw new UrlResolveError(
 "timeout",
 502,
-"抓取原文超时（15 秒），原文站可能打不开或被墙",
+phase === "connect"
+? `抓取原文连接超时（${CONNECT_TIMEOUT_MS / 1000} 秒未收到响应头），原文站可能打不开或被墙`
+: `抓取原文读取超时（${READ_TIMEOUT_MS / 1000} 秒未读完正文），原文站响应过慢`,
 );
 }
 throw new UrlResolveError(
@@ -440,6 +455,21 @@ throw new UrlResolveError(
 502,
 `重定向次数超过 ${MAX_REDIRECTS} 次，疑似跳转循环`,
 );
+}
+
+async function fetchDirectWithRetry(startUrl: string) {
+let attempt = 0;
+for (;;) {
+attempt++;
+const started = Date.now();
+try {
+return await fetchDirect(startUrl);
+} catch (err) {
+const code = err instanceof UrlResolveError ? err.code : "network";
+if (!shouldRetryFetch(code, attempt, Date.now() - started)) throw err;
+await new Promise((r) => setTimeout(r, retryBackoffMs(attempt)));
+}
+}
 }
 
 /**
@@ -537,7 +567,7 @@ bodyBytes = detailed.bytes;
 if (err instanceof ProxyTunnelError) {
 invalidateProxyCache();
 console.warn(`[resolve] 代理不可用（${err.message}），回退直连`);
-({ html, finalUrl, contentType, truncated, bodyBytes} = await fetchDirect(target));
+({ html, finalUrl, contentType, truncated, bodyBytes} = await fetchDirectWithRetry(target));
 } else {
 const msg = (err as Error).message;
 const httpStatus = Number(msg.match(/HTTP (\d{3})/)?.[1]) || undefined;
@@ -561,7 +591,7 @@ failureCode === "blocked"
 }
 }
 } else {
-({ html, finalUrl, contentType, truncated, bodyBytes} = await fetchDirect(target));
+({ html, finalUrl, contentType, truncated, bodyBytes} = await fetchDirectWithRetry(target));
 }
 } catch (err) {
 if (err instanceof UrlResolveError) {

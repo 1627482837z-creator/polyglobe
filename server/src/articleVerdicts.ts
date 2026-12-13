@@ -277,3 +277,33 @@ export async function overlayVerdicts(items: NewsItem[]): Promise<NewsItem[]> {
     return items;
   }
 }
+
+/** 域名熔断（阶段3）：同域名近30分钟≥3次策略/超时/服务器失败，
+ * 熔断10分钟（自最近一次失败起），期间新URL不再打原文站；
+ * 复用B判定数据，不另建状态。force重试可绕过。 */
+export function domainCircuitDecision(
+  verdicts: Pick<ArticleVerdict, "canonicalUrl" | "verdict" | "category" | "checkedAt">[],
+  host: string,
+  now = Date.now(),
+): { open: boolean; failures: number; until?: number } {
+  const recent = verdicts.filter((v) => {
+    if (v.verdict !== "failed" || now - v.checkedAt > 30 * 60 * 1000) return false;
+    if (!["blocked", "timeout", "server-error", "rate-limited"].includes(v.category ?? "")) return false;
+    try { return new URL(v.canonicalUrl ?? "").hostname.toLowerCase().replace(/^www\./, "") === host.replace(/^www\./, ""); }
+    catch { return false; }
+  });
+  if (recent.length < 3) return { open: false, failures: recent.length };
+  const latest = Math.max(...recent.map((v) => v.checkedAt));
+  const until = latest + 10 * 60 * 1000;
+  return { open: now < until, failures: recent.length, until };
+}
+
+export async function domainCircuitOpen(host: string): Promise<{ open: boolean; failures: number; until?: number }> {
+  try {
+    const rows = await db.select().from(articleVerdicts)
+      .where(lt(articleVerdicts.expiresAt, Date.now() + 24 * HOUR));
+    return domainCircuitDecision(rows as ArticleVerdict[], host);
+  } catch {
+    return { open: false, failures: 0 };
+  }
+}

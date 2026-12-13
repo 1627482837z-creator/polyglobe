@@ -169,3 +169,17 @@ expect(contentStatusForCategory("no-content")).toBe("EMPTY_BODY");
 expect(contentStatusForCategory("network")).toBe("SOURCE_UNAVAILABLE");
 });
 });
+
+import { shouldRetryFetch, retryBackoffMs } from "./resolveUrl";
+import { describe as d2, expect as e2, test as t2 } from "bun:test";
+d2("阶段3 重试策略", () => {
+t2("仅timeout/network/5xx且快速失败才重试，403/429永不", () => {
+e2(shouldRetryFetch("network",1,1000)).toBe(true);
+e2(shouldRetryFetch("server-error",1,1000)).toBe(true);
+e2(shouldRetryFetch("timeout",1,15000)).toBe(false);
+e2(shouldRetryFetch("blocked",1,100)).toBe(false);
+e2(shouldRetryFetch("rate-limited",1,100)).toBe(false);
+e2(shouldRetryFetch("network",2,100)).toBe(false);
+e2(retryBackoffMs(1)).toBe(600);
+});
+});
