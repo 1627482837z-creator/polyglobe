@@ -28,6 +28,8 @@ export type NewsItem = {
   articleHttpStatus?: number;
   articleCheckedAt?: string;
   articleVerdictExpiresAt?: string;
+  summary?: string;
+  summaryKind?: string;
 };
 
 export type Channel = {
@@ -268,6 +270,10 @@ export type Article = {
   publishedAt?: string;
   source?: string;
   fetchedAt: string;
+  parserVersion?: number;
+  contentStatus?: string;
+  summaryOnly?: boolean;
+  fullTextFailure?: string;
 };
 
 export async function fetchArticle(

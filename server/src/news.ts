@@ -19,7 +19,7 @@ import {
 } from "./googleNews";
 import { pruneHotData, recordSnapshotHistory } from "./hot";
 import { fetchChannelTop10, normalizeUrl } from "./rss";
-import { channelSnapshots, translations, type NewsItem } from "./schema";
+import { channelSnapshots, feedBodies, translations, type NewsItem } from "./schema";
 import { itemKey } from "./translate";
 
 /** R-02：单次刷新总超时预算 120 秒（服务端 idleTimeout 也是 120 秒）。 */
@@ -520,6 +520,25 @@ async function refreshNewsInner(startedAt: number): Promise<{
               newUrlsJson: JSON.stringify(newUrls),
             },
           });
+        // RSS 摘要落 feed_bodies（阶段2）：全文失败时按 URL 降级展示摘要，
+        // 键含 canonical/original/url，Google News 条目解析出真实 URL 后也能命中。
+        try {
+          for (const it of items) {
+            if (!it.summary) continue;
+            for (const u of [it.canonicalUrl, it.originalUrl, it.url]) {
+              if (!u) continue;
+              const values = {
+                urlKey: normalizeUrl(u), title: it.title, source: it.source,
+                paragraphsJson: JSON.stringify([it.summary]),
+                imagesJson: "[]", fetchedAt,
+              };
+              await db.insert(feedBodies).values(values)
+                .onConflictDoUpdate({ target: feedBodies.urlKey, set: values });
+            }
+          }
+        } catch (err) {
+          console.warn(`[news] ${ch.id} RSS摘要落库失败（不影响快照）：${(err as Error).message}`);
+        }
         // 热点发现 A 路：写快照成功后，把该频道 items 逐条记入历史
         // （无关键词的不记；历史写入失败不影响本频道已更新，记日志即可）。
         try {

@@ -150,3 +150,22 @@ expect(cleanTextParagraphs([P1, P2, "相关阅读", "无关标题段落内容足
 });
 test("解析器版本已递增", () => { expect(ARTICLE_PARSER_VERSION).toBeGreaterThanOrEqual(2); });
 });
+
+import { contentStatusForCategory, extractAlternateUrls } from "./article";
+describe("阶段2 AMP替代入口与状态映射", () => {
+test("只取页面声明的同站 amphtml，不猜URL", () => {
+const html = `<link rel="amphtml" href="https://www.example.com/a/amp"><link rel="alternate" media="handheld" href="/a/mobile"><link rel="amphtml" href="https://evil.com/a/amp">`;
+expect(extractAlternateUrls(html, "https://www.example.com/a")).toEqual([
+"https://www.example.com/a/amp", "https://www.example.com/a/mobile"]);
+});
+test("无声明返回空", () => {
+expect(extractAlternateUrls("<html></html>", "https://example.com/a")).toEqual([]);
+});
+test("十状态映射", () => {
+expect(contentStatusForCategory("timeout")).toBe("TIMEOUT");
+expect(contentStatusForCategory("blocked")).toBe("BOT_BLOCKED");
+expect(contentStatusForCategory("paywall")).toBe("PAYWALL");
+expect(contentStatusForCategory("no-content")).toBe("EMPTY_BODY");
+expect(contentStatusForCategory("network")).toBe("SOURCE_UNAVAILABLE");
+});
+});

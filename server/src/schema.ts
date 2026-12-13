@@ -95,6 +95,17 @@ export const articleVerdicts = sqliteTable("article_verdicts", {
   expiresAt: integer("expires_at").notNull(),
 });
 
+/** RSS 摘要/全文（feed_bodies，0009 建表）：阶段2 摘要降级用，
+ * paragraphs_json 存摘要段落，绝不冒充全文（SUCCESS_SUMMARY）。 */
+export const feedBodies = sqliteTable("feed_bodies", {
+  urlKey: text("url_key").primaryKey(),
+  title: text("title").notNull(),
+  source: text("source").notNull(),
+  paragraphsJson: text("paragraphs_json").notNull(),
+  imagesJson: text("images_json").notNull().default("[]"),
+  fetchedAt: integer("fetched_at").notNull(),
+});
+
 /** 正文翻译缓存，(article_key, lang) 复合主键；translated_json 为译文段落 JSON 数组。 */
 export const articleTranslations = sqliteTable(
   "article_translations",
@@ -149,4 +160,8 @@ export type NewsItem = {
   articleHttpStatus?: number;
   articleCheckedAt?: string;
   articleVerdictExpiresAt?: string;
+  /** RSS 真实摘要（description/content:encoded 清洗后；阶段2降级展示，
+   * 明确标摘要，不计入全文成功率） */
+  summary?: string;
+  summaryKind?: "rss-description" | "rss-content";
 };

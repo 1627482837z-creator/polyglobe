@@ -28,7 +28,8 @@ import {
   validateArticleUrl,
   type UrlFailureCode,
 } from "./resolveUrl";
-import { urlResolutions } from "./schema";
+import { feedBodies, urlResolutions } from "./schema";
+import { eq, inArray } from "drizzle-orm";
 import {
   classifyArticleFailure,
   FAILURE_CATEGORY_LABELS,
@@ -50,6 +51,10 @@ export type ArticleResult = {
   parserVersion: number;
   contentStatus: ArticleContentStatus;
   extraction?: { strategy: string; pollutionRate: number };
+  /** SUCCESS_SUMMARY 时为 true：只是 RSS 摘要，不是全文 */
+  summaryOnly?: boolean;
+  /** 摘要降级时全文失败的真实原因 */
+  fullTextFailure?: string;
   url: string;
   finalUrl: string;
   canonicalUrl?: string;
@@ -721,6 +726,87 @@ export function truncatedContentIsReadable(paragraphs: string[]): boolean {
 }
 
 /**
+ * 页面声明的公开替代入口（阶段2）：amphtml / handheld / print alternate。
+ * 只用页面自己声明的链接、只接受同站，不猜 URL、不绕付费墙。
+ */
+export function extractAlternateUrls(html: string, baseUrl: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>([normalizeUrl(baseUrl)]);
+  for (const m of html.matchAll(/<link[^>]+>/gi)) {
+    const tag = m[0];
+    const rel = tag.match(/rel=["']([^"']+)["']/i)?.[1]?.toLowerCase() ?? "";
+    const media = tag.match(/media=["']([^"']+)["']/i)?.[1]?.toLowerCase() ?? "";
+    const type = tag.match(/type=["']([^"']+)["']/i)?.[1]?.toLowerCase() ?? "";
+    const isAlt =
+      rel.includes("amphtml") ||
+      (rel.includes("alternate") && (media.includes("handheld") || type.includes("amp")));
+    if (!isAlt) continue;
+    const href = tag.match(/href="([^"]+)"/i)?.[1] ?? tag.match(/href='([^']+)'/i)?.[1];
+    if (!href) continue;
+    try {
+      const abs = new URL(decodeEntities(href), baseUrl);
+      const base = new URL(baseUrl);
+      const hostOf = (h: string) => h.toLowerCase().split(".").slice(-2).join(".");
+      if (hostOf(abs.hostname) !== hostOf(base.hostname)) continue;
+      const key = normalizeUrl(abs.toString());
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(abs.toString());
+    } catch { /* 无效链接跳过 */ }
+    if (out.length >= 2) break;
+  }
+  return out;
+}
+
+/** 状态映射：B 十三类 → 专项十状态（统一口径）。 */
+export function contentStatusForCategory(
+  category: ArticleFailureCategory | undefined,
+): ArticleContentStatus {
+  switch (category) {
+    case "timeout": return "TIMEOUT";
+    case "paywall": return "PAYWALL";
+    case "blocked": case "rate-limited": return "BOT_BLOCKED";
+    case "js-required": return "JS_REQUIRED";
+    case "no-content": return "EMPTY_BODY";
+    case "title-mismatch": return "PARSE_FAILED";
+    case "network": case "google-news": return "SOURCE_UNAVAILABLE";
+    default: return "HTTP_ERROR";
+  }
+}
+
+async function lookupSummary(keys: string[]): Promise<string[] | null> {
+  try {
+    const rows = await db.select().from(feedBodies)
+      .where(inArray(feedBodies.urlKey, [...new Set(keys)]));
+    for (const row of rows) {
+      const paras = JSON.parse(row.paragraphsJson) as unknown;
+      if (Array.isArray(paras) && paras.length && paras.every((x) => typeof x === "string")) {
+        return paras as string[];
+      }
+    }
+  } catch (err) {
+    console.warn("[article] RSS摘要查询失败（不阻塞）：", (err as Error).message);
+  }
+  return null;
+}
+
+function summaryResult(
+  base: { url: string; finalUrl: string; canonicalUrl?: string; title: string; source?: string },
+  paragraphs: string[],
+  failure: string,
+): ArticleResult {
+  return {
+    parserVersion: ARTICLE_PARSER_VERSION,
+    contentStatus: "SUCCESS_SUMMARY",
+    summaryOnly: true,
+    fullTextFailure: failure,
+    url: base.url, finalUrl: base.finalUrl, canonicalUrl: base.canonicalUrl,
+    title: base.title, paragraphs, images: [], source: base.source,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+/**
  * 按需抓一篇原文正文。缓存 1 小时。
  * expected.title 存在时做标题校验（不匹配就失败，不张冠李戴）。
  */
@@ -740,6 +826,14 @@ export async function fetchArticle(
     const verdict = await getFreshVerdict(key);
     if (verdict?.verdict === "failed") {
       const category = verdict.category ?? "http-error";
+      const summary = await lookupSummary([key]);
+      if (summary) {
+        return summaryResult(
+          { url: key, finalUrl: verdict.canonicalUrl ?? key, canonicalUrl: verdict.canonicalUrl ?? undefined, title: expected?.title ?? "（无标题）", source: expected?.source },
+          summary,
+          `${verdict.reason ?? FAILURE_CATEGORY_LABELS[category]}（负缓存有效期内未再请求原文站）`,
+        );
+      }
       const expires = new Date(verdict.expiresAt).toISOString();
       throw new ArticleError(
         502,
@@ -793,6 +887,15 @@ export async function fetchArticle(
       resolved.failureReason,
       resolved.canonicalUrl,
     );
+    const summary = await lookupSummary(
+      [key, ...(resolved.canonicalUrl ? [normalizeUrl(resolved.canonicalUrl)] : [])],
+    );
+    if (summary) {
+      return summaryResult(
+        { url: key, finalUrl: resolved.canonicalUrl ?? key, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? "（无标题）", source: expected?.source },
+        summary, resolved.failureReason,
+      );
+    }
     throw new ArticleError(502, resolved.failureReason, resolved.failureCode, {
       httpStatus: resolved.httpStatus,
     });
@@ -809,9 +912,32 @@ export async function fetchArticle(
     content = extractContent(resolved.html, finalUrl, resolved.title || expected?.title || "");
   } catch (err) {
     if (err instanceof ArticleError) {
-      await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", err.code);
-      await fail([key, recordKey], err.code, err.httpStatus, err.message, resolved.canonicalUrl);
-      throw err;
+      // 阶段2：canonical 提取失败后试页面声明的 AMP/移动版与同站 canonical
+      const alternates = [
+        ...extractAlternateUrls(resolved.html, finalUrl),
+        ...(resolved.canonicalUrl && normalizeUrl(resolved.canonicalUrl) !== normalizeUrl(resolved.finalUrl)
+          ? [resolved.canonicalUrl] : []),
+      ].slice(0, 2);
+      for (const alt of alternates) {
+        const altResolved = await resolveArticleUrl(alt, expected);
+        if (altResolved.status !== "ok") continue;
+        try {
+          content = extractContent(altResolved.html, alt, altResolved.title || expected?.title || "");
+          break;
+        } catch { /* 下一个替代入口 */ }
+      }
+      if (!content!) {
+        await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", err.code);
+        await fail([key, recordKey], err.code, err.httpStatus, err.message, resolved.canonicalUrl);
+        const summary = await lookupSummary([key, recordKey]);
+        if (summary) {
+          return summaryResult(
+            { url: key, finalUrl, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? resolved.title ?? "（无标题）", source: expected?.source },
+            summary, err.message,
+          );
+        }
+        throw err;
+      }
     }
     throw err;
   }

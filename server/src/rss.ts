@@ -126,6 +126,21 @@ export function parseFeedDate(raw: string): number {
   return Number.isFinite(std) ? std : parseArabicFeedDate(raw);
 }
 
+/** RSS 摘要清洗：去标签/实体、限长；链接列表型 description
+ * （Google News 常把相关报道链接塞进 description）直接拒绝，
+ * 避免把推荐列表当摘要（阶段2）。 */
+export function cleanFeedSummary(raw: string | null, title: string): string | undefined {
+  if (!raw) return undefined;
+  const anchorCount = (raw.match(/<a\s/gi) ?? []).length;
+  if (anchorCount > 3) return undefined;
+  const text = decodeEntities(raw.replace(/<[^>]*>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+  if (text.length < 30 || text === title) return undefined;
+  if (/^(相关阅读|推荐阅读|related)/i.test(text)) return undefined;
+  return text.slice(0, 2000);
+}
+
 function parseRss(xml: string): NewsItem[] {
   const items: NewsItem[] = [];
   const blocks = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) ?? [];
@@ -148,7 +163,15 @@ function parseRss(xml: string): NewsItem[] {
     const publishedAt = Number.isFinite(parsed)
       ? new Date(parsed).toISOString()
       : new Date().toISOString();
-    items.push({ rank: 0, title, url: link, source, publishedAt });
+    const encoded = pickTag(block, "content:encoded");
+    const summaryFromContent = cleanFeedSummary(encoded, title);
+    const summary = summaryFromContent ?? cleanFeedSummary(pickTag(block, "description"), title);
+    items.push({
+      rank: 0, title, url: link, source, publishedAt,
+      ...(summary
+        ? { summary, summaryKind: summaryFromContent ? "rss-content" as const : "rss-description" as const }
+        : {}),
+    });
   }
   return items;
 }

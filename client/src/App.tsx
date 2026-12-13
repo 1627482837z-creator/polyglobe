@@ -1668,6 +1668,12 @@ export default function App() {
                 </span>
               </div>
             )}
+            {renderReader.status === "ready" && renderReader.article?.summaryOnly && (
+              <div className="notice" role="status">
+                以下为 RSS 摘要（非全文，不计入全文成功率）。全文抓取失败：
+                {renderReader.article.fullTextFailure ?? "原因未知"}。可点原文链接看全文，或稍后重试。
+              </div>
+            )}
             {readerTranslateWarning && (
               <div className="notice" role="status">
                 {readerTranslateWarning}
@@ -1709,7 +1715,7 @@ export default function App() {
                     {renderReader.article.canonicalUrl &&
                       renderReader.article.canonicalUrl !== renderReader.article.finalUrl &&
                       `（规范地址：${new URL(renderReader.article.canonicalUrl).hostname}）`}
-                    （站内为服务端提炼的正文，可能略有删减）
+                    {renderReader.article.summaryOnly ? "（以上为 RSS 摘要，非全文）" : "（站内为服务端提炼的正文，可能略有删减）"}
                   </div>
                 </>
               )}

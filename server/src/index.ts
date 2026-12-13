@@ -1,7 +1,7 @@
 import cron from "node-cron";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { ArticleError, fetchArticle } from "./article";
+import { ArticleError, contentStatusForCategory, fetchArticle } from "./article";
 import { CHANNELS, CHANNEL_MAP } from "./channels";
 import { db } from "./db";
 import { getHotTopics, recordView } from "./hot";
@@ -167,7 +167,7 @@ const server = Bun.serve({
             // force=1：用户点重试，绕过负缓存强制重新抓取
             { force: url.searchParams.get("force") === "1" },
           );
-          recordArticleOutcome(url.searchParams.get("source") ?? undefined, true);
+          recordArticleOutcome(url.searchParams.get("source") ?? undefined, data.contentStatus === "SUCCESS_FULL");
           return json(data);
         } catch (err) {
           recordArticleOutcome(url.searchParams.get("source") ?? undefined, false);
@@ -179,6 +179,7 @@ const server = Bun.serve({
                 category: err.category ?? null,
                 httpStatus: err.httpStatus ?? null,
                 cachedFailure: err.cachedFailure ?? false,
+                contentStatus: contentStatusForCategory(err.category),
                 verdictExpiresAt: err.verdictExpiresAt ?? null,
               },
               err.status,

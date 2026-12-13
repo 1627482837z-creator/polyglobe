@@ -78,3 +78,21 @@ describe("阿拉伯语日期（Youm7）", () => {
     expect(items[0].publishedAt).toBe("2026-12-11T02:00:00.000Z");
   });
 });
+
+import { cleanFeedSummary } from "./rss";
+describe("阶段2 RSS摘要", () => {
+test("description 清洗为摘要", () => {
+const xml = `<rss><channel><item><title>标题</title><link>https://example.com/a</link><description><![CDATA[<p>这是 RSS 摘要内容，讲述事件要点和各方反应，长度足够成为真实摘要供降级阅读使用。</p>]]></description></item></channel></rss>`;
+const items = parseRssItems(xml);
+expect(items[0].summary).toContain("RSS 摘要");
+expect(items[0].summaryKind).toBe("rss-description");
+});
+test("链接列表型 description 拒绝（Google News 推荐污染）", () => {
+const raw = `<a href="https://a.com">标题一</a> <a href="https://b.com">标题二</a> <a href="https://c.com">标题三</a> <a href="https://d.com">标题四</a> 相关报道列表文字足够长也不该当摘要`;
+expect(cleanFeedSummary(raw, "标题")).toBeUndefined();
+});
+test("content:encoded 优先", () => {
+const xml = `<rss xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><item><title>标题</title><link>https://example.com/a</link><description>短</description><content:encoded><![CDATA[<p>这是 content encoded 里的较长摘要文本，包含事件背景与后续安排等真实信息内容。</p>]]></content:encoded></item></channel></rss>`;
+expect(parseRssItems(xml)[0].summaryKind).toBe("rss-content");
+});
+});
