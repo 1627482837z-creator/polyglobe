@@ -44,6 +44,7 @@ export const MAX_ARTICLE_TRANSLATE_CHARS = 60000;
 export function validateArticleTranslateInput(
   paragraphs: unknown,
 ): string | null {
+  // 返回 null 时 paragraphs 必为 string[]（调用方据此窄化）
   if (!Array.isArray(paragraphs) || paragraphs.length === 0)
     return "paragraphs 为空";
   if (paragraphs.length > MAX_ARTICLE_PARAGRAPHS)

@@ -144,7 +144,7 @@ const server = Bun.serve({
         try {
           const result = await translateArticle(
             body.url,
-            body.paragraphs,
+            body.paragraphs as string[], // 上行校验已保证 string[] 且不超限
             body.targetLang,
             body.sourceLang ?? "en",
           );
