@@ -119,7 +119,25 @@ export type ArticleVerdict = {
    * 阶段1.3第一批只立契约：判定表尚无此列，恒 undefined，summary-only
    * 实际计数为 0；第三批摘要治理才回写，届时才可能出现该态。 */
   summaryQualified?: boolean;
-};
+  /** 阶段1.3第二批判定留痕：只记录不改判定；parserVersion 不启用
+   * 版本失效（旧判定仍按 TTL），缺失为 null（留痕上线前旧记录）。 */
+  parserVersion?: number | null;
+  extractionStrategy?: string | null;
+  paragraphs?: number | null;
+  chars?: number | null;
+  titleScore?: number | null;
+  finalDomain?: string | null;
+  };
+
+/** 判定留痕字段（第二批）：全部可选，测不到的留 null 不编造。 */
+export type VerdictTrace = {
+  parserVersion?: number | null;
+  extractionStrategy?: string | null;
+  paragraphs?: number | null;
+  chars?: number | null;
+  titleScore?: number | null;
+  finalDomain?: string | null;
+  };
 
 /** 判定是否仍在有效期内（纯函数）。 */
 export function verdictIsFresh(v: { expiresAt: number }, now = Date.now()): boolean {
@@ -166,6 +184,7 @@ export async function recordVerdict(
     httpStatus?: number;
     reason?: string;
     canonicalUrl?: string;
+    trace?: VerdictTrace;
   },
 ): Promise<void> {
   const now = Date.now();
@@ -182,7 +201,13 @@ export async function recordVerdict(
         reason: input.reason ?? null,
         checkedAt: now,
         expiresAt: now + ttl,
-      };
+        parserVersion: input.trace?.parserVersion ?? null,
+        extractionStrategy: input.trace?.extractionStrategy ?? null,
+        paragraphs: input.trace?.paragraphs ?? null,
+        chars: input.trace?.chars ?? null,
+        titleScore: input.trace?.titleScore ?? null,
+        finalDomain: input.trace?.finalDomain ?? null,
+              };
       await db
         .insert(articleVerdicts)
         .values(values)

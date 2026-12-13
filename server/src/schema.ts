@@ -1,4 +1,4 @@
-import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, primaryKey, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 /** 频道新闻快照：每频道当前 Top 10 头条（items_json 为 JSON 数组）。 */
 export const channelSnapshots = sqliteTable("channel_snapshots", {
@@ -93,7 +93,15 @@ export const articleVerdicts = sqliteTable("article_verdicts", {
   reason: text("reason"),
   checkedAt: integer("checked_at").notNull(),
   expiresAt: integer("expires_at").notNull(),
-});
+  // 阶段1.3第二批判定留痕（0012 加法迁移）：只记录不改判定；
+  // parserVersion 不启用版本失效，旧判定仍按 TTL 生效。
+  parserVersion: integer("parser_version"),
+  extractionStrategy: text("extraction_strategy"),
+  paragraphs: integer("paragraphs"),
+  chars: integer("chars"),
+  titleScore: real("title_score"),
+  finalDomain: text("final_domain"),
+  });
 
 /** RSS 摘要/全文（feed_bodies，0009 建表）：阶段2 摘要降级用，
  * paragraphs_json 存摘要段落，绝不冒充全文（SUCCESS_SUMMARY）。 */

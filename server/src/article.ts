@@ -24,6 +24,7 @@ import { normalizeUrl } from "./rss";
 import {
   resolveArticleUrl,
   extractPageTitle,
+  titleMatchScore,
   titlesMatch,
   validateArticleUrl,
   type UrlFailureCode,
@@ -37,6 +38,7 @@ import {
   getFreshVerdict,
   recordVerdict,
   type ArticleFailureCategory,
+  type VerdictTrace,
 } from "./articleVerdicts";
 
 /** 解析器版本：提取规则变更时递增，正文内存缓存与译文缓存键含版本，
@@ -807,6 +809,24 @@ function summaryResult(
   };
 }
 
+/** 留痕用最终域名（第二批）：解析失败返回 null，不编造。 */
+function domainOf(url: string | undefined | null): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return null;
+  }
+}
+
+/** 留痕基底：解析器版本 + 最终域名，其余字段按实测补。 */
+function traceBase(finalUrl?: string | null): VerdictTrace {
+  return {
+    parserVersion: ARTICLE_PARSER_VERSION,
+    finalDomain: domainOf(finalUrl),
+  };
+}
+
 /**
  * 按需抓一篇原文正文。缓存 1 小时。
  * expected.title 存在时做标题校验（不匹配就失败，不张冠李戴）。
@@ -870,6 +890,7 @@ export async function fetchArticle(
     httpStatus: number | undefined,
     reason: string,
     canonicalUrl?: string,
+    trace?: VerdictTrace,
   ) => {
     await recordVerdict(keys, {
       verdict: "failed",
@@ -877,6 +898,8 @@ export async function fetchArticle(
       httpStatus,
       reason,
       canonicalUrl,
+      // 留痕只记录不改判定：默认记解析器版本与最终域名
+      trace: { ...traceBase(canonicalUrl ?? key), ...trace },
     });
   };
 
@@ -948,7 +971,12 @@ export async function fetchArticle(
       }
       if (!content!) {
         await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", err.code);
-        await fail([key, recordKey], err.code, err.httpStatus, err.message, resolved.canonicalUrl);
+        await fail([key, recordKey], err.code, err.httpStatus, err.message, resolved.canonicalUrl, {
+          finalDomain: domainOf(finalUrl),
+          titleScore: expected?.title && resolved.title
+            ? titleMatchScore(expected.title, resolved.title)
+            : null,
+        });
         const summary = await lookupSummary([key, recordKey]);
         if (summary) {
           return summaryResult(
@@ -964,7 +992,15 @@ export async function fetchArticle(
   if (resolved.truncated && !truncatedContentIsReadable(content.paragraphs)) {
     await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", "no-content");
     const msg = "原文页面过大（超过 6MB），已读部分未提取到足够正文，请点“打开原文”在浏览器里看";
-    await fail([key, recordKey], "no-content", undefined, msg, resolved.canonicalUrl);
+    await fail([key, recordKey], "no-content", undefined, msg, resolved.canonicalUrl, {
+      extractionStrategy: content.strategy,
+      paragraphs: content.paragraphs.length,
+      chars: content.paragraphs.reduce((n, x) => n + x.length, 0),
+      titleScore: expected?.title && content.title
+        ? titleMatchScore(expected.title, content.title)
+        : null,
+      finalDomain: domainOf(finalUrl),
+    });
     throw new ArticleError(502, msg, "no-content");
   }
   if (
@@ -974,7 +1010,15 @@ export async function fetchArticle(
   ) {
     await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", "title-mismatch");
     const msg = `最终页面标题与新闻标题不一致（页面标题：“${content.title.slice(0, 60)}”），为防止张冠李戴，不展示该文`;
-    await fail([key, recordKey], "title-mismatch", undefined, msg, resolved.canonicalUrl);
+    await fail([key, recordKey], "title-mismatch", undefined, msg, resolved.canonicalUrl, {
+      extractionStrategy: content.strategy,
+      paragraphs: content.paragraphs.length,
+      chars: content.paragraphs.reduce((n, x) => n + x.length, 0),
+      titleScore: expected?.title && content.title
+        ? titleMatchScore(expected.title, content.title)
+        : null,
+      finalDomain: domainOf(finalUrl),
+    });
     throw new ArticleError(502, msg, "title-mismatch");
   }
 
@@ -1006,6 +1050,15 @@ export async function fetchArticle(
   await recordVerdict([key, recordKey], {
     verdict: "ok",
     canonicalUrl: resolved.canonicalUrl ?? finalUrl,
+    trace: {
+      ...traceBase(finalUrl),
+      extractionStrategy: content.strategy,
+      paragraphs: content.paragraphs.length,
+      chars: content.paragraphs.reduce((n, x) => n + x.length, 0),
+      titleScore: expected?.title && content.title
+        ? titleMatchScore(expected.title, content.title)
+        : null,
+    },
   });
   setCached(cacheKey, result);
   return result;

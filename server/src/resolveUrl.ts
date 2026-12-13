@@ -288,6 +288,29 @@ return (2 * inter) / (ga.size + gb.size);
 }
 
 /**
+* 标题匹配分数（阶段1.3第二批留痕）：只记录不判定，阈值冻结不变，
+* titlesMatch 逻辑不因此改变。归一化后相等=1；包含关系取长度比与
+* Dice 的较大者；栏目名前缀分段同理取最大；任一为空返回 null（未校验）。
+*/
+export function titleMatchScore(expected: string, actual: string): number | null {
+const e = normalizeTitle(expected);
+const a = normalizeTitle(actual);
+if (!e || !a) return null;
+const pair = (x: string, y: string): number => {
+if (x === y) return 1;
+let score = bigramDice(x, y);
+if (x.length >= 6 && (y.includes(x) || x.includes(y))) {
+score = Math.max(score, Math.min(x.length, y.length) / Math.max(x.length, y.length));
+}
+return score;
+};
+let best = pair(e, a);
+const eSegs = expected.split(/[·丨：:—]/).map((x) => normalizeTitle(x)).filter((x) => x.length >= 4);
+for (const es of eSegs) best = Math.max(best, pair(es, a));
+return Math.round(best * 10000) / 10000;
+}
+
+/**
 * 标题是否匹配：归一化后相等、一方包含另一方（长度≥6）、或 bigram Dice ≥ 0.45。
 * 期望标题为空时跳过校验（调用方自行承担）。
 */

@@ -11,7 +11,7 @@ import {
 } from "./limits";
 import { decompressCapped } from "./proxyFetch";
 import { extractArticleRegex, truncatedContentIsReadable } from "./article";
-import { extractPageTitle, titlesMatch } from "./resolveUrl";
+import { extractPageTitle, titleMatchScore, titlesMatch } from "./resolveUrl";
 
 // V2（2026-12-12）：默认 2MB 不变，文章页有界流式续读至解压 6MB。
 // 覆盖：流式上限、解压炸弹、超时、截断正文质量、超限恢复、普通页面不受影响。
@@ -189,5 +189,22 @@ describe("标题校验误杀修复（撇号截断）", () => {
         "Gunman bearing swastika kills one in targeted attack on Milwaukee mosque",
       ),
     ).toBe(false); // 发布方改题仍按保守口径拦截，不靠猜测放行
+  });
+});
+
+describe("titleMatchScore 留痕分数（阶段1.3第二批，只记录不判定）", () => {
+  test("相等=1、无关低分、空标题=null", () => {
+    expect(titleMatchScore("Senate passes funding bill", "Senate passes funding bill")).toBe(1);
+    const low = titleMatchScore("Senate passes funding bill to avert shutdown", "Radware Captcha Page");
+    expect(low).not.toBeNull();
+    expect(low!).toBeLessThan(0.45);
+    expect(titleMatchScore("", "Anything")).toBeNull();
+    expect(titleMatchScore("Anything", "")).toBeNull();
+  });
+  test("包含关系分数高于 Dice 阈值，与 titlesMatch 结论一致", () => {
+    const e = "菲律宾发生运钞车劫案";
+    const a = "菲律宾发生运钞车劫案 央视网";
+    expect(titlesMatch(e, a)).toBe(true);
+    expect(titleMatchScore(e, a)!).toBeGreaterThanOrEqual(0.45);
   });
 });

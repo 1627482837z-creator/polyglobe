@@ -180,3 +180,23 @@ describe("deriveReaderState 五态互斥（阶段1.3第一批）", () => {
     expect([...counts.values()].reduce((a, b) => a + b, 0)).toBe(cases.length);
   });
 });
+
+describe("判定留痕（阶段1.3第二批）：只记录不改判定", () => {
+  test("带留痕字段的判定五态不变，旧 parserVersion 不触发版本失效", () => {
+    const traced = verdict({
+      parserVersion: 1, extractionStrategy: "readability", paragraphs: 12,
+      chars: 3456, titleScore: 0.9123, finalDomain: "apnews.com",
+    });
+    expect(deriveReaderState(item, traced)).toBe("verified-failed");
+    expect(verdictIsFresh(traced)).toBe(true);
+    const okTraced = verdict({
+      verdict: "ok", category: null, httpStatus: null,
+      parserVersion: 2, extractionStrategy: "dom-article", paragraphs: 3,
+      chars: 216, titleScore: 1, finalDomain: "news.cctv.com",
+    });
+    expect(deriveReaderState(item, okTraced)).toBe("verified-full");
+    // 留痕缺失（旧记录 null）同样不影响判定
+    const legacy = verdict({ parserVersion: null, extractionStrategy: null });
+    expect(deriveReaderState(item, legacy)).toBe("verified-failed");
+  });
+});
