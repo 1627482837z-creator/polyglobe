@@ -619,8 +619,8 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     const group = new THREE.Group();
     scene.add(group);
 
-    scene.add(new THREE.AmbientLight(0xdfeaff, 0.55)); // 阶段1：自然纹理下压环境光，避免发灰
-    const dir = new THREE.DirectionalLight(0xfff1dd, 1.65); // 阶段1：暖白太阳光
+    scene.add(new THREE.AmbientLight(0xdfeaff, 0.85)); // 阶段1调亮：Ethan 反馈太暗，环境光 0.55→0.85 抬海洋/夜面可读性
+    const dir = new THREE.DirectionalLight(0xfff1dd, 1.9); // 阶段1调亮：暖白太阳光 1.65→1.9，适度上调不过曝
     dir.position.set(5, 3, 5);
     scene.add(dir);
 
@@ -666,7 +666,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
           `
           float sunAmt = dot(normalize(vLocalNormal), uSunDir);
           float dayF = smoothstep(-0.12, 0.18, sunAmt);
-          outgoingLight *= mix(vec3(0.30, 0.38, 0.54), vec3(1.0), dayF);
+          outgoingLight *= mix(vec3(0.42, 0.50, 0.66), vec3(1.0), dayF); // 阶段1调亮：夜面地板抬高，昼夜过渡保留不洗白
           outgoingLight += texture2D(uNight, vGlobeUv).rgb * (1.0 - dayF) * 0.85;
           #include <opaque_fragment>`,
         );
