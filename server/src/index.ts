@@ -31,6 +31,7 @@ const MIME: Record<string, string> = {
   ".ico": "image/x-icon",
   ".woff2": "font/woff2",
   ".map": "application/json",
+  ".webp": "image/webp",
 };
 
 function json(data: unknown, status = 200): Response {
@@ -46,8 +47,19 @@ async function serveStatic(pathname: string): Promise<Response | null> {
   const file = Bun.file(join(CLIENT_DIST, rel));
   if (await file.exists()) {
     const ext = rel.slice(rel.lastIndexOf("."));
+    // 首开修复：此前静态文件无缓存头，纹理/bundle 每次首开都可能重下。
+    // 带 hash 的 assets 不可变长缓存；地球纹理/瓦片用版本 query 失效，缓存一周；
+    // index.html 不缓存，保证拿到最新 bundle 引用。
+    const cache =
+      rel === "index.html"
+        ? "no-cache"
+        : rel.startsWith("assets/")
+          ? "public, max-age=31536000, immutable"
+          : rel.startsWith("earth") || rel.startsWith("tiles/")
+            ? "public, max-age=604800, immutable"
+            : "public, max-age=3600";
     return new Response(file, {
-      headers: { "Content-Type": MIME[ext] ?? "application/octet-stream" },
+      headers: { "Content-Type": MIME[ext] ?? "application/octet-stream", "Cache-Control": cache },
     });
   }
   // SPA 回退：未知路径返回 index.html（前端路由用）

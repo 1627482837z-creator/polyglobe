@@ -688,22 +688,31 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     // 失败保留占位不白屏。桌面 4096×2048，窄屏 2048×1024 控制显存。
     // 经度对齐：球面 UV 在经度 L 处 u=(L+90)/360，等距圆柱图 x=(L+180)/360，
     // 故 offset.x=0.25，与程序化纹理的画布偏移等价，标记落点不变。
-    new THREE.TextureLoader().load(
-      width < 640 ? "/earth-2048.webp" : "/earth-4096.webp",
-      (tex) => {
-        tex.colorSpace = THREE.SRGBColorSpace;
-        tex.wrapS = THREE.RepeatWrapping;
-        tex.offset.x = 0.25;
-        tex.anisotropy = Math.max(1, Math.min(8, renderer.capabilities.getMaxAnisotropy()));
-        const old = globeMat.map;
-        globeMat.map = tex;
-        globeMat.needsUpdate = true;
-        old?.dispose();
-        if (stateRef.current) stateRef.current.dirty = true;
-      },
-      undefined,
-      () => { /* 加载失败保留程序化纹理 */ },
-    );
+    // 首开修复：渐进加载。先上 2048 版（127KB，index.html 已预加载）尽快
+    // 呈现 NASA 地球，桌面再异步换 4096 版；任一失败重试一次，仍失败才
+    // 保留上一层（占位或 2048），不长期停留原程序化模型。
+    const applyEarthTex = (tex: THREE.Texture) => {
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.offset.x = 0.25;
+      tex.anisotropy = Math.max(1, Math.min(8, renderer.capabilities.getMaxAnisotropy()));
+      const old = globeMat.map;
+      globeMat.map = tex;
+      globeMat.needsUpdate = true;
+      old?.dispose();
+      if (stateRef.current) stateRef.current.dirty = true;
+    };
+    const loadEarthTex = (url: string, onOk?: () => void, retried = false) => {
+      new THREE.TextureLoader().load(
+        url,
+        (tex) => { applyEarthTex(tex); onOk?.(); },
+        undefined,
+        () => { if (!retried) loadEarthTex(url, onOk, true); },
+      );
+    };
+    loadEarthTex("/earth-2048.webp?v=20261213", () => {
+      if (width >= 640) loadEarthTex("/earth-4096.webp?v=20261213");
+    });
     // 地球视觉升级阶段2：适度地形法线贴图。数据源 NOAA ETOPO1
     // 1 弧分全球地形模型（CC0 公共领域，标注来源见页脚），等距圆柱
     // 同投影。自生成法线：仅陆地高程参与，海平面以下钳制为平面，
@@ -711,7 +720,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     // 窄屏 2048×1024，异步加载失败则无地形效果、不影响阅读。
     // 经度偏移与彩色纹理一致 offset.x=0.25，标记落点不变。
     new THREE.TextureLoader().load(
-      width < 640 ? "/earth-normal-2048.webp" : "/earth-normal-4096.webp",
+      width < 640 ? "/earth-normal-2048.webp?v=20261213" : "/earth-normal-4096.webp?v=20261213",
       (tex) => {
         tex.wrapS = THREE.RepeatWrapping;
         tex.offset.x = 0.25;
