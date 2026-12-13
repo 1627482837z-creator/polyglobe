@@ -2,6 +2,7 @@ import type { ChannelDef } from "./channels";
 import type { NewsItem } from "./schema";
 import { decodeEntities } from "./decodeEntities";
 import { classifyPublishedTime } from "./publishedTime";
+import { isTitleEchoSummary } from "./summaryGovernance";
 import { readBodyCapped } from "./limits";
 import {
   ProxyTunnelError,
@@ -146,7 +147,11 @@ export function parseFeedDate(raw: string): number {
 /** RSS 摘要清洗：去标签/实体、限长；链接列表型 description
  * （Google News 常把相关报道链接塞进 description）直接拒绝，
  * 避免把推荐列表当摘要（阶段2）。 */
-export function cleanFeedSummary(raw: string | null, title: string): string | undefined {
+export function cleanFeedSummary(
+  raw: string | null,
+  title: string,
+  source?: string,
+): string | undefined {
   if (!raw) return undefined;
   const anchorCount = (raw.match(/<a\s/gi) ?? []).length;
   if (anchorCount > 3) return undefined;
@@ -154,6 +159,9 @@ export function cleanFeedSummary(raw: string | null, title: string): string | un
     .replace(/\s+/g, " ")
     .trim();
   if (text.length < 30 || text === title) return undefined;
+  // 阶段1.3第三批：标题回声（标题+媒体名/样板尾巴）不入库、不下发，
+  // 避免 SUCCESS_SUMMARY 虚高；纠正虚假指标，非摘要能力退步。
+  if (isTitleEchoSummary(text, title, source)) return undefined;
   if (/^(相关阅读|推荐阅读|related)/i.test(text)) return undefined;
   return text.slice(0, 2000);
 }
@@ -185,8 +193,8 @@ function parseRss(xml: string, opts: { sourceId?: string; fetchedAtMs?: number }
       fetchedAtMs: opts.fetchedAtMs,
     });
     const encoded = pickTag(block, "content:encoded");
-    const summaryFromContent = cleanFeedSummary(encoded, title);
-    const summary = summaryFromContent ?? cleanFeedSummary(pickTag(block, "description"), title);
+    const summaryFromContent = cleanFeedSummary(encoded, title, source);
+    const summary = summaryFromContent ?? cleanFeedSummary(pickTag(block, "description"), title, source);
     items.push({
       rank: 0, title, url: link, source, ...time,
       ...(summary

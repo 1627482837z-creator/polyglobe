@@ -115,10 +115,11 @@ export type ArticleVerdict = {
   reason: string | null;
   checkedAt: number;
   expiresAt: number;
-  /** 全文失败但有合格摘要（非标题回声、标题/来源核对通过）时为 true。
-   * 阶段1.3第一批只立契约：判定表尚无此列，恒 undefined，summary-only
-   * 实际计数为 0；第三批摘要治理才回写，届时才可能出现该态。 */
-  summaryQualified?: boolean;
+  /** 全文失败但有合格摘要（非标题回声、标题/来源核对通过）时为 1/true。
+   * 阶段1.3第三批起回写（0013 列）；旧判定 null=未回写，不伪造。 */
+  summaryQualified?: boolean | number | null;
+  /** 合格摘要来源类型（第三批留痕）；无合格摘要为 null。 */
+  summaryKind?: string | null;
   /** 阶段1.3第二批判定留痕：只记录不改判定；parserVersion 不启用
    * 版本失效（旧判定仍按 TTL），缺失为 null（留痕上线前旧记录）。 */
   parserVersion?: number | null;
@@ -185,6 +186,9 @@ export async function recordVerdict(
     reason?: string;
     canonicalUrl?: string;
     trace?: VerdictTrace;
+    /** 第三批：全文失败但有合格摘要时回写，派生 summary-only */
+    summaryQualified?: boolean;
+    summaryKind?: string | null;
   },
 ): Promise<void> {
   const now = Date.now();
@@ -207,6 +211,12 @@ export async function recordVerdict(
         chars: input.trace?.chars ?? null,
         titleScore: input.trace?.titleScore ?? null,
         finalDomain: input.trace?.finalDomain ?? null,
+        summaryQualified:
+          input.verdict === "failed" && input.summaryQualified ? 1 : null,
+        summaryKind:
+          input.verdict === "failed" && input.summaryQualified
+            ? (input.summaryKind ?? null)
+            : null,
               };
       await db
         .insert(articleVerdicts)
@@ -370,5 +380,23 @@ export async function domainCircuitOpen(host: string): Promise<{ open: boolean; 
     return domainCircuitDecision(rows as ArticleVerdict[], host);
   } catch {
     return { open: false, failures: 0 };
+  }
+}
+
+/** 第三批：负缓存命中且合格摘要存在时，只补写摘要状态列，
+ * 不刷新 checkedAt/TTL、不改变原失败判定。 */
+export async function updateVerdictSummary(
+  keys: string[],
+  summaryKind: string | null,
+): Promise<void> {
+  try {
+    for (const urlKey of [...new Set(keys.filter(Boolean))]) {
+      await db
+        .update(articleVerdicts)
+        .set({ summaryQualified: 1, summaryKind })
+        .where(eq(articleVerdicts.urlKey, urlKey));
+    }
+  } catch (err) {
+    console.warn("[verdict] 摘要状态回写失败（不阻塞阅读）:", (err as Error).message);
   }
 }

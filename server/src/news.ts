@@ -21,6 +21,7 @@ import { pruneHotData, recordSnapshotHistory } from "./hot";
 import { fetchChannelTop10, normalizeUrl } from "./rss";
 import { channelSnapshots, feedBodies, translations, type NewsItem } from "./schema";
 import { itemKey } from "./translate";
+import { qualifySummary } from "./summaryGovernance";
 
 /** R-02：单次刷新总超时预算 120 秒（服务端 idleTimeout 也是 120 秒）。 */
 export const REFRESH_BUDGET_MS = 110_000;
@@ -525,12 +526,24 @@ async function refreshNewsInner(startedAt: number): Promise<{
         try {
           for (const it of items) {
             if (!it.summary) continue;
+            // 第三批入库双重核对：标题回声/标题来源不一致不落库
+            if (
+              !qualifySummary({
+                paragraphs: [it.summary],
+                storedTitle: it.title,
+                storedSource: it.source,
+                expectedTitle: it.title,
+                expectedSource: it.source,
+              }).qualified
+            )
+              continue;
             for (const u of [it.canonicalUrl, it.originalUrl, it.url]) {
               if (!u) continue;
               const values = {
                 urlKey: normalizeUrl(u), title: it.title, source: it.source,
                 paragraphsJson: JSON.stringify([it.summary]),
                 imagesJson: "[]", fetchedAt,
+                summaryKind: it.summaryKind ?? null,
               };
               await db.insert(feedBodies).values(values)
                 .onConflictDoUpdate({ target: feedBodies.urlKey, set: values });

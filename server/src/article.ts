@@ -30,6 +30,7 @@ import {
   type UrlFailureCode,
 } from "./resolveUrl";
 import { feedBodies, urlResolutions } from "./schema";
+import { qualifySummary, type SummaryKind } from "./summaryGovernance";
 import { eq, inArray } from "drizzle-orm";
 import {
   classifyArticleFailure,
@@ -37,6 +38,7 @@ import {
   FAILURE_CATEGORY_LABELS,
   getFreshVerdict,
   recordVerdict,
+  updateVerdictSummary,
   type ArticleFailureCategory,
   type VerdictTrace,
 } from "./articleVerdicts";
@@ -56,6 +58,8 @@ export type ArticleResult = {
   extraction?: { strategy: string; pollutionRate: number };
   /** SUCCESS_SUMMARY 时为 true：只是 RSS 摘要，不是全文 */
   summaryOnly?: boolean;
+  /** 摘要来源类型（第三批）：SUCCESS_SUMMARY 时返回，永不计全文 */
+  summaryKind?: SummaryKind;
   /** 摘要降级时全文失败的真实原因 */
   fullTextFailure?: string;
   url: string;
@@ -777,15 +781,43 @@ export function contentStatusForCategory(
   }
 }
 
-async function lookupSummary(keys: string[]): Promise<string[] | null> {
+export type QualifiedSummary = {
+  paragraphs: string[];
+  summaryKind: SummaryKind;
+};
+
+/**
+ * 查合格摘要（第三批）：按 URL 命中后必须核对库中标题/来源与期望
+ * 标题/来源一致，且非标题回声，才返回；不合格（回声/错位）视为
+ * 无摘要，走如实失败，绝不把标题重复包装成摘要成功。
+ * 旧行 summary_kind 为 null 时按 rss-description 标注（feed_bodies
+ * 历史来源即 RSS description/content，段落形态无法区分时取保守值）。
+ */
+async function lookupSummary(
+  keys: string[],
+  expected?: { title?: string; source?: string },
+): Promise<QualifiedSummary | null> {
   try {
     const rows = await db.select().from(feedBodies)
       .where(inArray(feedBodies.urlKey, [...new Set(keys)]));
     for (const row of rows) {
       const paras = JSON.parse(row.paragraphsJson) as unknown;
-      if (Array.isArray(paras) && paras.length && paras.every((x) => typeof x === "string")) {
-        return paras as string[];
+      if (!Array.isArray(paras) || !paras.length || !paras.every((x) => typeof x === "string")) {
+        continue;
       }
+      const q = qualifySummary({
+        paragraphs: paras as string[],
+        storedTitle: row.title,
+        storedSource: row.source,
+        expectedTitle: expected?.title,
+        expectedSource: expected?.source,
+      });
+      if (!q.qualified) continue;
+      return {
+        paragraphs: paras as string[],
+        summaryKind:
+          row.summaryKind === "rss-content" ? "rss-content" : "rss-description",
+      };
     }
   } catch (err) {
     console.warn("[article] RSS摘要查询失败（不阻塞）：", (err as Error).message);
@@ -795,16 +827,17 @@ async function lookupSummary(keys: string[]): Promise<string[] | null> {
 
 function summaryResult(
   base: { url: string; finalUrl: string; canonicalUrl?: string; title: string; source?: string },
-  paragraphs: string[],
+  summary: QualifiedSummary,
   failure: string,
 ): ArticleResult {
   return {
     parserVersion: ARTICLE_PARSER_VERSION,
     contentStatus: "SUCCESS_SUMMARY",
     summaryOnly: true,
+    summaryKind: summary.summaryKind,
     fullTextFailure: failure,
     url: base.url, finalUrl: base.finalUrl, canonicalUrl: base.canonicalUrl,
-    title: base.title, paragraphs, images: [], source: base.source,
+    title: base.title, paragraphs: summary.paragraphs, images: [], source: base.source,
     fetchedAt: new Date().toISOString(),
   };
 }
@@ -847,8 +880,12 @@ export async function fetchArticle(
     const verdict = await getFreshVerdict(key);
     if (verdict?.verdict === "failed") {
       const category = verdict.category ?? "http-error";
-      const summary = await lookupSummary([key]);
+      const summary = await lookupSummary([key], expected);
       if (summary) {
+        // 第三批：合格摘要回写 summary-only（不刷新判定 TTL）
+        if (!verdict.summaryQualified) {
+          await updateVerdictSummary([key], summary.summaryKind);
+        }
         return summaryResult(
           { url: key, finalUrl: verdict.canonicalUrl ?? key, canonicalUrl: verdict.canonicalUrl ?? undefined, title: expected?.title ?? "（无标题）", source: expected?.source },
           summary,
@@ -873,7 +910,7 @@ export async function fetchArticle(
   if (!opts?.force) {
     const circuit = await domainCircuitOpen(u.hostname.toLowerCase());
     if (circuit.open) {
-      const summary = await lookupSummary([key]);
+      const summary = await lookupSummary([key], expected);
       const reason = `原文站 ${u.hostname} 近期多次抓取失败（${circuit.failures} 次），已熔断至 ${new Date(circuit.until!).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}，期间不再请求原文站；点“重试”可强制抓取`;
       if (summary) {
         return summaryResult(
@@ -891,6 +928,7 @@ export async function fetchArticle(
     reason: string,
     canonicalUrl?: string,
     trace?: VerdictTrace,
+    summary?: QualifiedSummary | null,
   ) => {
     await recordVerdict(keys, {
       verdict: "failed",
@@ -900,6 +938,9 @@ export async function fetchArticle(
       canonicalUrl,
       // 留痕只记录不改判定：默认记解析器版本与最终域名
       trace: { ...traceBase(canonicalUrl ?? key), ...trace },
+      // 第三批：有合格摘要回写 summary-only（永不计全文）
+      summaryQualified: Boolean(summary),
+      summaryKind: summary?.summaryKind ?? null,
     });
   };
 
@@ -919,6 +960,10 @@ export async function fetchArticle(
     } else if (!resolved.googleNewsUrl) {
       await recordResolution(key, undefined, expected?.source, "failed", resolved.failureCode);
     }
+    const summary = await lookupSummary(
+      [key, ...(resolved.canonicalUrl ? [normalizeUrl(resolved.canonicalUrl)] : [])],
+      expected,
+    );
     // 失败回写：请求键 + canonical 键都记，列表叠加与负缓存都能命中
     await fail(
       [key, ...(resolved.canonicalUrl ? [normalizeUrl(resolved.canonicalUrl)] : [])],
@@ -926,9 +971,8 @@ export async function fetchArticle(
       resolved.httpStatus,
       resolved.failureReason,
       resolved.canonicalUrl,
-    );
-    const summary = await lookupSummary(
-      [key, ...(resolved.canonicalUrl ? [normalizeUrl(resolved.canonicalUrl)] : [])],
+      undefined,
+      summary,
     );
     if (summary) {
       return summaryResult(
@@ -971,13 +1015,13 @@ export async function fetchArticle(
       }
       if (!content!) {
         await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", err.code);
+        const summary = await lookupSummary([key, recordKey], expected);
         await fail([key, recordKey], err.code, err.httpStatus, err.message, resolved.canonicalUrl, {
           finalDomain: domainOf(finalUrl),
           titleScore: expected?.title && resolved.title
             ? titleMatchScore(expected.title, resolved.title)
             : null,
-        });
-        const summary = await lookupSummary([key, recordKey]);
+        }, summary);
         if (summary) {
           return summaryResult(
             { url: key, finalUrl, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? resolved.title ?? "（无标题）", source: expected?.source },
@@ -992,6 +1036,8 @@ export async function fetchArticle(
   if (resolved.truncated && !truncatedContentIsReadable(content.paragraphs)) {
     await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", "no-content");
     const msg = "原文页面过大（超过 6MB），已读部分未提取到足够正文，请点“打开原文”在浏览器里看";
+    // 第三批统一降级：截断门失败也走合格摘要（此前直接抛错）
+    const summary = await lookupSummary([key, recordKey], expected);
     await fail([key, recordKey], "no-content", undefined, msg, resolved.canonicalUrl, {
       extractionStrategy: content.strategy,
       paragraphs: content.paragraphs.length,
@@ -1000,7 +1046,13 @@ export async function fetchArticle(
         ? titleMatchScore(expected.title, content.title)
         : null,
       finalDomain: domainOf(finalUrl),
-    });
+    }, summary);
+    if (summary) {
+      return summaryResult(
+        { url: key, finalUrl, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? content.title ?? "（无标题）", source: expected?.source },
+        summary, msg,
+      );
+    }
     throw new ArticleError(502, msg, "no-content");
   }
   if (
@@ -1010,6 +1062,9 @@ export async function fetchArticle(
   ) {
     await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", "title-mismatch");
     const msg = `最终页面标题与新闻标题不一致（页面标题：“${content.title.slice(0, 60)}”），为防止张冠李戴，不展示该文`;
+    // 第三批统一降级：标题不一致也走合格摘要，但摘要核对以期望
+    // 标题/来源为准，错位摘要会被 qualifySummary 拒绝。
+    const summary = await lookupSummary([key, recordKey], expected);
     await fail([key, recordKey], "title-mismatch", undefined, msg, resolved.canonicalUrl, {
       extractionStrategy: content.strategy,
       paragraphs: content.paragraphs.length,
@@ -1018,7 +1073,13 @@ export async function fetchArticle(
         ? titleMatchScore(expected.title, content.title)
         : null,
       finalDomain: domainOf(finalUrl),
-    });
+    }, summary);
+    if (summary) {
+      return summaryResult(
+        { url: key, finalUrl, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? "（无标题）", source: expected?.source },
+        summary, msg,
+      );
+    }
     throw new ArticleError(502, msg, "title-mismatch");
   }
 

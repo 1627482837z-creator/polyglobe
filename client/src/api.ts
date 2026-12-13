@@ -288,6 +288,7 @@ export type Article = {
   parserVersion?: number;
   contentStatus?: string;
   summaryOnly?: boolean;
+  summaryKind?: string;
   fullTextFailure?: string;
 };
 

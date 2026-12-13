@@ -101,6 +101,10 @@ export const articleVerdicts = sqliteTable("article_verdicts", {
   chars: integer("chars"),
   titleScore: real("title_score"),
   finalDomain: text("final_domain"),
+  // 阶段1.3第三批摘要治理（0013 加法迁移）：全文失败但有合格摘要时
+  // summaryQualified=1，派生 summary-only（永不计全文）；旧判定 null。
+  summaryQualified: integer("summary_qualified"),
+  summaryKind: text("summary_kind"),
   });
 
 /** RSS 摘要/全文（feed_bodies，0009 建表）：阶段2 摘要降级用，
@@ -112,6 +116,8 @@ export const feedBodies = sqliteTable("feed_bodies", {
   paragraphsJson: text("paragraphs_json").notNull(),
   imagesJson: text("images_json").notNull().default("[]"),
   fetchedAt: integer("fetched_at").notNull(),
+  // 阶段1.3第三批：摘要来源类型，旧行 null 不伪造
+  summaryKind: text("summary_kind"),
 });
 
 /** 正文翻译缓存，(article_key, lang) 复合主键；translated_json 为译文段落 JSON 数组。 */
