@@ -391,7 +391,9 @@ button { font-family: var(--font); }
   display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
   padding: 16px 18px 10px; border-bottom: 1px solid var(--glass-border);
 }
-.detail-head h2 { margin: 0; font-size: 19px; }
+.detail-head > div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.detail-head > .icon-btn { flex: none; }
+.detail-head h2 { margin: 0; font-size: 19px; color: var(--text); }
 .detail-sub { font-size: 12px; color: var(--accent-text); font-weight: 700; }
 .detail-meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
 /* 来源供给受限说明：灰色小字，非故障警告样式 */
@@ -415,8 +417,8 @@ button { font-family: var(--font); }
 }
 .detail-list li .detail-link:active { transform: translateX(2px) scale(0.99); }
 .detail-rank { font-weight: 800; color: var(--accent-text); min-width: 20px; text-align: center; }
-.detail-title { flex: 1; font-size: 14px; line-height: 1.5; }
-.detail-source { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.detail-title { flex: 1; min-width: 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.detail-source { font-size: 11.5px; color: var(--muted); max-width: 36%; overflow-wrap: anywhere; }
 
 /* ---------- 站内阅读弹窗 ---------- */
 .modal-backdrop-top { z-index: 90; }
@@ -518,6 +520,21 @@ html[data-theme="dark"] .badge-readable {
   .hud { font-size: 12px; padding: 6px 10px; top: 12px; bottom: auto; }
   .hud-legend { font-size: 11px; gap: 8px; }
   .modal-backdrop { align-items: flex-end; padding: 0; }
+  /* 徽章可换行，标题和来源各自使用整行，时间长度不再影响标题宽度。 */
+  .detail-list li .detail-link { flex-wrap: wrap; align-items: center; gap: 5px 8px; }
+  .detail-link > .detail-title, .detail-link > .detail-source {
+    flex: 0 0 100%; max-width: 100%; white-space: normal;
+  }
+  .detail-link > .detail-title { font-size: 15px; font-weight: 600; }
+  .detail-link > .detail-source { font-size: 12px; line-height: 1.45; }
+  .detail-link > .detail-rank { min-width: 0; font-size: 14px; }
+  .detail-link > .badge-failed { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+  .detail-card .detail-head { position: relative; max-height: 46dvh; overflow-y: auto; }
+  .detail-card .detail-head > .icon-btn { position: absolute; right: 12px; top: 10px; }
+  .detail-card .detail-head h2, .detail-card .detail-meta { padding-right: 42px; }
+  .stream-title, .stream-meta { overflow-wrap: anywhere; }
+  .topbar .icon-btn.mobile-only { width: auto; flex: none; padding: 0 7px; white-space: nowrap; }
+  .topbar .brand { align-items: center; }
   .detail-card {
     /* 移动端卡死修复：86dvh → 80dvh，卡片顶往下让 6dvh，给遮罩留出可点条带 */
     width: 100%; max-height: 80vh; max-height: 80dvh;
@@ -623,7 +640,25 @@ html[data-theme="dark"] .badge-failed { color: #fda29b; background: rgba(240, 68
 .sidebar .filter-row { padding: 6px 10px 2px; }
 @media (max-width: 640px) {
   .detail-head { padding: 12px 12px 8px; }
+  .topbar { padding: 8px 10px; }
+  .brand { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; }
+  .brand > .mobile-only { grid-row: span 2; }
+  .brand-title { font-size: clamp(14px, 4vw, 16px); }
+  .topbar-actions { gap: 4px; justify-content: space-between; }
+  .topbar-actions > button[data-glass-host] { font-size: 13px; padding-inline: 8px; }
+  .topbar-actions > .control { font-size: 12px; padding-inline: 2px; }
   .filter-row .chip { padding: 4px 10px; }
+}
+@media (max-width: 359px) {
+  .topbar { padding-inline: 6px; }
+  .topbar-actions > button[data-glass-host] { padding-inline: 4px; font-size: 12px; }
+  .topbar .mobile-btn-label { display: none; }
+  .topbar .icon-btn.mobile-only { width: 36px; }
+}
+@media (max-width: 960px) and (max-height: 480px) {
+  .detail-card .detail-head { max-height: 36dvh; }
+  .detail-card .detail-foot { padding-block: 5px; }
+  .detail-card .detail-close-btn { padding-block: 7px; }
 }
 .view-tools,.near-only { display:flex; padding:6px 12px; gap:8px; font-size:12px }
 .layer-panel { flex:none; max-height:33%; overflow:auto; border-bottom:1px solid var(--glass-border) }
