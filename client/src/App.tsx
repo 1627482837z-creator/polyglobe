@@ -23,6 +23,17 @@ import {
 import type { GlobeLayers, QualityTier } from "./Globe";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ReaderBody } from "./ReaderBody";
+import {
+  DEFAULT_NEWS_FILTER,
+  filterNews,
+  isFilterActive,
+  relativeTime,
+  sanitizeNewsFilter,
+  sourceCounts,
+  type LinkKindFilter,
+  type NewsFilter,
+  type TimeFilter,
+} from "./newsFilter";
 import { GlassButton, GlassCard } from "./components/liquid-glass/index";
 
 // R-15：Three.js 打包 839kB 单包，首屏必须全量下载。Globe 动态加载，
@@ -61,6 +72,8 @@ type Prefs = {
   selectedId: string | null;
   leftCollapsed: boolean;
   rightCollapsed: boolean;
+  /** 阶段3.1 筛选偏好（加法字段，旧偏好无此字段落回默认） */
+  filter: NewsFilter;
 };
 
 const DEFAULT_PREFS: Prefs = {
@@ -70,6 +83,7 @@ const DEFAULT_PREFS: Prefs = {
   selectedId: "global",
   leftCollapsed: false,
   rightCollapsed: false,
+  filter: DEFAULT_NEWS_FILTER,
 };
 
 function loadPrefs(): Prefs {
@@ -77,7 +91,7 @@ function loadPrefs(): Prefs {
     const raw = localStorage.getItem(LS_PREFS);
     if (!raw) return DEFAULT_PREFS;
     const parsed = JSON.parse(raw);
-    const prefs = { ...DEFAULT_PREFS, ...parsed, layers: { ...DEFAULT_PREFS.layers, ...(parsed.layers ?? {}) } };
+    const prefs = { ...DEFAULT_PREFS, ...parsed, layers: { ...DEFAULT_PREFS.layers, ...(parsed.layers ?? {}) }, filter: sanitizeNewsFilter(parsed.filter) };
     // 2026-12-11 收窄：旧偏好里可能还存着已下线的语言（如 ja），
     // 下拉框里已没有它，留着会导致 select 值对不上、翻译请求被 400，
     // 统一落回“原文”。
@@ -654,19 +668,23 @@ export default function App() {
   }, [reader]);
   const renderDetailChannel = detailChannel ?? lastDetailChannelRef.current;
   const renderReader = reader ?? lastReaderRef.current;
-  const [detailSort, setDetailSort] = useState<"readable" | "rank">("readable");
-  // 详情卡排序（紧急修复）：已解析/直连文章默认排在前面——Google News 条目占
-  // 绝大多数且读不了正文，按原 rank 排用户点到的前 10 条全是失败态；
-  // 已验证优先（已验证全文→待验证→其余）让能读的文章先被看到（正文能否抓到取决于原站，未验证不承诺可读），rank 顺序可用切换恢复。
-  const detailItems = useMemo(() => {
-    const items = renderDetailChannel?.items ?? [];
-    if (detailSort === "rank") return [...items].sort((a, b) => a.rank - b.rank);
-    const tier = (it: NewsItem) => {
-      const st = getReaderState(it);
-      return st === "verified-full" ? 0 : st === "unverified" ? 1 : 2;
-    };
-    return [...items].sort((a, b) => tier(a) - tier(b) || a.rank - b.rank);
-  }, [renderDetailChannel, detailSort]);
+  // 阶段3.1 筛选：纯前端展示过滤，偏好持久化；不改变翻译队列
+  // （翻译仍按频道全量可见标题）、未读与浏览上报。
+  const newsFilter = prefs.filter;
+  const updateFilter = useCallback(
+    (patch: Partial<NewsFilter>) =>
+      setPrefs((p) => ({ ...p, filter: { ...p.filter, ...patch } })),
+    [],
+  );
+  const detailFilterResult = useMemo(
+    () => filterNews(renderDetailChannel?.items ?? [], newsFilter),
+    [renderDetailChannel, newsFilter],
+  );
+  const detailItems = detailFilterResult.items;
+  const detailSources = useMemo(
+    () => sourceCounts(renderDetailChannel?.items ?? []),
+    [renderDetailChannel],
+  );
   // 五态计数（阶段1.3第一批）：互斥、和=总数；摘要永不计入全文。
   const detailCounts = useMemo(() => {
     const items = renderDetailChannel?.items ?? [];
@@ -688,6 +706,17 @@ export default function App() {
     return counts;
   }, [renderDetailChannel]);
   const globalChannel = channels.find((c) => c.id === "global");
+  // 全球流只同步时间筛选（简约不堆控件），来源/状态筛选仅详情卡。
+  const globalItems = useMemo(
+    () =>
+      filterNews(globalChannel?.items ?? [], {
+        ...DEFAULT_NEWS_FILTER,
+        time: newsFilter.time,
+        includeUncertain: newsFilter.includeUncertain,
+        sort: "rank",
+      }).items,
+    [globalChannel, newsFilter.time, newsFilter.includeUncertain],
+  );
 
   // ---------- 翻译（标题：只翻当前可见页面） ----------
   // 作用域（2026-12-10 收窄，2026-12-11 删播报后剩两处；2026-12-12 热点区
@@ -1484,8 +1513,17 @@ export default function App() {
             </button>
           </div>
           {(!prefs.rightCollapsed || mobileRightOpen) && (
+            <div className="filter-row" role="group" aria-label="全球流时间筛选">
+              {([["all", "全部"], ["1h", "近1小时"], ["6h", "近6小时"], ["24h", "近24小时"], ["date-only", "仅有日期"], ["uncertain", "时间不确定"]] as [TimeFilter, string][]).map(([v, label]) => (
+                <button key={v} type="button" className={`chip ${newsFilter.time === v ? "active" : ""}`}
+                  aria-pressed={newsFilter.time === v} onClick={() => updateFilter({ time: v })}>{label}</button>
+              ))}
+              <span className="filter-count">{globalItems.length}/{globalChannel?.items.length ?? 0}</span>
+            </div>
+          )}
+          {(!prefs.rightCollapsed || mobileRightOpen) && (
             <div className="stream" ref={rightStreamRef} onScroll={saveScroll}>
-              {globalChannel?.items.map((it, idx) => (
+              {globalItems.map((it, idx) => (
                 <button
                   key={it.url}
                   type="button"
@@ -1509,6 +1547,11 @@ export default function App() {
                 </button>
               ))}
               {!globalChannel && <div className="empty">暂无数据</div>}
+              {globalChannel && globalItems.length === 0 && (
+                <div className="empty">当前时间筛选下无条目
+                  <button type="button" className="chip" onClick={() => updateFilter({ time: "all" })}>清除时间筛选</button>
+                </div>
+              )}
             </div>
           )}
           {/* ---------- 热点发现：放右侧栏全球头条流下方 ----------
@@ -1630,24 +1673,59 @@ export default function App() {
                     来源供给受限 · {renderDetailChannel.supplyLimited}
                   </div>
                 )}
-                <div className="detail-sort">
-                  <button
-                    type="button"
-                    className={`chip ${detailSort === "readable" ? "active" : ""}`}
-                    onClick={() => setDetailSort("readable")}
-                    aria-pressed={detailSort === "readable"}
-                    title="已验证全文在前，其次待验证（已解析/直连），其余在后"
-                  >
-                    已验证优先
-                  </button>
-                  <button
-                    type="button"
-                    className={`chip ${detailSort === "rank" ? "active" : ""}`}
-                    onClick={() => setDetailSort("rank")}
-                    aria-pressed={detailSort === "rank"}
-                  >
-                    按排名
-                  </button>
+                <div className="detail-filters">
+                  <div className="filter-row" role="group" aria-label="排序">
+                    {([["readable", "已验证优先"], ["rank", "按排名"], ["latest", "最新"]] as const).map(([v, label]) => (
+                      <button key={v} type="button" className={`chip ${newsFilter.sort === v ? "active" : ""}`}
+                        aria-pressed={newsFilter.sort === v} onClick={() => updateFilter({ sort: v })}
+                        title={v === "readable" ? "已验证全文在前，其次待验证（已解析/直连），其余在后" : v === "latest" ? "仅 exact 时间参与新旧排序，其余沉底" : undefined}>{label}</button>
+                    ))}
+                    <span className="filter-count">筛后 {detailItems.length} / 共 {detailFilterResult.total} 篇</span>
+                    {isFilterActive(newsFilter) && (
+                      <button type="button" className="chip" onClick={() => updateFilter({ ...DEFAULT_NEWS_FILTER, sort: newsFilter.sort })}>清除筛选</button>
+                    )}
+                  </div>
+                  <div className="filter-row" role="group" aria-label="时间筛选">
+                    {([["all", "全部时间"], ["1h", "近1小时"], ["6h", "近6小时"], ["24h", "近24小时"], ["date-only", "仅有日期"], ["uncertain", "时间不确定"]] as [TimeFilter, string][]).map(([v, label]) => (
+                      <button key={v} type="button" className={`chip ${newsFilter.time === v ? "active" : ""}`}
+                        aria-pressed={newsFilter.time === v} onClick={() => updateFilter({ time: v })}
+                        title={v === "date-only" ? "只有日期、没有精确发布时间，不参与小时级判断" : undefined}>{label}</button>
+                    ))}
+                    {(newsFilter.time === "1h" || newsFilter.time === "6h" || newsFilter.time === "24h") && (
+                      <button type="button" className={`chip ${newsFilter.includeUncertain ? "active" : ""}`}
+                        aria-pressed={newsFilter.includeUncertain}
+                        onClick={() => updateFilter({ includeUncertain: !newsFilter.includeUncertain })}>
+                        含时间不确定{detailFilterResult.uncertainExcluded > 0 ? `（另有 ${detailFilterResult.uncertainExcluded} 条未计入）` : ""}
+                      </button>
+                    )}
+                    {detailFilterResult.dateOnlyExcluded > 0 && (
+                      <span className="filter-note">另有 {detailFilterResult.dateOnlyExcluded} 条仅有日期未计入小时筛选</span>
+                    )}
+                  </div>
+                  <div className="filter-row" role="group" aria-label="阅读状态筛选">
+                    {([["verified-full", `已验证全文 ${detailCounts.verifiedFull}`], ["summary-only", `仅摘要 ${detailCounts.summaryOnly}`], ["unverified", `待验证 ${detailCounts.unverified}`], ["verified-failed", `已验证失败 ${detailCounts.verifiedFailed}`], ["unresolvable", `无法解析 ${detailCounts.unresolvable}`]] as const).map(([v, label]) => (
+                      <button key={v} type="button" className={`chip ${newsFilter.states.includes(v) ? "active" : ""}`}
+                        aria-pressed={newsFilter.states.includes(v)}
+                        onClick={() => updateFilter({ states: newsFilter.states.includes(v) ? newsFilter.states.filter((x) => x !== v) : [...newsFilter.states, v] })}>{label}</button>
+                    ))}
+                  </div>
+                  <div className="filter-row" role="group" aria-label="来源筛选">
+                    <button type="button" className={`chip ${newsFilter.sources.length === 0 ? "active" : ""}`}
+                      aria-pressed={newsFilter.sources.length === 0} onClick={() => updateFilter({ sources: [] })}>全部来源</button>
+                    {detailSources.map(({ source, count }) => (
+                      <button key={source} type="button" className={`chip ${newsFilter.sources.includes(source) ? "active" : ""}`}
+                        aria-pressed={newsFilter.sources.includes(source)}
+                        onClick={() => updateFilter({ sources: newsFilter.sources.includes(source) ? newsFilter.sources.filter((x) => x !== source) : [...newsFilter.sources, source] })}>
+                        {source} {count}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="filter-row" role="group" aria-label="链接类型筛选">
+                    {([["all", "全部类型"], ["direct-unverified", "直连"], ["resolved", "已解析"], ["title-matched", "标题补链"], ["verified", "链接已验证"], ["unresolvable", "无法解析"]] as [LinkKindFilter, string][]).map(([v, label]) => (
+                      <button key={v} type="button" className={`chip ${newsFilter.linkKind === v ? "active" : ""}`}
+                        aria-pressed={newsFilter.linkKind === v} onClick={() => updateFilter({ linkKind: v })}>{label}</button>
+                    ))}
+                  </div>
                 </div>
               </div>
               <button className="icon-btn" onClick={closeDetail} aria-label="关闭">
@@ -1655,6 +1733,11 @@ export default function App() {
               </button>
             </div>
             <ol className="detail-list">
+              {detailItems.length === 0 && (
+                <li className="empty">当前筛选下无条目（筛后 0 / 共 {detailFilterResult.total} 篇）
+                  <button type="button" className="chip" onClick={() => updateFilter({ ...DEFAULT_NEWS_FILTER, sort: newsFilter.sort })}>清除筛选</button>
+                </li>
+              )}
               {detailItems.map((it, idx) => (
                 <li
                   key={it.url}
@@ -1684,7 +1767,7 @@ export default function App() {
                     <ReaderStateBadge item={it} /> <EventBadge item={it} />
                     <span className="detail-title">{renderTitle(it)}</span>
                     <span className="detail-source">
-                      {it.source} · {fmtItemTime(it)}
+                      {it.source} · {fmtItemTime(it)}{relativeTime(it) ? ` · ${relativeTime(it)}` : ""}
                     </span>
                   </button>
                 </li>
