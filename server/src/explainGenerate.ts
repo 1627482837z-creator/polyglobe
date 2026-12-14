@@ -235,7 +235,9 @@ export function buildExplainPrompt(eligibility: Eligibility): { system: string; 
 
 type CacheEntry = { at: number; explanation: EventExplanation | null; rejected: RejectedSentence[] };
 const cache = new Map<string, CacheEntry>();
-export function clearExplainCache(): void { cache.clear(); }
+/** 在途请求去重：同 eventKey+材料哈希并发只发起一次真实调用 */
+const inflight = new Map<string, Promise<GenerateResult>>();
+export function clearExplainCache(): void { cache.clear(); inflight.clear(); }
 
 export type GenerateResult = {
   status: ExplainCallLog["outcome"] | "ok";
@@ -249,13 +251,15 @@ export type GenerateResult = {
  * 缓存 6h / 失败负缓存 1h、失败降级信息不足（explanation=null）。
  * fetchFn 可注入，mock 隔离测试不打真实网络。
  */
-export async function generateExplanation(
+async function generateExplanationInner(
   eventKey: string,
   eligibility: Eligibility,
   opts: {
     env?: Record<string, string | undefined>;
     fetchFn?: typeof fetch;
     now?: Date;
+    /** 落库句柄：进程重启后先查库内新鲜记录，避免重复生成 */
+    sqlite?: Database;
   } = {},
 ): Promise<GenerateResult> {
   const env = opts.env ?? process.env;
@@ -338,6 +342,49 @@ export async function generateExplanation(
   });
 }
 
+
+/**
+ * 生成入口（去重层）：同键并发合并为一次调用；进程重启后内存缓存
+ * 丢失时先查 event_explanations 新鲜记录（成功6h/失败1h），命中
+ * 不重复生成、不绕负缓存。查库失败不阻塞（降级走生成路径）。
+ */
+export async function generateExplanation(
+  eventKey: string,
+  eligibility: Eligibility,
+  opts: Parameters<typeof generateExplanationInner>[2] = {},
+): Promise<GenerateResult> {
+  const env = opts.env ?? process.env;
+  const now = opts.now ?? new Date();
+  if (eligibility.state !== "insufficient" && explainEnabled(env) && env.TRANSLATION_API_KEY?.trim()) {
+    const hash = materialHash(eligibility.materials);
+    const key = `${eventKey}|${hash}`;
+    const pending = inflight.get(key);
+    if (pending) return pending;
+    if (opts.sqlite) {
+      try {
+        const row = opts.sqlite.query(
+          "SELECT explanation_json, rejected_json, log_json, created_at FROM event_explanations WHERE event_key=? AND material_hash=?",
+        ).get(eventKey, hash) as { explanation_json: string | null; rejected_json: string; log_json: string; created_at: string } | null;
+        if (row) {
+          const age = now.getTime() - Date.parse(row.created_at);
+          const ttl = row.explanation_json ? EXPLAIN_CACHE_TTL_MS : EXPLAIN_NEGATIVE_TTL_MS;
+          if (age >= 0 && age < ttl) {
+            const explanation = row.explanation_json ? JSON.parse(row.explanation_json) : null;
+            const rejected = JSON.parse(row.rejected_json);
+            const log = { ...JSON.parse(row.log_json), outcome: explanation ? "cache-hit" : "negative-cache" };
+            return { status: log.outcome, explanation, rejected, log };
+          }
+        }
+      } catch { /* 查库失败降级生成，不阻塞 */ }
+    }
+    const promise = generateExplanationInner(eventKey, eligibility, opts)
+      .finally(() => inflight.delete(key));
+    inflight.set(key, promise);
+    return promise;
+  }
+  return generateExplanationInner(eventKey, eligibility, opts);
+}
+
 /** 落库（含被剔除句留痕）；表由 0014 加法迁移创建，旧代码忽略。 */
 export function saveExplanation(
   sqlite: Database,
@@ -354,4 +401,24 @@ export function saveExplanation(
     result.explanation ? JSON.stringify(result.explanation) : null,
     JSON.stringify(result.rejected), JSON.stringify(result.log), result.log.at,
   );
+}
+
+/**
+ * 落库失败不阻塞下发：解释仍带完整逐句依据返回，失败原因记入
+ * 返回值与日志字段，杜绝无法审计的线上内容被静默当作已留痕。
+ */
+export function persistExplanation(
+  sqlite: Database,
+  eventKey: string,
+  eligibility: Eligibility,
+  result: GenerateResult,
+): { persisted: boolean; error?: string } {
+  try {
+    saveExplanation(sqlite, eventKey, eligibility, result);
+    return { persisted: true };
+  } catch (e) {
+    const error = e instanceof Error ? e.message : String(e);
+    result.log.rejectionReasons = [...result.log.rejectionReasons, `持久化失败：${error}`];
+    return { persisted: false, error };
+  }
 }

@@ -66,6 +66,8 @@ export type NewsItem = {
   explanation?: EventExplanation | null;
   /** 解释资格判定：insufficient 时前端显示信息不足固定文案（2.1a） */
   explainState?: "eligible" | "insufficient" | "single-source";
+  /** 阶段2.2 客观信号（系统统计，与AI解释分层；开关关时不下发） */
+  signals?: { key: string; label: string; value: string; methodology: string }[];
 };
 
 export type Channel = {

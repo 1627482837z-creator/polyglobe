@@ -6,7 +6,8 @@ import { CHANNELS, CHANNEL_MAP } from "./channels";
 import { db, sqliteDb } from "./db";
 import { getHotTopics, recordView } from "./hot";
 import { explainEnabled, judgeEligibility, selectFocusEvents } from "./explain";
-import { generateExplanation, saveExplanation } from "./explainGenerate";
+import { generateExplanation, persistExplanation } from "./explainGenerate";
+import { computeObjectiveSignals } from "./explainSignals";
 import { resolveArticleUrl } from "./resolveUrl";
 import { getGlobeData, loadSeedSnapshot, markChannelRead, refreshNews, hasAnySnapshot } from "./news";
 import { describeProxy, resolveProxyConfig } from "./rss";
@@ -252,6 +253,7 @@ const server = Bun.serve({
         const globe = await getGlobeData();
         if (globe.unchanged) return json({ enabled: true, events: [] });
         const allItems = globe.channels.flatMap((c) => c.items);
+        const channelOf = new Map(globe.channels.flatMap((c) => c.items.map((i) => [i.url, c.id] as const)));
         const byUrl = new Map(allItems.map((i) => [i.url, i]));
         const topics = await getHotTopics(db, Date.now());
         const hotItems = topics
@@ -266,10 +268,13 @@ const server = Bun.serve({
             : f.items;
           const e = judgeEligibility(members);
           // 2.1b 生成：资格门前置，insufficient 零调用；无 key 零生成。
-          const gen = await generateExplanation(f.eventId ?? members[0]?.url ?? "unknown", e);
+          const gen = await generateExplanation(f.eventId ?? members[0]?.url ?? "unknown", e, { sqlite: sqliteDb });
+          let persisted: boolean | undefined;
           if (gen.status === "ok" || gen.status === "rejected-all") {
-            try { saveExplanation(sqliteDb, f.eventId ?? members[0]?.url ?? "unknown", e, gen); } catch { /* 落库失败不阻塞下发 */ }
+            persisted = persistExplanation(sqliteDb, f.eventId ?? members[0]?.url ?? "unknown", e, gen).persisted;
           }
+          const hotTopic = f.from === "hot"
+            ? topics.find((t) => t.representativeUrl === f.items[0]?.url) ?? null : null;
           events.push({
             eventId: f.eventId,
             from: f.from,
@@ -282,6 +287,11 @@ const server = Bun.serve({
             conflicts: e.conflicts,
             explanation: gen.explanation,
             explainStatus: gen.status,
+            persisted,
+            // 2.2 客观信号：系统统计与AI解释分层，逐项口径，不合成综合分
+            signals: computeObjectiveSignals(
+              members, e, members.map((m) => channelOf.get(m.url) ?? ""), hotTopic),
+            hotDetail: hotTopic,
           });
         }
         return json({ enabled: true, events, generatedAt: new Date().toISOString() });

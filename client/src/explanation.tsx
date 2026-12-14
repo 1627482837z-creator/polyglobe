@@ -130,3 +130,30 @@ export function ExplanationBlock({
     </div>
   );
 }
+
+/** 阶段2.2 客观信号（系统统计层）：与AI解释分层，逐项口径说明，
+ *  不合成重要性综合分，信号不替代影响解释。 */
+export type ObjectiveSignal = {
+  key: string;
+  label: string;
+  value: string;
+  methodology: string;
+};
+
+export function SignalBlock({ signals }: { signals?: ObjectiveSignal[] | null }) {
+  if (!signals || signals.length === 0) return null;
+  return (
+    <div className="explain-block" role="note">
+      <div className="explain-head">
+        <span className="badge-external">客观信号 · 系统统计</span>
+        <span className="explain-meta">非AI推断，不代表重要性结论</span>
+      </div>
+      {signals.map((sig) => (
+        <p key={sig.key} className="explain-sentence" title={sig.methodology}>
+          {sig.label}：{sig.value}
+          <span className="explain-fixed-tag">（{sig.methodology}）</span>
+        </p>
+      ))}
+    </div>
+  );
+}
