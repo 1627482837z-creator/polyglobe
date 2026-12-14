@@ -398,7 +398,7 @@ button { font-family: var(--font); }
 .supply-limited-note { font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.5; }
 /* 详情卡头 meta 在玻璃上发虚：给它一层实底，避免半透明玻璃后的亮色透过来冲淡文字 */
 .detail-head { background: var(--solid-1); }
-.detail-list { list-style: none; margin: 0; padding: 8px 10px 14px; overflow-y: auto; }
+.detail-list { list-style: none; margin: 0; padding: 8px 10px 14px; overflow-y: auto; flex: 1 1 auto; min-height: 0; }
 .detail-list li a,
 .detail-list li .detail-link {
   display: flex; align-items: baseline; gap: 10px;
@@ -601,7 +601,9 @@ html[data-theme="dark"] .badge-failed { color: #fda29b; background: rgba(240, 68
 /* 阶段3.3 返回定位高亮与热点次级入口 */
 .detail-list li .detail-link.detail-highlight {
   outline: 2px solid var(--accent-text); background: var(--hover);
+  scroll-margin-block: 12px;
 }
+.detail-head, .detail-foot { flex-shrink: 0; }
 .hot-channel-btn {
   margin-top: 4px; background: none; border: none; color: var(--muted);
   font: inherit; font-size: 11.5px; cursor: pointer; padding: 2px 10px; text-align: left;

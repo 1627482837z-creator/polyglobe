@@ -205,6 +205,30 @@ describe("getHotTopics（端到端：构造 24 小时事件）", () => {
     }
   });
 
+  test("3.3-HF1 引号短语热点无主题类别时浏览计数按关键词聚合", async () => {
+    const { dir, sqlite, dbLike } = tempDb();
+    try {
+      const now = Date.now();
+      const h = 3600_000;
+      const title = "珠海航展观察：装备突围的背后，藏着一层微米级“隐形铠甲”";
+      for (let i = 0; i < 3; i++) {
+        await recordSnapshotHistory(dbLike, "cn", [item(`https://ex.com/armor-${i}`, title)], now - 1 * h);
+      }
+      // 热点入口与全球流入口各点一次（不同 URL、同一标题关键词）
+      expect((await recordView(dbLike, "cn", "https://ex.com/armor-0", title, now - 2 * 60_000)).recorded).toBe(true);
+      expect((await recordView(dbLike, "global", "https://ex.com/armor-1", title, now - 60_000)).recorded).toBe(true);
+      // 同 URL 5 分钟内重复点不重复记
+      expect((await recordView(dbLike, "cn", "https://ex.com/armor-0", title, now)).recorded).toBe(false);
+      const topics = await getHotTopics(dbLike, now);
+      const t = topics.find((x) => x.keyword === "隐形铠甲");
+      expect(t?.topic).toBe("");
+      expect(t?.viewCount).toBe(2);
+    } finally {
+      sqlite.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("空库返回 []", async () => {
     const { dir, sqlite, dbLike } = tempDb();
     try {

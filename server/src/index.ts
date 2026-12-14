@@ -314,11 +314,11 @@ const server = Bun.serve({
         if (!body.channelId || !CHANNEL_MAP[body.channelId]) {
           return json({ error: "未知频道" }, 400);
         }
-        if (!body.url || typeof body.url !== "string" || body.url.length > 500) {
+        if (!body.url || typeof body.url !== "string" || body.url.length > 2000) {
           return json({ ok: false, recorded: false, reason: "url 缺失或超长，已丢弃" });
         }
-        if (typeof body.title !== "string" || body.title.length === 0 || body.title.length > 200) {
-          return json({ ok: false, recorded: false, reason: "title 缺失或超长，已丢弃" });
+        if (typeof body.title !== "string" || body.title.length === 0) {
+          return json({ ok: false, recorded: false, reason: "title 缺失，已丢弃" });
         }
         try {
           const u = new URL(body.url);
@@ -328,7 +328,7 @@ const server = Bun.serve({
         } catch {
           return json({ ok: false, recorded: false, reason: "url 无效，已丢弃" });
         }
-        const r = await recordView(db, body.channelId, body.url, body.title, Date.now());
+        const r = await recordView(db, body.channelId, body.url, body.title.slice(0, 200), Date.now());
         return json({ ok: true, recorded: r.recorded });
       }
       if (pathname === "/api/iss-position" && req.method === "GET") {

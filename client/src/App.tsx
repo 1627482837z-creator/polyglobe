@@ -451,14 +451,20 @@ export default function App() {
   // Google News 条目解析成功后带 canonicalUrl；解析失败没有真实 URL，
   // fetchArticle 直接本地失败并说明原因、不发请求。
   const openArticle = useCallback(
-    (item: NewsItem, opts?: { force?: boolean; channelId?: string }) => {
+    (item: NewsItem, opts?: { force?: boolean; channelId?: string; track?: boolean }) => {
       // 浏览上报粒度：点单篇标题/阅读时记一次（fire-and-forget，
       // 同一 URL 5 分钟内服务端只记一次）；只打开频道详情不记。
       const channelId =
         opts?.channelId ??
         channels.find((c) => c.items.some((i) => i.url === item.url))?.id ??
         "global";
-      trackView(item, channelId);
+      if (opts?.track !== false) {
+        // 上报成功后刷新热点统计，前端展示与后端聚合一致（3.3-HF1）；
+        // 5 分钟去重命中 recorded=false 时不刷新、不重复计数。
+        void trackView(item, channelId).then((recorded) => {
+          if (recorded) void queryClient.invalidateQueries({ queryKey: ["hot-topics"] });
+        });
+      }
       setReader({ item, channelId, status: "loading" });
       fetchArticle(item, opts)
         .then((article) => {
@@ -504,7 +510,7 @@ export default function App() {
     const r = reader ?? lastReaderRef.current;
     if (!r) return;
     // 重试 = 强制重新抓取，绕过负缓存（负缓存期内普通点击不打原文站）
-    openArticle(r.item, { force: true });
+    openArticle(r.item, { force: true, track: false });
   }, [reader, openArticle]);
 
   // ---------- 阅读弹窗正文翻译（2026-12-10 收窄新增） ----------

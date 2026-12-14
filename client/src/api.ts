@@ -195,14 +195,24 @@ export async function fetchHotTopics(): Promise<HotTopic[]> {
  * 重复点服务端只记一次；上报失败不阻塞阅读、不弹错。
  * 上报粒度：点单篇标题/阅读时记；只打开频道详情（openDetail）不记。
  */
-export function trackView(item: { url: string; title: string }, channelId: string): void {
-  fetch("/api/track-view", {
+export function trackView(
+  item: { url: string; title: string; canonicalUrl?: string; originalUrl?: string },
+  channelId: string,
+): Promise<boolean> {
+  // 优先真实原文地址：Google News 中转 URL 常超 500 字曾被后端丢弃（3.3-HF1）；
+  // 标题截到后端上限，避免超长标题整条丢弃。
+  const url = item.canonicalUrl || item.originalUrl || item.url;
+  return fetch("/api/track-view", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ channelId, url: item.url, title: item.title }),
-  }).catch(() => {
-    /* 上报失败不阻塞阅读 */
-  });
+    body: JSON.stringify({ channelId, url, title: item.title.slice(0, 200) }),
+    keepalive: true,
+  })
+    .then(async (res) => {
+      const data = (await res.json().catch(() => null)) as { recorded?: boolean } | null;
+      return data?.recorded === true;
+    })
+    .catch(() => false /* 上报失败不阻塞阅读 */);
 }
 
 export type IssPosition =

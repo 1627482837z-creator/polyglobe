@@ -216,7 +216,9 @@ export type ReasonKind = "views" | "coverage" | "warming";
 export type ReasonInput = {
   /** 该热点关键词的首要主题类别（引号短语无类别时为空）。 */
   topic: string;
-  /** 该主题在最近 3 小时内的真实浏览计数（本库，无用户标识）。 */
+  /** 热点关键词（无类别时浏览理由按关键词表述）。 */
+  keyword?: string;
+  /** 该热点关键词在最近 3 小时内的真实浏览计数（本库，无用户标识）。 */
   viewCount: number;
   recentCount: number;
   baselineCount: number;
@@ -234,10 +236,12 @@ export function buildReason(input: ReasonInput): {
   reason: string;
   reasonKind: ReasonKind;
 } {
-  if (input.topic && input.viewCount >= 1) {
+  if (input.viewCount >= 1 && (input.topic || input.keyword)) {
     return {
       reasonKind: "views",
-      reason: `你最近 3 小时内看了 ${input.viewCount} 条${input.topic}类新闻`,
+      reason: input.topic
+        ? `你最近 3 小时内看了 ${input.viewCount} 条${input.topic}类新闻`
+        : `你最近 3 小时内看了 ${input.viewCount} 条「${input.keyword}」相关新闻`,
     };
   }
   if (input.channelCount >= 3) {
@@ -264,7 +268,7 @@ export type HotTopic = {
   baselineCount: number;
   channelCount: number;
   channelNames: string[];
-  /** 该主题最近 3 小时真实浏览计数。 */
+  /** 该热点关键词最近 3 小时真实浏览计数（标题关键词命中）。 */
   viewCount: number;
   representativeTitle: string;
   representativeUrl: string;
@@ -365,6 +369,27 @@ export async function countTopicViews(
 }
 
 /**
+ * 某热点关键词最近 3 小时内的真实浏览计数（3.3-HF1）。
+ * 根因修复：此前 viewCount 按主题类别统计，引号短语热点（如「隐形铠甲」）
+ * 无类别（topic=""）时恒为 0，浏览明明已落库却聚合不到。
+ * 口径：浏览事件标题提取的关键词包含该热点关键词即计一次；
+ * 同一 URL 5 分钟内去重在 recordView 写入侧完成，窗口为最近 3 小时。
+ * 旧事件靠已存 title 重新提取，无需迁移。
+ */
+export async function countKeywordViews(
+  dbLike: DB,
+  keyword: string,
+  nowMs: number,
+): Promise<number> {
+  if (!keyword) return 0;
+  const rows = await dbLike
+    .select({ title: viewEvents.title })
+    .from(viewEvents)
+    .where(gte(viewEvents.createdAt, nowMs - HOT_RECENT_HOURS * 3600_000));
+  return rows.filter((r) => extractTopics(r.title).keywords.includes(keyword)).length;
+}
+
+/**
  * 热点列表：按关键词聚合 snapshot_history（最近 24 小时），
  * 近期 3 小时 vs 基线前 21 小时算突发分数，取前 8 条。
  * 无数据 / 无突发时返回 []（前端显示空态，不编假榜单）。
@@ -440,13 +465,17 @@ export async function getHotTopics(
   const out: HotTopic[] = [];
   for (const agg of scored.slice(0, HOT_LIMIT)) {
     const topic = agg.topics[0] ?? "";
-    const viewCount = await countTopicViews(dbLike, topic, nowMs);
+    // 卡片「浏览 N 次」= 该热点关键词的浏览；理由文案的类别计数单独算，
+    // 两者口径不同不混用（3.3-HF1）。
+    const viewCount = await countKeywordViews(dbLike, agg.keyword, nowMs);
+    const categoryViewCount = topic ? await countTopicViews(dbLike, topic, nowMs) : viewCount;
     const channelNames = CHANNELS.filter((c) => agg.channels.has(c.id))
       .slice(0, 3)
       .map((c) => c.name);
     const { reason, reasonKind } = buildReason({
       topic,
-      viewCount,
+      keyword: agg.keyword,
+      viewCount: categoryViewCount,
       recentCount: agg.recent,
       baselineCount: agg.baseline,
       channelCount: agg.channels.size,
