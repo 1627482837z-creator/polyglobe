@@ -22,6 +22,7 @@
 import { eq, inArray, lt, max } from "drizzle-orm";
 import { db } from "./db";
 import { normalizeUrl } from "./rss";
+import { domainConsistency, hostOf, normalizeHost } from "./domainAliases";
 import { articleVerdicts, type NewsItem, type ReaderState } from "./schema";
 export type { ReaderState };
 
@@ -280,10 +281,47 @@ export function deriveReaderState(
  * 不代表正文已验证）。失败分支此前漏写 readerStatus（阶段1.3问题1），
  * 现由派生统一覆盖，矛盾归零。
  */
+/**
+ * 链接正名派生（阶段1.5，纯函数）：linkKind/linkDomain/domainConsistency
+ * 与五态同批在下发时单一派生，只标注链接证据等级与域名对照，
+ * 不改变任何判定标准（观察期冻结，别名命中不放宽匹配）。
+ * - verified 仅当新鲜判定 ok 且留痕有 finalDomain 实证；
+ * - linkDomain 优先 finalDomain（抓取实证），否则 canonical/original 主机名；
+ * - domainConsistency 对照 sourceDomain（声称）与 linkDomain（真实），
+ *   已登记同机构别名判 alias，未登记对不上如实 mismatch。
+ */
+export function deriveLinkInfo(
+  item: Pick<NewsItem, "canonicalUrl" | "originalUrl" | "urlStatus" | "sourceDomain">,
+  v: ArticleVerdict | null,
+  now = Date.now(),
+): Pick<NewsItem, "linkKind" | "linkDomain" | "domainConsistency"> {
+  const articleHost = hostOf(item.canonicalUrl) ?? hostOf(item.originalUrl);
+  const verified =
+    v && verdictIsFresh(v, now) && v.verdict === "ok" && v.finalDomain
+      ? normalizeHost(v.finalDomain)
+      : null;
+  const linkDomain = verified ?? articleHost;
+  const linkKind: NewsItem["linkKind"] = verified
+    ? "verified"
+    : item.urlStatus === "resolved"
+      ? "resolved"
+      : item.urlStatus === "title-matched"
+        ? "title-matched"
+        : articleHost
+          ? "direct-unverified"
+          : "unresolvable";
+  return {
+    linkKind,
+    ...(linkDomain ? { linkDomain } : {}),
+    domainConsistency: domainConsistency(item.sourceDomain, linkDomain),
+  };
+}
+
 export function applyVerdictToItem(item: NewsItem, v: ArticleVerdict | null): NewsItem {
   const state = deriveReaderState(item, v);
   const base: NewsItem = {
     ...item,
+    ...deriveLinkInfo(item, v),
     readerState: state,
     readerStatus: state,
     readable: state === "verified-full" || state === "unverified",

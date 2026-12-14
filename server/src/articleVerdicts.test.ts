@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   applyVerdictToItem,
   deriveReaderState,
+  deriveLinkInfo,
   classifyArticleFailure,
   VERDICT_TTL_MS,
   verdictIsFresh,
@@ -198,5 +199,39 @@ describe("判定留痕（阶段1.3第二批）：只记录不改判定", () => {
     // 留痕缺失（旧记录 null）同样不影响判定
     const legacy = verdict({ parserVersion: null, extractionStrategy: null });
     expect(deriveReaderState(item, legacy)).toBe("verified-failed");
+  });
+});
+
+describe("链接正名（阶段1.5）：只标注证据等级，不改判定", () => {
+  const direct: NewsItem = {
+    rank: 1, title: "BBC Persian story", url: "https://www.bbc.com/persian/articles/x",
+    source: "BBC فارسی（波斯语）", publishedAt: null,
+    originalUrl: "https://www.bbc.com/persian/articles/x",
+    canonicalUrl: "https://www.bbc.com/persian/articles/x",
+    sourceDomain: "feeds.bbci.co.uk", urlStatus: "direct",
+  };
+  test("直连未验证 direct-unverified，别名组判 alias", () => {
+    const info = deriveLinkInfo(direct, null);
+    expect(info.linkKind).toBe("direct-unverified");
+    expect(info.linkDomain).toBe("bbc.com");
+    expect(info.domainConsistency).toBe("alias");
+  });
+  test("判定 ok 且 finalDomain 实证才 verified，跨别名域名仍 alias", () => {
+    const ok = verdict({ verdict: "ok", category: null, httpStatus: null, finalDomain: "bbc.com" });
+    expect(deriveLinkInfo(direct, ok).linkKind).toBe("verified");
+    const failed = verdict({ finalDomain: "bbc.com" });
+    expect(deriveLinkInfo(direct, failed).linkKind).toBe("direct-unverified");
+  });
+  test("resolved/title-matched/unresolvable 分级", () => {
+    expect(deriveLinkInfo({ ...direct, urlStatus: "resolved" }, null).linkKind).toBe("resolved");
+    expect(deriveLinkInfo({ ...direct, urlStatus: "title-matched" }, null).linkKind).toBe("title-matched");
+    const none = deriveLinkInfo({ urlStatus: "google-news-unresolvable" }, null);
+    expect(none.linkKind).toBe("unresolvable");
+    expect(none.domainConsistency).toBe("unknown");
+  });
+  test("applyVerdictToItem 同批派生链接字段，五态不变", () => {
+    const out = applyVerdictToItem(direct, null);
+    expect(out.linkKind).toBe("direct-unverified");
+    expect(out.readerState).toBe("unverified");
   });
 });

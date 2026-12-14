@@ -55,6 +55,11 @@ export type NewsItem = {
   eventBasis?: string;
   /** L1 同一文章还在哪些频道出现（全站只保留一条，其余频道记此） */
   alsoIn?: string[];
+  /** 链接正名（阶段1.5服务端派生）：证据等级，只标注不改判定 */
+  linkKind?: "direct-unverified" | "resolved" | "title-matched" | "verified" | "unresolvable";
+  /** 原文链接真实域名（verified 时为抓取最终域名实证） */
+  linkDomain?: string;
+  domainConsistency?: "consistent" | "alias" | "mismatch" | "unknown";
 };
 
 export type Channel = {

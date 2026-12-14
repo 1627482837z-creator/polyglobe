@@ -426,6 +426,8 @@ function toDirectItem(
     ...time,
     originalUrl: abs,
     canonicalUrl: abs,
+    // 阶段1.5：直连条目补真实文章域名（此前缺失致域名核对不可核 295 条量级）
+    sourceDomain: u.hostname.toLowerCase().replace(/^www\./, ""),
     urlSource,
     urlStatus: "direct",
     readable: true,

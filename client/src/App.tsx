@@ -168,24 +168,36 @@ function failureLabel(code: string): string {
 /** 阶段3.4：五态徽章唯一渲染（详情卡/全球头条流/阅读弹窗共用），
  * 口径与计数同源 getReaderState；待验证拆已解析/直连，失败写原因，
  * 摘要永不冒充全文。 */
+const LINK_KIND_LABEL: Record<string, string> = {
+  verified: "链接已抓取验证",
+  resolved: "真实地址已解析，正文未验证",
+  "title-matched": "标题补链，正文未验证",
+  "direct-unverified": "直连原文地址，未抓取验证",
+  unresolvable: "尚无真实原文地址",
+};
+
 function ReaderStateBadge({ item }: { item: NewsItem }) {
   const st = getReaderState(item);
+  // 阶段1.5：徽章悬停带真实域名与链接证据等级，点击前知道去哪、是否已验证
+  const tip = item.linkDomain
+    ? `原文域名：${item.linkDomain}${item.linkKind ? `（${LINK_KIND_LABEL[item.linkKind] ?? item.linkKind}）` : ""}`
+    : undefined;
   if (st === "verified-failed")
     return (
-      <span className="badge-failed">
+      <span className="badge-failed" title={tip}>
         {item.articleFailureLabel ?? "抓取失败"}
         {item.articleHttpStatus ? ` ${item.articleHttpStatus}` : ""}
       </span>
     );
-  if (st === "verified-full") return <span className="badge-readable">已验证全文</span>;
-  if (st === "summary-only") return <span className="badge-external">仅摘要</span>;
+  if (st === "verified-full") return <span className="badge-readable" title={tip}>已验证全文</span>;
+  if (st === "summary-only") return <span className="badge-external" title={tip}>仅摘要</span>;
   if (st === "unverified")
     return (
-      <span className="badge-readable">
+      <span className="badge-readable" title={tip}>
         {item.urlStatus === "direct" ? "直连" : "已解析"}
       </span>
     );
-  return <span className="badge-external">外链</span>;
+  return <span className="badge-external" title={tip}>外链</span>;
 }
 
 /** 阶段1.4：同事件聚合徽章。只标注不隐藏独立报道；悬停看参与媒体与聚类依据。 */

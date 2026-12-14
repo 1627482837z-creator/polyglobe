@@ -211,4 +211,15 @@ export type NewsItem = {
   eventBasis?: string;
   /** L1 同一文章还在哪些频道出现（全站只保留一条，其余频道记此） */
   alsoIn?: string[];
+  /** 链接正名（阶段1.5，下发时单一派生）：direct-unverified=直连/GDELT
+   * 原文地址未抓取验证；resolved=Google News 签名解析出真实地址；
+   * title-matched=标题补链；verified=正文抓取判定 ok 且有最终域名实证；
+   * unresolvable=尚无真实原文地址。只标注证据等级，不改判定标准。 */
+  linkKind?: "direct-unverified" | "resolved" | "title-matched" | "verified" | "unresolvable";
+  /** 原文链接真实域名（判定 ok 时为抓取最终域名 finalDomain 实证值，
+   * 否则为 canonical/original URL 主机名）；无真实地址时缺失。 */
+  linkDomain?: string;
+  /** source 声称域名与真实域名对照：consistent/alias（已登记同机构
+   * 别名）/mismatch（未登记对不上）/unknown（不可核）。只标注不改判定。 */
+  domainConsistency?: "consistent" | "alias" | "mismatch" | "unknown";
 };
