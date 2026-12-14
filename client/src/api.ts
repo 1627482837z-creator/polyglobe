@@ -169,6 +169,16 @@ export type HotTopic = {
   representativeTitle: string;
   representativeUrl: string;
   channelId: string;
+  /** 阶段3.3 信号明细：近期参与媒体数。 */
+  sourceCount?: number;
+  /** 阶段3.3 代表文章回连：direct 才可一次点击直达；null=已不在当前列表。 */
+  representative?: {
+    channelId: string;
+    item: NewsItem;
+    realUrl: string | null;
+    direct: boolean;
+    degradeReason: string | null;
+  } | null;
   reason: string;
   reasonKind: "views" | "coverage" | "warming";
 };

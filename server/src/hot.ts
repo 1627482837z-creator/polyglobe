@@ -269,6 +269,10 @@ export type HotTopic = {
   representativeTitle: string;
   representativeUrl: string;
   channelId: string;
+  /** 阶段3.3 信号明细：近期窗口内参与媒体数（distinct source）。 */
+  sourceCount: number;
+  /** 阶段3.3 代表文章回连结果（enrichHotTopics 填充；未回连为 null）。 */
+  representative: HotRepresentative | null;
   reason: string;
   reasonKind: ReasonKind;
 };
@@ -381,6 +385,7 @@ export async function getHotTopics(
     recent: number;
     baseline: number;
     channels: Set<string>;
+    sources: Set<string>;
     repTitle: string;
     repUrl: string;
     repChannel: string;
@@ -401,6 +406,7 @@ export async function getHotTopics(
           recent: 0,
           baseline: 0,
           channels: new Set(),
+          sources: new Set(),
           repTitle: row.title,
           repUrl: row.url,
           repChannel: row.channelId,
@@ -411,6 +417,7 @@ export async function getHotTopics(
       if (row.createdAt >= recentStart) {
         agg.recent += 1;
         agg.channels.add(row.channelId);
+        if (row.source) agg.sources.add(row.source);
         if (row.createdAt >= agg.repAt) {
           agg.repTitle = row.title;
           agg.repUrl = row.url;
@@ -458,6 +465,8 @@ export async function getHotTopics(
       representativeTitle: agg.repTitle,
       representativeUrl: agg.repUrl,
       channelId: agg.repChannel,
+      sourceCount: agg.sources.size,
+      representative: null,
       reason,
       reasonKind,
     });
@@ -465,6 +474,65 @@ export async function getHotTopics(
   // 分数相同时浏览多的排前面（不改变分数，只做平局排序）。
   out.sort((a, b) => b.score - a.score || b.viewCount - a.viewCount);
   return out;
+}
+
+
+/** 阶段3.3：热点代表文章回连真实条目。 */
+export type HotRepresentative = {
+  channelId: string;
+  item: NewsItem;
+  /** 真实原文地址；中转链接永不充当此字段，无真实地址为 null。 */
+  realUrl: string | null;
+  /** 可一次点击直达站内阅读（已回连且有真实地址）。 */
+  direct: boolean;
+  degradeReason: string | null;
+};
+
+function realUrlOf(item: NewsItem): string | null {
+  for (const cand of [item.canonicalUrl, item.originalUrl, item.url]) {
+    if (!cand) continue;
+    try {
+      const u = new URL(cand);
+      if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+      if (u.hostname.toLowerCase().includes("news.google.com")) continue;
+      return cand;
+    } catch { continue; }
+  }
+  return null;
+}
+
+/**
+ * 把热点代表链接回连到当前 globe-data 真实条目（纯函数供测试）：
+ * 按归一化 url/googleNewsUrl/canonicalUrl/originalUrl/id 匹配，
+ * 优先同频道、其次有真实地址者。回连不到或只有中转链接时
+ * direct=false 并给出降级原因，绝不拿中转链接冒充原文直达。
+ */
+export function enrichHotTopics(
+  topics: HotTopic[],
+  channels: { id: string; items: NewsItem[] }[],
+): HotTopic[] {
+  return topics.map((t) => {
+    const target = normalizeUrl(t.representativeUrl);
+    const matches: { channelId: string; item: NewsItem }[] = [];
+    for (const c of channels) for (const item of c.items) {
+      const keys = [item.url, item.googleNewsUrl, item.canonicalUrl, item.originalUrl, item.id]
+        .filter((x): x is string => Boolean(x)).map(normalizeUrl);
+      if (keys.includes(target)) matches.push({ channelId: c.id, item });
+    }
+    if (matches.length === 0) {
+      return { ...t, representative: null };
+    }
+    matches.sort((a, b) =>
+      Number(b.channelId === t.channelId) - Number(a.channelId === t.channelId) ||
+      Number(Boolean(realUrlOf(b.item))) - Number(Boolean(realUrlOf(a.item))));
+    const m = matches[0];
+    const realUrl = realUrlOf(m.item);
+    return { ...t, representative: {
+      channelId: m.channelId, item: m.item, realUrl,
+      direct: realUrl !== null,
+      degradeReason: realUrl ? null : "代表文章真实地址尚未解析，已打开所属频道",
+    } };
+  });
 }
 
 /** 频道名（理由里用），未知 id 原样返回。 */

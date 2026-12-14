@@ -225,6 +225,7 @@ export default function App() {
   // 抓原文正文、在站内弹窗里读，解决“没代理打不开 Google News 原文”问题。
   const [reader, setReader] = useState<{
     item: NewsItem;
+    channelId?: string;
     status: "loading" | "ready" | "error";
     article?: Article;
     error?: string;
@@ -233,6 +234,8 @@ export default function App() {
   // 打开详情卡瞬间拍下的未读新内容快照：逐条“新”标记按它渲染，
   // 这样打开卡片清除频道级标记后，本次阅读仍能看到是哪几条是新的。
   const [detailNewUrls, setDetailNewUrls] = useState<Set<string>>(new Set());
+  // 阶段3.3 返回定位：从阅读弹窗回频道详情时滚动高亮原条目。
+  const [highlight, setHighlight] = useState<{ channelId: string; url: string } | null>(null);
   // 退出动画兜底（2026-12-10 动效验收修）：closeDetail/closeReader 会立刻把
   // detailId/reader 置 null；若弹窗渲染条件直接依赖它们，useDelayedUnmount
   // 的 180ms 保留挂载会被立即卸载抵消，出场动画永远播不出来。ref 留住
@@ -448,23 +451,25 @@ export default function App() {
   // Google News 条目解析成功后带 canonicalUrl；解析失败没有真实 URL，
   // fetchArticle 直接本地失败并说明原因、不发请求。
   const openArticle = useCallback(
-    (item: NewsItem, opts?: { force?: boolean }) => {
+    (item: NewsItem, opts?: { force?: boolean; channelId?: string }) => {
       // 浏览上报粒度：点单篇标题/阅读时记一次（fire-and-forget，
       // 同一 URL 5 分钟内服务端只记一次）；只打开频道详情不记。
       const channelId =
+        opts?.channelId ??
         channels.find((c) => c.items.some((i) => i.url === item.url))?.id ??
         "global";
       trackView(item, channelId);
-      setReader({ item, status: "loading" });
+      setReader({ item, channelId, status: "loading" });
       fetchArticle(item, opts)
         .then((article) => {
-          setReader({ item, status: "ready", article });
+          setReader({ item, channelId, status: "ready", article });
           // 成功判定已回写，刷新列表徽章/计数
           void queryClient.invalidateQueries({ queryKey: ["globe"] });
         })
         .catch((err: Error & { code?: string }) => {
           setReader({
             item,
+            channelId,
             status: "error",
             error: err.message || "抓取原文失败",
             failureCode: err.code,
@@ -477,6 +482,23 @@ export default function App() {
   );
 
   const closeReader = useCallback(() => setReader(null), []);
+  // 阶段3.3：详情打开后滚动定位并临时高亮原条目（全量渲染无虚拟滚动）。
+  useEffect(() => {
+    if (!highlight || detailId !== highlight.channelId) return;
+    const t = window.setTimeout(() => {
+      document.querySelector(`[data-detail-url="${CSS.escape(highlight.url)}"]`)
+        ?.scrollIntoView({ block: "center", behavior: "smooth" });
+    }, 60);
+    const clear = window.setTimeout(() => setHighlight(null), 2800);
+    return () => { window.clearTimeout(t); window.clearTimeout(clear); };
+  }, [highlight, detailId]);
+  const viewInChannel = useCallback(() => {
+    const r = reader ?? lastReaderRef.current;
+    if (!r?.channelId) return;
+    setHighlight({ channelId: r.channelId, url: r.item.url });
+    closeReader();
+    void openDetail(r.channelId);
+  }, [reader, closeReader, openDetail]);
   const retryArticle = useCallback(() => {
     // 退出动画期间 reader 已置 null，用 ref 里留住的最后一次内容重试
     const r = reader ?? lastReaderRef.current;
@@ -1021,18 +1043,29 @@ export default function App() {
     translateStats.rate !== null &&
     translateStats.rate < 0.5;
 
-  // ---------- 全球流点击：定位国家并直接打开详情卡 ----------
+  // ---------- 全球流点击：阶段3.3 一次点击直达文章 ----------
   const openGlobalItem = useCallback(
     (item: NewsItem) => {
-      // 点的是全球流里的一条单篇标题：记一次该篇浏览（fire-and-forget），
-      // 再定位国家打开详情卡；只打开频道详情本身（openDetail）不记浏览。
       const owner = channels.find(
         (c) => c.id !== "global" && c.items.some((i) => i.url === item.url),
       );
-      trackView(item, owner ? owner.id : "global");
-      openDetail(owner ? owner.id : "global");
+      openArticle(item, { channelId: owner ? owner.id : "global" });
     },
-    [channels, openDetail],
+    [channels, openArticle],
+  );
+  // ---------- 热点点击：直达代表文章，无法回连明确降级开频道 ----------
+  const openHotTopic = useCallback(
+    (t: HotTopic) => {
+      const rep = t.representative;
+      if (rep?.direct) {
+        openArticle(rep.item, { channelId: rep.channelId });
+        return;
+      }
+      showToast(rep?.degradeReason ?? "代表文章已不在当前列表，已打开所属频道", "info");
+      if (rep) setHighlight({ channelId: rep.channelId, url: rep.item.url });
+      void openDetail(rep?.channelId ?? t.channelId);
+    },
+    [openArticle, openDetail, showToast],
   );
 
   // ---------- 清除记忆 ----------
@@ -1503,7 +1536,7 @@ export default function App() {
                       <button
                         type="button"
                         className="hot-item"
-                        onClick={() => openDetail(t.channelId)}
+                        onClick={() => openHotTopic(t)}
                         aria-label={`${showHotText(t.representativeTitle, hotTitleKey(t))}，${t.reason}`}
                       >
                         <span className="hot-keyword">{renderHotText(t.keyword, hotKwKey(t))}</span>
@@ -1511,8 +1544,22 @@ export default function App() {
                         <span className="hot-title">{renderHotText(t.representativeTitle, hotTitleKey(t))}</span>
                         <span className="hot-reason">{t.reason}</span>
                         <span className="hot-meta">
-                          {t.channelCount} 个频道 · 近 3 小时 {t.recentCount} 次
+                          {(t.channelNames ?? []).join("、") || `${t.channelCount} 个频道`}
+                          {t.sourceCount ? ` · ${t.sourceCount} 家媒体` : ""}
+                          {` · 近 3 小时 ${t.recentCount} 次 · 基线 ${t.baselineCount} 次 · 浏览 ${t.viewCount} 次`}
+                          {t.representative && !t.representative.direct
+                            ? " · 代表文章真实地址未解析，点击打开所属频道"
+                            : !t.representative
+                              ? " · 代表文章已不在当前列表，点击打开所属频道"
+                              : " · 点击直达代表文章"}
                         </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="hot-channel-btn"
+                        onClick={() => void openDetail(t.channelId)}
+                      >
+                        查看该频道
                       </button>
                     </li>
                   ))}
@@ -1617,8 +1664,9 @@ export default function App() {
                 >
                   <button
                     type="button"
-                    className="detail-link"
-                    onClick={() => openArticle(it)}
+                    className={`detail-link${highlight?.channelId === renderDetailChannel.id && highlight.url === it.url ? " detail-highlight" : ""}`}
+                    data-detail-url={it.url}
+                    onClick={() => openArticle(it, { channelId: renderDetailChannel.id })}
                     title={(() => {
                       const st = getReaderState(it);
                       if (st === "verified-failed")
@@ -1719,6 +1767,14 @@ export default function App() {
                   {renderReader.article
                     ? ` · 正文抓取于 ${fmtTime(renderReader.article.fetchedAt)}`
                     : ""}
+                  {renderReader.channelId && (
+                    <>
+                      {` · ${channels.find((c) => c.id === renderReader.channelId)?.name ?? renderReader.channelId}频道 `}
+                      <button type="button" className="btn small" onClick={viewInChannel}>
+                        在频道中查看
+                      </button>
+                    </>
+                  )}
                   {targetLang !== "orig" && <> · {translateRateText}</>}
                 </div>
               </div>

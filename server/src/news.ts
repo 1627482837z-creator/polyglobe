@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CHANNELS, CHANNEL_MAP, type ChannelDef } from "./channels";
-import { db } from "./db";
+import { db, sqliteDb } from "./db";
 import { latestVerdictAt, overlayVerdicts } from "./articleVerdicts";
 import {
   MAX_PER_SOURCE,
@@ -23,6 +23,7 @@ import { channelSnapshots, feedBodies, translations, type NewsItem } from "./sch
 import { itemKey } from "./translate";
 import { qualifySummary } from "./summaryGovernance";
 import { clusterChannels } from "./events";
+import { recordReaderObservation } from "./readerObservation";
 
 /** R-02：单次刷新总超时预算 120 秒（服务端 idleTimeout 也是 120 秒）。 */
 export const REFRESH_BUDGET_MS = 110_000;
@@ -164,6 +165,9 @@ export async function getGlobeData(since?: string): Promise<GlobeData> {
       items,
     };
   });
+  // 阶段3.3 只读观察：按 version 去重记录五态与 verified-full 进出，
+  // 失败不影响下发，不改判定/TTL/质量门。
+  recordReaderObservation(sqliteDb, version, channels);
   return {
     unchanged: false,
     version,

@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { ArticleError, contentStatusForCategory, fetchArticle } from "./article";
 import { CHANNELS, CHANNEL_MAP } from "./channels";
 import { db, sqliteDb } from "./db";
-import { getHotTopics, recordView } from "./hot";
+import { enrichHotTopics, getHotTopics, recordView } from "./hot";
+import { getReaderObservationSummary } from "./readerObservation";
 import { explainEnabled, judgeEligibility, selectFocusEvents } from "./explain";
 import { generateExplanation, persistExplanation } from "./explainGenerate";
 import { computeObjectiveSignals } from "./explainSignals";
@@ -240,7 +241,11 @@ const server = Bun.serve({
       // 热点发现：按 3 小时 vs 前 21 小时算突发分数，取前 8 条。
       // 无数据 / 无突发时返回 []（前端显示“数据积累中”，不编假榜单）。
       if (pathname === "/api/hot-topics" && req.method === "GET") {
-        const topics = await getHotTopics(db, Date.now());
+        const rawTopics = await getHotTopics(db, Date.now());
+        // 阶段3.3：代表文章回连当前真实条目，中转链接不冒充原文；
+        // 回连不到 representative=null，前端明确降级开频道。
+        const globe = await getGlobeData();
+        const topics = globe.unchanged ? rawTopics : enrichHotTopics(rawTopics, globe.channels);
         return json({ topics, generatedAt: new Date().toISOString() });
       }
       // 阶段2.1a 解释资格判定（无 LLM）：开关 EXPLAIN_ENABLED 默认关，
@@ -344,6 +349,10 @@ const server = Bun.serve({
           return json({ sources, supplyLimitedChannels, pendingProbe: await probePendingSources() });
         }
         return json({ sources, supplyLimitedChannels });
+      }
+      // 阶段3.3 只读观察摘要：五态快照与 verified-full 进出事件（只读诊断）。
+      if (pathname === "/api/reader-observation" && req.method === "GET") {
+        return json(getReaderObservationSummary(sqliteDb));
       }
       if (pathname === "/api/health" && req.method === "GET") {
         return json({ ok: true, db: dbFileExists(), time: new Date().toISOString() });

@@ -13,6 +13,8 @@ import {
   buildReason,
   computeBurstScore,
   countTopicViews,
+  enrichHotTopics,
+  type HotTopic,
   extractTopics,
   getHotTopics,
   isBurst,
@@ -248,5 +250,32 @@ describe("pruneHotData（48 小时剪枝）", () => {
       sqlite.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("enrichHotTopics（阶段3.3 代表文章回连）", () => {
+  const topic = (url: string): HotTopic => ({
+    keyword: "AI", topics: ["科技"], topic: "科技", score: 3, recentCount: 3,
+    baselineCount: 0, channelCount: 1, channelNames: ["中国"], viewCount: 0,
+    representativeTitle: "t", representativeUrl: url, channelId: "cn",
+    sourceCount: 1, representative: null, reason: "r", reasonKind: "warming",
+  });
+  test("中转链接回连到已解析条目：direct 且 realUrl 非中转", () => {
+    const gn = "https://news.google.com/rss/articles/CBMiX";
+    const [t] = enrichHotTopics([topic(gn)], [{ id: "cn", items: [
+      { ...item(gn, "t"), googleNewsUrl: gn, canonicalUrl: "https://example.com/a", readerState: "unverified" }] }]);
+    expect(t.representative?.direct).toBe(true);
+    expect(t.representative?.realUrl).toBe("https://example.com/a");
+  });
+  test("只有中转链接：不直达并给降级原因", () => {
+    const gn = "https://news.google.com/rss/articles/CBMiY";
+    const [t] = enrichHotTopics([topic(gn)], [{ id: "cn", items: [item(gn, "t")] }]);
+    expect(t.representative?.direct).toBe(false);
+    expect(t.representative?.realUrl).toBeNull();
+    expect(t.representative?.degradeReason).toContain("尚未解析");
+  });
+  test("回连不到：representative 为 null 不伪造", () => {
+    const [t] = enrichHotTopics([topic("https://example.com/gone")], [{ id: "cn", items: [] }]);
+    expect(t.representative).toBeNull();
   });
 });
