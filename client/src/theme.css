@@ -436,7 +436,9 @@ button { font-family: var(--font); }
    也白写；正文是普通流子元素，自己的实底盖在画布（zIndex -1）之上，
    深色文字在实底上对比度才稳定，不随地球转动忽明忽暗。 */
 .reader-body { padding: 14px 20px 18px; overflow-y: auto; font-size: 15px; line-height: 1.8; background: var(--solid-1); }
-.reader-body p { margin: 0 0 14px; }
+.reader-body p { margin: 0 0 14px; overflow-wrap: anywhere; }
+.reader-list { margin: 0 0 14px; padding-left: 22px; }
+.reader-quote { margin: 0 0 14px; padding-left: 12px; border-left: 3px solid var(--glass-border); color: var(--muted); }
 /* 阅读弹窗正文翻译条（2026-12-10 翻译收窄新增）：只翻当前这一篇，点开默认原文 */
 .reader-translate-bar { display: flex; align-items: center; gap: 10px; padding: 10px 20px 0; background: var(--solid-1); }
 .reader-translate-hint { font-size: 12px; color: var(--muted); }

@@ -1,6 +1,7 @@
 import type { ChannelDef } from "./channels";
 import type { NewsItem } from "./schema";
 import { decodeEntities } from "./decodeEntities";
+import { normalizeHtmlText } from "./htmlNormalize";
 import { classifyPublishedTime } from "./publishedTime";
 import { isTitleEchoSummary } from "./summaryGovernance";
 import { readBodyCapped } from "./limits";
@@ -155,9 +156,7 @@ export function cleanFeedSummary(
   if (!raw) return undefined;
   const anchorCount = (raw.match(/<a\s/gi) ?? []).length;
   if (anchorCount > 3) return undefined;
-  const text = decodeEntities(raw.replace(/<[^>]*>/g, " "))
-    .replace(/\s+/g, " ")
-    .trim();
+  const text = normalizeHtmlText(raw);
   if (text.length < 30 || text === title) return undefined;
   // 阶段1.3第三批：标题回声（标题+媒体名/样板尾巴）不入库、不下发，
   // 避免 SUCCESS_SUMMARY 虚高；纠正虚假指标，非摘要能力退步。

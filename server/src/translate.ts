@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { db } from "./db";
 import { normalizeUrl } from "./rss";
 import { decodeEntities } from "./decodeEntities";
+import { normalizeParagraphs } from "./htmlNormalize";
 import { ARTICLE_PARSER_VERSION, isCodeJunk } from "./article";
 import { articleTranslations, translations } from "./schema";
 
@@ -1027,7 +1028,9 @@ export async function translateArticle(
   if (!isSupportedLang(targetLang)) {
     throw new UnsupportedLanguageError(targetLang);
   }
-  paragraphs = paragraphs.map((x) => decodeEntities(x));
+  // 翻译输入与失败回退共用同一清洗：原始/实体编码 HTML 先规范化
+  // 为纯净段落，标签不进翻译模型，回退展示的也是干净原文。
+  paragraphs = normalizeParagraphs(paragraphs.map((x) => decodeEntities(x)));
   if (sameLang(sourceLang, targetLang)) {
     return { translated: paragraphs, fromCache: false, ok: true, provider: "none" };
   }
@@ -1192,11 +1195,13 @@ export async function translateArticle(
     };
   }
   const translatedWork = workParas.map((_, pi) =>
-    decodeEntities(
-      translatedChunks
-        .filter((_, ci) => paraOfChunk[ci] === pi)
-        .join(""),
-    ),
+    normalizeParagraphs([
+      decodeEntities(
+        translatedChunks
+          .filter((_, ci) => paraOfChunk[ci] === pi)
+          .join(""),
+      ),
+    ]).join(" "),
   );
   // 代码段原样透传回译文里，不参与整篇复检
   const translated = paragraphs.map((p, pi) =>

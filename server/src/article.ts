@@ -20,6 +20,7 @@ import { Readability } from "@mozilla/readability";
 import { parseHTML } from "linkedom";
 import { db } from "./db";
 import { decodeEntities } from "./decodeEntities";
+import { htmlToTextParagraphs, normalizeHtmlText } from "./htmlNormalize";
 import { normalizeUrl } from "./rss";
 import {
   resolveArticleUrl,
@@ -181,9 +182,9 @@ async function recordResolution(
 }
 
 function stripTags(s: string): string {
-  return decodeEntities(s.replace(/<[^>]*>/g, " "))
-    .replace(/\s+/g, " ")
-    .trim();
+  // 统一规范化（htmlNormalize）：Parser 解析而非正则粗删，
+  // 实体编码标记也不会在解码后还原成字面标签。
+  return normalizeHtmlText(s);
 }
 
 const JUNK_RE =
@@ -272,7 +273,9 @@ export function cleanTextParagraphs(
   opts?: { preserveShort?: boolean },
 ): string[] {
   const out: string[] = [];
-  for (const p of raw) {
+  // 先统一规范化：JSON-LD articleBody / DOM textContent 里可能带
+  // 原始或实体编码 HTML，一段展开为多段后再走样板/代码过滤。
+  for (const p of raw.flatMap((x) => htmlToTextParagraphs(x))) {
     let t = decodeEntities(p).replace(/\s+/g, " ").trim();
     // 分享页脚标记嵌在段尾：截掉标记及其后，段首正文保留；
     // 整段就是页脚时截后不足 20 字，下面的样板过滤会丢弃。

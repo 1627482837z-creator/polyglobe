@@ -22,6 +22,7 @@ import {
 } from "./api";
 import type { GlobeLayers, QualityTier } from "./Globe";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { ReaderBody } from "./ReaderBody";
 import { GlassButton, GlassCard } from "./components/liquid-glass/index";
 
 // R-15：Three.js 打包 839kB 单包，首屏必须全量下载。Globe 动态加载，
@@ -1850,12 +1851,13 @@ export default function App() {
                       }}
                     />
                   )}
-                  {(readerShowTranslated && readerTranslated
-                    ? readerTranslated
-                    : renderReader.article.paragraphs
-                  ).map((p, i) => (
-                    <p key={i}>{p}</p>
-                  ))}
+                  <ReaderBody
+                    paragraphs={
+                      readerShowTranslated && readerTranslated
+                        ? readerTranslated
+                        : renderReader.article.paragraphs
+                    }
+                  />
                   <div className="reader-foot">
                     原文链接：
                     <a href={renderReader.article.finalUrl} target="_blank" rel="noreferrer">
