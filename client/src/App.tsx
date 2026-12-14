@@ -28,6 +28,7 @@ import { GlassButton, GlassCard } from "./components/liquid-glass/index";
 // 首屏先出列表与头条，地球加载完成后再出现；弱网移动端首屏更快。
 const Globe = lazy(() => import("./Globe"));
 import CountUp from "./components/CountUp";
+import { ExplanationBlock } from "./explanation";
 import { useDelayedUnmount } from "./hooks/useMotion";
 import { useFocusTrap } from "./hooks/useFocusTrap";
 
@@ -1755,6 +1756,11 @@ export default function App() {
                 {renderReader.article.fullTextFailure ?? "原因未知"}。可点原文链接看全文，或稍后重试。
               </div>
             )}
+            {/* 阶段2.3：背景解释区挂阅读弹窗；开关关/无数据时不渲染，与阶段1一致 */}
+            <ExplanationBlock
+              explanation={renderReader.item.explanation}
+              insufficient={renderReader.item.explainState === "insufficient"}
+            />
             {readerTranslateWarning && (
               <div className="notice" role="status">
                 {readerTranslateWarning}

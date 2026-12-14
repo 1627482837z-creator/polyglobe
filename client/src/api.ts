@@ -1,3 +1,5 @@
+import type { EventExplanation } from "./explanation";
+
 export type ReaderState =
   | "verified-full"
   | "summary-only"
@@ -60,6 +62,10 @@ export type NewsItem = {
   /** 原文链接真实域名（verified 时为抓取最终域名实证） */
   linkDomain?: string;
   domainConsistency?: "consistent" | "alias" | "mismatch" | "unknown";
+  /** 阶段2 解释层（开关 EXPLAIN_ENABLED 默认关，关时服务端不下发此字段） */
+  explanation?: EventExplanation | null;
+  /** 解释资格判定：insufficient 时前端显示信息不足固定文案（2.1a） */
+  explainState?: "eligible" | "insufficient" | "single-source";
 };
 
 export type Channel = {
