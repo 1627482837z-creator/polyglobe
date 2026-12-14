@@ -109,7 +109,18 @@ export const articleVerdicts = sqliteTable("article_verdicts", {
   // （primary/alternate:<域名>/summary）；旧判定 null，不伪造历史。
   // 负缓存/熔断命中不回写此列，原始路径不被缓存命中记录覆盖。
   fetchAttemptsJson: text("fetch_attempts_json"),
+  // P0.2-2 判定来源（0017 加法迁移）：user/queue，旧判定 null 不回填；
+  // Singleflight 以真正发起底层请求的一方为来源，后加入者不覆盖。
+  verdictOrigin: text("verdict_origin"),
   });
+
+/** P0.2-2 队列持久化派发事件（0017 建表）：真实派发且命中
+ * primary/alternate 才落一条，滚动预算重启恢复用，24h 滚动清理。 */
+export const verifyDispatchEvents = sqliteTable("verify_dispatch_events", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  dispatchedAt: integer("dispatched_at").notNull(),
+  taskKey: text("task_key").notNull(),
+});
 
 /** RSS 摘要/全文（feed_bodies，0009 建表）：阶段2 摘要降级用，
  * paragraphs_json 存摘要段落，绝不冒充全文（SUCCESS_SUMMARY）。 */

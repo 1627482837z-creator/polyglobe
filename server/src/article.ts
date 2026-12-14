@@ -43,6 +43,7 @@ import {
   recordVerdict,
   updateVerdictSummary,
   type ArticleFailureCategory,
+  type VerdictOrigin,
   type VerdictTrace,
 } from "./articleVerdicts";
 
@@ -84,6 +85,8 @@ export type ArticleResult = {
    *  negative-cache/circuit-open/cache），只记录真实路径，不改判定。
    *  缓存/熔断命中只记命中本身，原始路径保留在判定表不被覆盖。 */
   fetchAttempts?: string[];
+  /** P0.2-2 真正发起底层抓取的一方（singleflight 后加入者不覆盖） */
+  fetchOrigin?: VerdictOrigin;
 };
 
 export class ArticleError extends Error {
@@ -97,6 +100,8 @@ export class ArticleError extends Error {
   verdictExpiresAt?: string;
   /** P0.2-1 失败路径留痕：本次请求真实走过的获取路径 */
   fetchAttempts?: string[];
+  /** P0.2-2 真正发起底层抓取的一方 */
+  fetchOrigin?: VerdictOrigin;
   constructor(
     status: number,
     message: string,
@@ -106,6 +111,7 @@ export class ArticleError extends Error {
       cachedFailure?: boolean;
       verdictExpiresAt?: string;
       fetchAttempts?: string[];
+      fetchOrigin?: VerdictOrigin;
     },
   ) {
     super(message);
@@ -116,6 +122,7 @@ export class ArticleError extends Error {
     this.cachedFailure = extra?.cachedFailure;
     this.verdictExpiresAt = extra?.verdictExpiresAt;
     this.fetchAttempts = extra?.fetchAttempts;
+    this.fetchOrigin = extra?.fetchOrigin;
   }
 }
 
@@ -879,6 +886,7 @@ function summaryResult(
   summary: QualifiedSummary,
   failure: string,
   fetchAttempts: string[],
+  fetchOrigin?: VerdictOrigin,
 ): ArticleResult {
   return {
     parserVersion: ARTICLE_PARSER_VERSION,
@@ -890,6 +898,7 @@ function summaryResult(
     title: base.title, paragraphs: summary.paragraphs, images: [], source: base.source,
     fetchedAt: new Date().toISOString(),
     fetchAttempts: [...fetchAttempts, "summary"],
+    fetchOrigin,
   };
 }
 
@@ -927,6 +936,8 @@ type ExtractedContent = ReturnType<typeof extractContent>;
 
 type SharedOutcome = {
   seq: number;
+  /** P0.2-2 发起方：判定归因与队列预算以此为准 */
+  origin: VerdictOrigin;
   key: string;
   cacheKey: string;
   fetchAttempts: string[];
@@ -1004,8 +1015,9 @@ async function executeFetch(
   cacheKey: string,
   force: boolean,
   seq: number,
+  origin: VerdictOrigin,
 ): Promise<SharedOutcome> {
-  const base = { seq, key, cacheKey };
+  const base = { seq, key, cacheKey, origin };
   // 负缓存（修复 B）：失败判定有效期内直接返回缓存原因，不再请求
   // 原文站；force=true（用户点重试）才绕过负缓存强制重新抓取。
   if (!force) {
@@ -1148,6 +1160,7 @@ async function writeFailedVerdict(
       },
       summaryQualified: Boolean(input.summary),
       summaryKind: input.summary?.summaryKind ?? null,
+      origin: outcome.origin,
     });
   });
 }
@@ -1171,6 +1184,7 @@ async function finalizeOutcome(
         summary,
         `${verdict.reason ?? FAILURE_CATEGORY_LABELS[category]}（负缓存有效期内未再请求原文站）`,
         outcome.fetchAttempts,
+        outcome.origin,
       );
     }
     throw new ArticleError(
@@ -1182,6 +1196,7 @@ async function finalizeOutcome(
         cachedFailure: true,
         verdictExpiresAt: new Date(verdict.expiresAt).toISOString(),
         fetchAttempts: [...outcome.fetchAttempts],
+        fetchOrigin: outcome.origin,
       },
     );
   }
@@ -1190,12 +1205,13 @@ async function finalizeOutcome(
     if (summary) {
       return summaryResult(
         { url: key, finalUrl: key, title: expected?.title ?? "（无标题）", source: expected?.source },
-        summary, outcome.reason, outcome.fetchAttempts,
+        summary, outcome.reason, outcome.fetchAttempts, outcome.origin,
       );
     }
     throw new ArticleError(502, outcome.reason, "blocked", {
       cachedFailure: true,
       fetchAttempts: [...outcome.fetchAttempts],
+      fetchOrigin: outcome.origin,
     });
   }
   if (outcome.kind === "resolved-failed") {
@@ -1230,12 +1246,13 @@ async function finalizeOutcome(
     if (summary) {
       return summaryResult(
         { url: key, finalUrl: resolved.canonicalUrl ?? key, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? "（无标题）", source: expected?.source },
-        summary, resolved.failureReason, outcome.fetchAttempts,
+        summary, resolved.failureReason, outcome.fetchAttempts, outcome.origin,
       );
     }
     throw new ArticleError(502, resolved.failureReason, resolved.failureCode, {
       httpStatus: resolved.httpStatus,
       fetchAttempts: [...outcome.fetchAttempts],
+      fetchOrigin: outcome.origin,
     });
   }
 
@@ -1279,11 +1296,12 @@ async function finalizeOutcome(
     if (summary) {
       return summaryResult(
         { url: key, finalUrl, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? "（无标题）", source: expected?.source },
-        summary, msg, outcome.fetchAttempts,
+        summary, msg, outcome.fetchAttempts, outcome.origin,
       );
     }
     throw new ArticleError(502, msg, "title-mismatch", {
       fetchAttempts: [...outcome.fetchAttempts],
+      fetchOrigin: outcome.origin,
     });
   }
 
@@ -1307,12 +1325,13 @@ async function finalizeOutcome(
     if (summary) {
       return summaryResult(
         { url: key, finalUrl, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? resolved.title ?? "（无标题）", source: expected?.source },
-        summary, err.message, outcome.fetchAttempts,
+        summary, err.message, outcome.fetchAttempts, outcome.origin,
       );
     }
     throw new ArticleError(err.status, err.message, err.code, {
       httpStatus: err.httpStatus,
       fetchAttempts: [...outcome.fetchAttempts],
+      fetchOrigin: outcome.origin,
     });
   }
   if (outcome.kind === "truncated") {
@@ -1338,11 +1357,12 @@ async function finalizeOutcome(
     if (summary) {
       return summaryResult(
         { url: key, finalUrl, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? content.title ?? "（无标题）", source: expected?.source },
-        summary, msg, outcome.fetchAttempts,
+        summary, msg, outcome.fetchAttempts, outcome.origin,
       );
     }
     throw new ArticleError(502, msg, "no-content", {
       fetchAttempts: [...outcome.fetchAttempts],
+      fetchOrigin: outcome.origin,
     });
   }
 
@@ -1367,6 +1387,7 @@ async function finalizeOutcome(
     source: expected?.source,
     fetchedAt: new Date().toISOString(),
     fetchAttempts: [...outcome.fetchAttempts],
+    fetchOrigin: outcome.origin,
     ...(resolved.truncated ? { truncated: true } : {}),
   };
   // publishedAt 优先用页面提取的，缺失时不编造
@@ -1393,6 +1414,7 @@ async function finalizeOutcome(
             : null,
           fetchAttempts: attempts,
         },
+        origin: outcome.origin,
       });
       setCached(outcome.cacheKey, result);
     });
@@ -1408,8 +1430,9 @@ async function finalizeOutcome(
 export async function fetchArticle(
   rawUrl: string | null,
   expected?: { title?: string; source?: string },
-  opts?: { force?: boolean },
+  opts?: { force?: boolean; origin?: VerdictOrigin },
 ): Promise<ArticleResult> {
+  const origin: VerdictOrigin = opts?.origin ?? "user";
   let u: URL;
   try {
     u = validateArticleUrl(rawUrl);
@@ -1419,6 +1442,7 @@ export async function fetchArticle(
       throw new ArticleError(err.status, err.message, err.code, {
         httpStatus: err.httpStatus,
         fetchAttempts: [],
+        fetchOrigin: origin,
       });
     }
     throw err;
@@ -1436,13 +1460,14 @@ export async function fetchArticle(
         502,
         `最终页面标题与新闻标题不一致（页面标题：“${cached.title.slice(0, 60)}”），为防止张冠李戴，不展示该文`,
         "title-mismatch",
-        { fetchAttempts: ["cache"] },
+        { fetchAttempts: ["cache"], fetchOrigin: origin },
       );
     }
     return {
       ...cached,
       source: expected?.source ?? cached.source,
       fetchAttempts: ["cache"],
+      fetchOrigin: origin,
     };
   }
   const force = Boolean(opts?.force);
@@ -1453,7 +1478,7 @@ export async function fetchArticle(
   }
   const seq = ++executionSeq;
   registerSeq(key, seq);
-  const promise = executeFetch(rawUrl, u, key, cacheKey, force, seq);
+  const promise = executeFetch(rawUrl, u, key, cacheKey, force, seq, origin);
   const entry = { seq, promise };
   inFlight.set(key, entry);
   try {
@@ -1461,5 +1486,14 @@ export async function fetchArticle(
     return await finalizeOutcome(outcome, expected);
   } finally {
     if (inFlight.get(key) === entry) inFlight.delete(key);
+  }
+}
+
+/** P0.2-2：该 URL 是否已有在途抓取（队列派发前跳过，不重复计预算）。 */
+export function isArticleFetchInFlight(rawUrl: string): boolean {
+  try {
+    return inFlight.has(normalizeUrl(rawUrl));
+  } catch {
+    return false;
   }
 }

@@ -19,11 +19,11 @@
  * - Google News 解析失败：2h。解析链偶发失败，2h 后值得再试。
  * - 已验证可读：24h。成功判定同样过期，避免把旧成功当永久承诺。
  */
-import { and, eq, inArray, lt, max } from "drizzle-orm";
+import { and, eq, gte, inArray, lt, max } from "drizzle-orm";
 import { db } from "./db";
 import { normalizeUrl } from "./rss";
 import { domainConsistency, hostOf, normalizeHost } from "./domainAliases";
-import { articleVerdicts, type NewsItem, type ReaderState } from "./schema";
+import { articleVerdicts, verifyDispatchEvents, type NewsItem, type ReaderState } from "./schema";
 export type { ReaderState };
 
 export type ArticleFailureCategory =
@@ -132,7 +132,12 @@ export type ArticleVerdict = {
   /** P0.2-1 真实获取路径（0016 列解析值）；旧判定 null，不伪造。 */
   fetchAttempts?: string[] | null;
   fetchAttemptsJson?: string | null;
+  /** P0.2-2 判定来源：user/queue，旧判定 null 不回填不猜测。 */
+  verdictOrigin?: VerdictOrigin | null;
   };
+
+/** P0.2-2 判定来源：真正发起底层抓取的一方（singleflight 后加入者不覆盖）。 */
+export type VerdictOrigin = "user" | "queue";
 
 /** 判定留痕字段（第二批）：全部可选，测不到的留 null 不编造。 */
 export type VerdictTrace = {
@@ -206,6 +211,8 @@ export async function recordVerdict(
     /** 第三批：全文失败但有合格摘要时回写，派生 summary-only */
     summaryQualified?: boolean;
     summaryKind?: string | null;
+    /** P0.2-2 判定来源；未提供落 null，不猜测。 */
+    origin?: VerdictOrigin;
   },
 ): Promise<void> {
   const now = Date.now();
@@ -237,6 +244,7 @@ export async function recordVerdict(
         fetchAttemptsJson: input.trace?.fetchAttempts
           ? JSON.stringify(input.trace.fetchAttempts)
           : null,
+        verdictOrigin: input.origin ?? null,
               };
       await db
         .insert(articleVerdicts)
@@ -462,5 +470,70 @@ export async function updateVerdictSummary(
     }
   } catch (err) {
     console.warn("[verdict] 摘要状态回写失败（不阻塞阅读）:", (err as Error).message);
+  }
+}
+
+/** P0.2-2：批量读判定行（含已过期，队列最小重验间隔判断用）。 */
+export async function getVerdictsByKeys(
+  keys: string[],
+): Promise<Map<string, ArticleVerdict>> {
+  const out = new Map<string, ArticleVerdict>();
+  if (keys.length === 0) return out;
+  try {
+    const rows = await db.select().from(articleVerdicts)
+      .where(inArray(articleVerdicts.urlKey, [...new Set(keys)]));
+    for (const r of rows as ArticleVerdict[]) out.set(r.urlKey, r);
+  } catch (err) {
+    console.warn("[verdict] 批量判定读取失败:", (err as Error).message);
+  }
+  return out;
+}
+
+/** P0.2-2 降权信号：近 30 分钟各域名判定失败/总数（只降权不跳过）。 */
+export async function recentDomainVerdictStats(
+  now = Date.now(),
+): Promise<Map<string, { failed: number; total: number }>> {
+  const out = new Map<string, { failed: number; total: number }>();
+  try {
+    const rows = await db.select().from(articleVerdicts)
+      .where(gte(articleVerdicts.checkedAt, now - 30 * 60 * 1000));
+    for (const r of rows as ArticleVerdict[]) {
+      const host = hostOf(r.canonicalUrl) ?? hostOf(r.urlKey);
+      if (!host) continue;
+      const e = out.get(host) ?? { failed: 0, total: 0 };
+      e.total++;
+      if (r.verdict === "failed") e.failed++;
+      out.set(host, e);
+    }
+  } catch (err) {
+    console.warn("[verdict] 域名统计读取失败:", (err as Error).message);
+  }
+  return out;
+}
+
+/** P0.2-2 持久化派发事件：队列真实派发命中 primary/alternate 时落一条。 */
+export async function recordDispatchEvent(
+  dispatchedAt: number,
+  taskKey: string,
+): Promise<void> {
+  try {
+    await db.insert(verifyDispatchEvents).values({ dispatchedAt, taskKey });
+    // 24h 滚动清理，避免表无限增长
+    await db.delete(verifyDispatchEvents)
+      .where(lt(verifyDispatchEvents.dispatchedAt, dispatchedAt - 24 * HOUR));
+  } catch (err) {
+    console.warn("[verify-queue] 派发事件落库失败:", (err as Error).message);
+  }
+}
+
+/** P0.2-2：读窗口内派发事件时间戳，重启重建滚动预算。 */
+export async function loadDispatchEvents(now = Date.now()): Promise<number[]> {
+  try {
+    const rows = await db.select().from(verifyDispatchEvents)
+      .where(gte(verifyDispatchEvents.dispatchedAt, now - 24 * HOUR));
+    return rows.map((r) => r.dispatchedAt).sort((a, b) => a - b);
+  } catch (err) {
+    console.warn("[verify-queue] 派发事件读取失败:", (err as Error).message);
+    return [];
   }
 }

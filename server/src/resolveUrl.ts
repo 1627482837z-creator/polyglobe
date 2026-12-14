@@ -126,6 +126,11 @@ export const retryBackoffMs = (attempt: number) => 600 * 2 ** (attempt - 1);
 const MAX_BYTES = MAX_ARTICLE_BODY_BYTES;
 /** 文章抓取并发上限（4 × 6MB 缓冲），排队超时如实降级 */
 const articleFetchSemaphore = new BoundedSemaphore(MAX_CONCURRENT_ARTICLE_FETCHES);
+/** P0.2-2 信号量让行：队列派发前读全局抓取占用，active>=3 暂停派发，
+ * 始终尽可能保留一个抓取槽给用户主动阅读；等待队列非空同样让行（FIFO 不插队）。 */
+export function articleFetchLoad(): { active: number; waiting: number } {
+  return { active: articleFetchSemaphore.activeCount, waiting: articleFetchSemaphore.waitingCount };
+}
 const SEMAPHORE_WAIT_MS = 10_000;
 const MAX_REDIRECTS = 5;
 const BROWSER_UA =

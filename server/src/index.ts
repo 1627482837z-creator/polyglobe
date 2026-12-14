@@ -10,7 +10,9 @@ import { explainEnabled, judgeEligibility, selectFocusEvents } from "./explain";
 import { generateExplanation, persistExplanation } from "./explainGenerate";
 import { computeObjectiveSignals } from "./explainSignals";
 import { resolveArticleUrl } from "./resolveUrl";
-import { getGlobeData, loadSeedSnapshot, markChannelRead, refreshNews, hasAnySnapshot } from "./news";
+import { getGlobeData, loadSeedSnapshot, markChannelRead, refreshNews, hasAnySnapshot, isRefreshing } from "./news";
+import { normalizeUrl } from "./rss";
+import { scanVerifyQueue, setVerifySnapshotProvider, startVerifyQueue, verifyQueue } from "./verifyQueue";
 import { describeProxy, resolveProxyConfig } from "./rss";
 import { getSourceHealth, probePendingSources, recordArticleOutcome } from "./directSources";
 import { getIssPosition, refreshTleCache } from "./tle";
@@ -90,6 +92,7 @@ async function proxyToVite(req: Request): Promise<Response> {
   return new Response(res.body, { status: res.status, headers: res.headers });
 }
 
+const verifyQueueStatusHits = new Map<string, number>();
 const server = Bun.serve({
   port: PORT,
   // 新闻刷新 / TLE 拉取 / 翻译批量都可能超过 10 秒：默认 idleTimeout=10 会掐断请求
@@ -105,6 +108,7 @@ const server = Bun.serve({
       }
       if (pathname === "/api/refresh-news" && req.method === "POST") {
         const result = await refreshNews();
+        void scanVerifyQueue();
         return json(result);
       }
       if (pathname === "/api/mark-channel-read" && req.method === "POST") {
@@ -197,6 +201,7 @@ const server = Bun.serve({
                 cachedFailure: err.cachedFailure ?? false,
                 // P0.2-1 失败路径留痕透传（与成功响应同名字段）
                 fetchAttempts: err.fetchAttempts ?? null,
+                fetchOrigin: err.fetchOrigin ?? null,
                 contentStatus: contentStatusForCategory(err.category),
                 verdictExpiresAt: err.verdictExpiresAt ?? null,
               },
@@ -356,6 +361,18 @@ const server = Bun.serve({
       if (pathname === "/api/reader-observation" && req.method === "GET") {
         return json(getReaderObservationSummary(sqliteDb));
       }
+      // P0.2-2 后台验证队列只读状态：不进 UI、不返回 URL/标题/域名列表、
+      // 无写入控制；轻量限速（同 IP 2 秒一次，内存计数不落库）。
+      if (pathname === "/api/verify-queue" && req.method === "GET") {
+        const ip = server.requestIP(req)?.address ?? "unknown";
+        const nowMs = Date.now();
+        if (nowMs - (verifyQueueStatusHits.get(ip) ?? 0) < 2000) {
+          return json({ error: "请求过于频繁" }, 429);
+        }
+        verifyQueueStatusHits.set(ip, nowMs);
+        if (verifyQueueStatusHits.size > 1000) verifyQueueStatusHits.clear();
+        return json(await verifyQueue.status());
+      }
       if (pathname === "/api/health" && req.method === "GET") {
         return json({ ok: true, db: dbFileExists(), time: new Date().toISOString() });
       }
@@ -377,6 +394,7 @@ if (cron.validate(REFRESH_INTERVAL)) {
   cron.schedule(REFRESH_INTERVAL, async () => {
     console.log(`[cron] hourly refresh start ${new Date().toISOString()}`);
     const r = await refreshNews();
+    void scanVerifyQueue();
     console.log(
       `[cron] done updated=${r.updated.length} failed=${r.failed.map((f) => `${f.id}:${f.error}`).join("; ") || "none"}`,
     );
@@ -395,6 +413,7 @@ if (cron.validate(REFRESH_INTERVAL)) {
   if (!seed.loaded && !(await hasAnySnapshot())) {
     console.log("[boot] snapshot 为空，立即拉取一次新闻…");
     const r = await refreshNews();
+    void scanVerifyQueue();
     console.log(
       `[boot] first refresh updated=${r.updated.length} failed=${r.failed.map((f) => `${f.id}:${f.error}`).join("; ") || "none"}`,
     );
@@ -404,6 +423,18 @@ if (cron.validate(REFRESH_INTERVAL)) {
       );
     }
   }
+  // P0.2-2 队列接线：开关默认关，关闭期间扫描/派发零执行
+  setVerifySnapshotProvider(async () => {
+    const globe = await getGlobeData();
+    if (globe.unchanged) return { channels: [], hotKeys: [] };
+    const topics = enrichHotTopics(await getHotTopics(db, Date.now()), globe.channels);
+    const hotKeys = topics
+      .map((t) => t.representative?.realUrl)
+      .filter((u): u is string => Boolean(u))
+      .map((u) => normalizeUrl(u));
+    return { channels: globe.channels, hotKeys };
+  });
+  startVerifyQueue(isRefreshing);
   refreshTleCache().then((ok) =>
     console.log(`[boot] TLE cache ${ok ? "已更新" : "更新失败（之后按需重试）"}`),
   );
