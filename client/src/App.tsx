@@ -188,6 +188,20 @@ function ReaderStateBadge({ item }: { item: NewsItem }) {
   return <span className="badge-external">外链</span>;
 }
 
+/** 阶段1.4：同事件聚合徽章。只标注不隐藏独立报道；悬停看参与媒体与聚类依据。 */
+function EventBadge({ item }: { item: NewsItem }) {
+  if (!item.eventId || !item.eventSize || item.eventSize < 2) return null;
+  const tip = [
+    `参与媒体：${(item.eventSources ?? []).join("、")}`,
+    item.eventBasis ? `聚类依据：${item.eventBasis}` : "",
+  ].filter(Boolean).join("\n");
+  return (
+    <span className="badge-external" title={tip}>
+      同一事件 · {item.eventSize} 家媒体
+    </span>
+  );
+}
+
 export default function App() {
   const queryClient = useQueryClient();
   const [theme, setTheme] = useState<"dark" | "light">(loadTheme);
@@ -1443,7 +1457,7 @@ export default function App() {
                     <span className="stream-title">{renderTitle(it)}</span>
                     <span className="stream-meta">
                       {it.source} · {fmtItemTime(it)}{" "}
-                      <ReaderStateBadge item={it} />
+                      <ReaderStateBadge item={it} /> <EventBadge item={it} />
                     </span>
                   </span>
                 </button>
@@ -1607,7 +1621,7 @@ export default function App() {
                     {detailNewUrls.has(normalizeUrl(it.url)) && (
                       <span className="badge-item-new">新</span>
                     )}
-                    <ReaderStateBadge item={it} />
+                    <ReaderStateBadge item={it} /> <EventBadge item={it} />
                     <span className="detail-title">{renderTitle(it)}</span>
                     <span className="detail-source">
                       {it.source} · {fmtItemTime(it)}

@@ -45,6 +45,16 @@ export type NewsItem = {
   articleVerdictExpiresAt?: string;
   summary?: string;
   summaryKind?: string;
+  /** 阶段1.4 事件聚类标注：同事件不同媒体共享 eventId，条目全部保留 */
+  eventId?: string;
+  /** 同事件参与媒体数（去重后） */
+  eventSize?: number;
+  /** 同事件参与媒体名单（用户可见） */
+  eventSources?: string[];
+  /** 聚类依据：命中媒体对+相似度+共享词，可单独解除复核 */
+  eventBasis?: string;
+  /** L1 同一文章还在哪些频道出现（全站只保留一条，其余频道记此） */
+  alsoIn?: string[];
 };
 
 export type Channel = {

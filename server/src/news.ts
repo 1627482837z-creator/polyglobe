@@ -22,6 +22,7 @@ import { fetchChannelTop10, normalizeUrl } from "./rss";
 import { channelSnapshots, feedBodies, translations, type NewsItem } from "./schema";
 import { itemKey } from "./translate";
 import { qualifySummary } from "./summaryGovernance";
+import { clusterChannels } from "./events";
 
 /** R-02：单次刷新总超时预算 120 秒（服务端 idleTimeout 也是 120 秒）。 */
 export const REFRESH_BUDGET_MS = 110_000;
@@ -126,15 +127,26 @@ export async function getGlobeData(since?: string): Promise<GlobeData> {
   if (since && since === version) {
     return { unchanged: true, version };
   }
-  const channels: ChannelPayload[] = await Promise.all(CHANNELS.map(async (ch) => {
+  const rawChannels = await Promise.all(CHANNELS.map(async (ch) => {
     const row = byId.get(ch.id);
     // 判定叠加（修复 B）：快照条目叠加独立存储的抓取判定，
     // 已验证失败降级、已验证可读标记，刷新覆盖条目不丢判定。
     const items: NewsItem[] = await overlayVerdicts(
       row ? (JSON.parse(row.itemsJson) as NewsItem[]) : [],
     );
-    // NEW 只给全球新闻：非 global 频道即使库里还存着旧 newUrls，也一律返回空
-    const newUrls = ch.id === NEW_ONLY_CHANNEL_ID && row ? parseNewUrls(row.newUrlsJson) : [];
+    return { ch, row, items };
+  }));
+  // 阶段1.4 事件聚类：L1 同一文章全站只保留一条（alsoIn 记其余频道），
+  // L2 同事件不同媒体只标注不删。纯派生不写库，误聚可单独解除。
+  const clustered = clusterChannels(
+    rawChannels.map(({ ch, items }) => ({ channelId: ch.id, items })),
+  );
+  const channels: ChannelPayload[] = rawChannels.map(({ ch, row }, idx) => {
+    const items = clustered[idx].items;
+    // NEW 只给全球新闻；L1 移除的条目不再标 NEW
+    const remaining = new Set(items.map((i) => normalizeUrl(i.url)));
+    const newUrls = (ch.id === NEW_ONLY_CHANNEL_ID && row ? parseNewUrls(row.newUrlsJson) : [])
+      .filter((u) => remaining.has(u));
     return {
       id: ch.id,
       name: ch.name,
@@ -151,7 +163,7 @@ export async function getGlobeData(since?: string): Promise<GlobeData> {
       ...(ch.supplyLimited ? { supplyLimited: ch.supplyLimited } : {}),
       items,
     };
-  }));
+  });
   return {
     unchanged: false,
     version,
