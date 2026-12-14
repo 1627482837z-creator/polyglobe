@@ -195,6 +195,8 @@ const server = Bun.serve({
                 category: err.category ?? null,
                 httpStatus: err.httpStatus ?? null,
                 cachedFailure: err.cachedFailure ?? false,
+                // P0.2-1 失败路径留痕透传（与成功响应同名字段）
+                fetchAttempts: err.fetchAttempts ?? null,
                 contentStatus: contentStatusForCategory(err.category),
                 verdictExpiresAt: err.verdictExpiresAt ?? null,
               },

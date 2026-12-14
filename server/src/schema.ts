@@ -105,6 +105,10 @@ export const articleVerdicts = sqliteTable("article_verdicts", {
   // summaryQualified=1，派生 summary-only（永不计全文）；旧判定 null。
   summaryQualified: integer("summary_qualified"),
   summaryKind: text("summary_kind"),
+  // P0.2-1 失败留痕（0016 加法迁移）：真实获取路径 JSON 数组
+  // （primary/alternate:<域名>/summary）；旧判定 null，不伪造历史。
+  // 负缓存/熔断命中不回写此列，原始路径不被缓存命中记录覆盖。
+  fetchAttemptsJson: text("fetch_attempts_json"),
   });
 
 /** RSS 摘要/全文（feed_bodies，0009 建表）：阶段2 摘要降级用，

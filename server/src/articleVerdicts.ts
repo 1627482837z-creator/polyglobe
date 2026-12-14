@@ -19,7 +19,7 @@
  * - Google News 解析失败：2h。解析链偶发失败，2h 后值得再试。
  * - 已验证可读：24h。成功判定同样过期，避免把旧成功当永久承诺。
  */
-import { eq, inArray, lt, max } from "drizzle-orm";
+import { and, eq, inArray, lt, max } from "drizzle-orm";
 import { db } from "./db";
 import { normalizeUrl } from "./rss";
 import { domainConsistency, hostOf, normalizeHost } from "./domainAliases";
@@ -129,6 +129,9 @@ export type ArticleVerdict = {
   chars?: number | null;
   titleScore?: number | null;
   finalDomain?: string | null;
+  /** P0.2-1 真实获取路径（0016 列解析值）；旧判定 null，不伪造。 */
+  fetchAttempts?: string[] | null;
+  fetchAttemptsJson?: string | null;
   };
 
 /** 判定留痕字段（第二批）：全部可选，测不到的留 null 不编造。 */
@@ -139,6 +142,8 @@ export type VerdictTrace = {
   chars?: number | null;
   titleScore?: number | null;
   finalDomain?: string | null;
+  /** P0.2-1 真实获取路径；未提供则落库 null，不编造。 */
+  fetchAttempts?: string[] | null;
   };
 
 /** 判定是否仍在有效期内（纯函数）。 */
@@ -167,7 +172,18 @@ export async function getFreshVerdict(urlKey: string): Promise<ArticleVerdict | 
       .where(eq(articleVerdicts.urlKey, urlKey));
     const row = rows[0];
     if (!row || !verdictIsFresh(row)) return null;
-    return row as ArticleVerdict;
+    const v = row as ArticleVerdict;
+    // P0.2-1：解析留痕 JSON，损坏/缺失一律 null，不编造路径
+    try {
+      const parsed = v.fetchAttemptsJson ? JSON.parse(v.fetchAttemptsJson) : null;
+      v.fetchAttempts =
+        Array.isArray(parsed) && parsed.every((x) => typeof x === "string")
+          ? parsed
+          : null;
+    } catch {
+      v.fetchAttempts = null;
+    }
+    return v;
   } catch (err) {
     console.warn("[verdict] 判定读取失败（不阻塞阅读）:", (err as Error).message);
     return null;
@@ -218,6 +234,9 @@ export async function recordVerdict(
           input.verdict === "failed" && input.summaryQualified
             ? (input.summaryKind ?? null)
             : null,
+        fetchAttemptsJson: input.trace?.fetchAttempts
+          ? JSON.stringify(input.trace.fetchAttempts)
+          : null,
               };
       await db
         .insert(articleVerdicts)
@@ -432,7 +451,14 @@ export async function updateVerdictSummary(
       await db
         .update(articleVerdicts)
         .set({ summaryQualified: 1, summaryKind })
-        .where(eq(articleVerdicts.urlKey, urlKey));
+        // P0.2-1：只补写失败行；并发 force 已把判定改 ok 时不得污染，
+        // 且不触碰 fetch_attempts_json，原始路径不被缓存命中覆盖。
+        .where(
+          and(
+            eq(articleVerdicts.urlKey, urlKey),
+            eq(articleVerdicts.verdict, "failed"),
+          ),
+        );
     }
   } catch (err) {
     console.warn("[verdict] 摘要状态回写失败（不阻塞阅读）:", (err as Error).message);

@@ -28,7 +28,9 @@ import {
   titleMatchScore,
   titlesMatch,
   validateArticleUrl,
+  UrlResolveError,
   type UrlFailureCode,
+  type UrlResolution,
 } from "./resolveUrl";
 import { feedBodies, urlResolutions } from "./schema";
 import { qualifySummary, type SummaryKind } from "./summaryGovernance";
@@ -78,8 +80,9 @@ export type ArticleResult = {
   fetchedAt: string;
   /** V2：原文页超 6MB 被截断读取，正文为已读部分提取（已过质量校验） */
   truncated?: boolean;
-  /** P0.1 获取策略留痕：逐级尝试记录（primary/alternate:<域名>/summary），
-   *  只记录真实尝试，不改判定。 */
+  /** 获取策略留痕：逐级尝试记录（primary/alternate:<域名>/summary/
+   *  negative-cache/circuit-open/cache），只记录真实路径，不改判定。
+   *  缓存/熔断命中只记命中本身，原始路径保留在判定表不被覆盖。 */
   fetchAttempts?: string[];
 };
 
@@ -92,11 +95,18 @@ export class ArticleError extends Error {
   /** 命中负缓存：有效期内未再请求原文站 */
   cachedFailure?: boolean;
   verdictExpiresAt?: string;
+  /** P0.2-1 失败路径留痕：本次请求真实走过的获取路径 */
+  fetchAttempts?: string[];
   constructor(
     status: number,
     message: string,
     code?: UrlFailureCode,
-    extra?: { httpStatus?: number; cachedFailure?: boolean; verdictExpiresAt?: string },
+    extra?: {
+      httpStatus?: number;
+      cachedFailure?: boolean;
+      verdictExpiresAt?: string;
+      fetchAttempts?: string[];
+    },
   ) {
     super(message);
     this.status = status;
@@ -105,6 +115,7 @@ export class ArticleError extends Error {
     this.category = classifyArticleFailure(code, extra?.httpStatus);
     this.cachedFailure = extra?.cachedFailure;
     this.verdictExpiresAt = extra?.verdictExpiresAt;
+    this.fetchAttempts = extra?.fetchAttempts;
   }
 }
 
@@ -867,6 +878,7 @@ function summaryResult(
   base: { url: string; finalUrl: string; canonicalUrl?: string; title: string; source?: string },
   summary: QualifiedSummary,
   failure: string,
+  fetchAttempts: string[],
 ): ArticleResult {
   return {
     parserVersion: ARTICLE_PARSER_VERSION,
@@ -877,6 +889,7 @@ function summaryResult(
     url: base.url, finalUrl: base.finalUrl, canonicalUrl: base.canonicalUrl,
     title: base.title, paragraphs: summary.paragraphs, images: [], source: base.source,
     fetchedAt: new Date().toISOString(),
+    fetchAttempts: [...fetchAttempts, "summary"],
   };
 }
 
@@ -899,240 +912,441 @@ function traceBase(finalUrl?: string | null): VerdictTrace {
 }
 
 /**
- * 按需抓一篇原文正文。缓存 1 小时。
- * expected.title 存在时做标题校验（不匹配就失败，不张冠李戴）。
+ * P0.2-1 Singleflight + 失败留痕。
+ *
+ * 合并口径：同归一化 URL 的在途抓取只执行一次（网络/解析/提取共享），
+ * 但标题校验、媒体来源与摘要资格在 finalize 阶段逐请求独立执行——
+ * 合并的是抓取，不是身份判断。force 永不加入在途执行（绕负缓存/熔断
+ * 语义不变），且以启动序号 + 全局写锁保证后启动的 force 判定/缓存
+ * 不被先启动的旧执行迟到覆盖。负缓存/熔断命中只在响应记命中本身，
+ * 不回写判定表，原始获取路径不被覆盖。
  */
-export async function fetchArticle(
+type ResolvedOk = Extract<UrlResolution, { status: "ok" }>;
+type ResolvedFailed = Extract<UrlResolution, { status: "failed" }>;
+type ExtractedContent = ReturnType<typeof extractContent>;
+
+type SharedOutcome = {
+  seq: number;
+  key: string;
+  cacheKey: string;
+  fetchAttempts: string[];
+  /** 仲裁标记（同一执行多请求 finalize 时防重复/矛盾回写） */
+  baseWritten?: boolean;
+  okWritten?: boolean;
+  resolutionWritten?: boolean;
+  okResolutionWritten?: boolean;
+} & (
+  | { kind: "negative"; verdict: NonNullable<Awaited<ReturnType<typeof getFreshVerdict>>>; category: ArticleFailureCategory }
+  | { kind: "circuit"; reason: string }
+  | { kind: "resolved-failed"; resolved: ResolvedFailed }
+  | {
+      kind: "extract-failed";
+      err: ArticleError;
+      resolved: ResolvedOk;
+      recordKey: string;
+      finalUrl: string;
+    }
+  | {
+      kind: "truncated";
+      msg: string;
+      content: ExtractedContent;
+      resolved: ResolvedOk;
+      recordKey: string;
+      finalUrl: string;
+    }
+  | {
+      kind: "ok";
+      content: ExtractedContent;
+      resolved: ResolvedOk;
+      recordKey: string;
+      finalUrl: string;
+    }
+);
+
+const inFlight = new Map<string, { seq: number; promise: Promise<SharedOutcome> }>();
+let executionSeq = 0;
+const latestSeqByKey = new Map<string, number>();
+
+function registerSeq(key: string, seq: number): void {
+  if ((latestSeqByKey.get(key) ?? 0) < seq) latestSeqByKey.set(key, seq);
+  // 序号表有界：超限淘汰最旧且不在途的键，防长期运行无限增长
+  if (latestSeqByKey.size > 5000) {
+    for (const k of latestSeqByKey.keys()) {
+      if (latestSeqByKey.size <= 5000) break;
+      if (!inFlight.has(k)) latestSeqByKey.delete(k);
+    }
+  }
+}
+
+/** 判定/缓存写入串行化：写锁内复核启动序号，旧执行迟到写直接丢弃。 */
+let writeChain: Promise<unknown> = Promise.resolve();
+function enqueueWrite(fn: () => Promise<void>): Promise<void> {
+  const run = writeChain.then(fn, fn);
+  writeChain = run.catch(() => {});
+  return run;
+}
+function enqueueGuardedWrite(
+  outcome: SharedOutcome,
+  keys: string[],
+  fn: () => Promise<void>,
+): Promise<void> {
+  return enqueueWrite(async () => {
+    if (keys.some((k) => (latestSeqByKey.get(k) ?? 0) > outcome.seq)) return;
+    await fn();
+  });
+}
+
+/** 共享抓取执行：不带任何请求方标题/来源，身份校验留到 finalize。 */
+async function executeFetch(
   rawUrl: string | null,
-  expected?: { title?: string; source?: string },
-  opts?: { force?: boolean },
-): Promise<ArticleResult> {
-  const u = validateArticleUrl(rawUrl);
-  const key = normalizeUrl(u.toString());
-  const cacheKey = `parser-v${ARTICLE_PARSER_VERSION}:${key}`;
-  const cached = getCached(cacheKey);
-  if (cached) return cached;
+  u: URL,
+  key: string,
+  cacheKey: string,
+  force: boolean,
+  seq: number,
+): Promise<SharedOutcome> {
+  const base = { seq, key, cacheKey };
   // 负缓存（修复 B）：失败判定有效期内直接返回缓存原因，不再请求
   // 原文站；force=true（用户点重试）才绕过负缓存强制重新抓取。
-  if (!opts?.force) {
+  if (!force) {
     const verdict = await getFreshVerdict(key);
     if (verdict?.verdict === "failed") {
-      const category = verdict.category ?? "http-error";
-      const summary = await lookupSummary([key], expected);
-      if (summary) {
-        // 第三批：合格摘要回写 summary-only（不刷新判定 TTL）
-        if (!verdict.summaryQualified) {
-          await updateVerdictSummary([key], summary.summaryKind);
-        }
-        return summaryResult(
-          { url: key, finalUrl: verdict.canonicalUrl ?? key, canonicalUrl: verdict.canonicalUrl ?? undefined, title: expected?.title ?? "（无标题）", source: expected?.source },
-          summary,
-          `${verdict.reason ?? FAILURE_CATEGORY_LABELS[category]}（负缓存有效期内未再请求原文站）`,
-        );
-      }
-      const expires = new Date(verdict.expiresAt).toISOString();
-      throw new ArticleError(
-        502,
-        `${verdict.reason ?? FAILURE_CATEGORY_LABELS[category]}（负缓存：${new Date(verdict.checkedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })} 已验证失败，有效期内未再请求原文站；点“重试”可强制重新抓取）`,
-        category as UrlFailureCode,
-        {
-          httpStatus: verdict.httpStatus ?? undefined,
-          cachedFailure: true,
-          verdictExpiresAt: expires,
-        },
-      );
+      return {
+        ...base,
+        fetchAttempts: ["negative-cache"],
+        kind: "negative",
+        verdict,
+        category: verdict.category ?? "http-error",
+      };
     }
   }
   // 域名熔断（阶段3）：同域名近期多次失败时新 URL 不再打原文站；
   // 有 RSS 摘要则降级摘要，force 重试绕过熔断。
-  if (!opts?.force) {
+  if (!force) {
     const circuit = await domainCircuitOpen(u.hostname.toLowerCase());
     if (circuit.open) {
-      const summary = await lookupSummary([key], expected);
-      const reason = `原文站 ${u.hostname} 近期多次抓取失败（${circuit.failures} 次），已熔断至 ${new Date(circuit.until!).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}，期间不再请求原文站；点“重试”可强制抓取`;
-      if (summary) {
-        return summaryResult(
-          { url: key, finalUrl: key, title: expected?.title ?? "（无标题）", source: expected?.source },
-          summary, reason,
-        );
-      }
-      throw new ArticleError(502, reason, "blocked", { cachedFailure: true });
+      return {
+        ...base,
+        fetchAttempts: ["circuit-open"],
+        kind: "circuit",
+        reason: `原文站 ${u.hostname} 近期多次抓取失败（${circuit.failures} 次），已熔断至 ${new Date(circuit.until!).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}，期间不再请求原文站；点“重试”可强制抓取`,
+      };
     }
   }
-  const fail = async (
-    keys: string[],
-    code: UrlFailureCode | undefined,
-    httpStatus: number | undefined,
-    reason: string,
-    canonicalUrl?: string,
-    trace?: VerdictTrace,
-    summary?: QualifiedSummary | null,
-  ) => {
-    await recordVerdict(keys, {
-      verdict: "failed",
-      category: classifyArticleFailure(code, httpStatus),
-      httpStatus,
-      reason,
-      canonicalUrl,
-      // 留痕只记录不改判定：默认记解析器版本与最终域名
-      trace: { ...traceBase(canonicalUrl ?? key), ...trace },
-      // 第三批：有合格摘要回写 summary-only（永不计全文）
-      summaryQualified: Boolean(summary),
-      summaryKind: summary?.summaryKind ?? null,
-    });
-  };
 
   const fetchAttempts: string[] = ["primary"];
-  let resolved = await resolveArticleUrl(rawUrl, expected);
+  let resolved = await resolveArticleUrl(rawUrl);
   // P0.1：HTTP 层失败（403/超时/JS）此前直接终止、从不试替代入口。
-  // 现对登记表公开入口逐个尝试（同标题校验/质量门），全部失败才降级；
-  // 未登记域名不猜模式，403 媒体不硬撞。
+  // 现对登记表公开入口逐个尝试（同质量门，标题逐请求校验），
+  // 全部失败才降级；未登记域名不猜模式，403 媒体不硬撞。
   if (resolved.status === "failed" && !resolved.googleNewsUrl) {
     for (const alt of registeredAlternateUrls(rawUrl ?? "")) {
       fetchAttempts.push(`alternate:${domainOf(alt) ?? "unknown"}`);
-      const altResolved = await resolveArticleUrl(alt, expected);
+      const altResolved = await resolveArticleUrl(alt);
       if (altResolved.status === "ok") { resolved = altResolved; break; }
     }
   }
   if (resolved.status === "failed") {
-    // Google News 解析失败时 GN 缓存已记录失败原因，这里不再写
-    // url_resolutions，避免覆盖 GN 缓存行；解析成功但正文失败时
-    // 记录在真实 URL 名下，与 GN 缓存行（GN 链接名下）分离。
-    if (resolved.googleNewsUrl && resolved.canonicalUrl) {
-      await recordResolution(
-        normalizeUrl(resolved.canonicalUrl),
-        resolved.canonicalUrl,
-        expected?.source,
-        "failed",
-        resolved.failureCode,
-      );
-    } else if (!resolved.googleNewsUrl) {
-      await recordResolution(key, undefined, expected?.source, "failed", resolved.failureCode);
-    }
-    const summary = await lookupSummary(
-      [key, ...(resolved.canonicalUrl ? [normalizeUrl(resolved.canonicalUrl)] : [])],
-      expected,
-    );
-    // 失败回写：请求键 + canonical 键都记，列表叠加与负缓存都能命中
-    await fail(
-      [key, ...(resolved.canonicalUrl ? [normalizeUrl(resolved.canonicalUrl)] : [])],
-      resolved.failureCode,
-      resolved.httpStatus,
-      resolved.failureReason,
-      resolved.canonicalUrl,
-      undefined,
-      summary,
-    );
-    if (summary) {
-      return summaryResult(
-        { url: key, finalUrl: resolved.canonicalUrl ?? key, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? "（无标题）", source: expected?.source },
-        summary, resolved.failureReason,
-      );
-    }
-    throw new ArticleError(502, resolved.failureReason, resolved.failureCode, {
-      httpStatus: resolved.httpStatus,
-    });
+    if (resolved.canonicalUrl) registerSeq(normalizeUrl(resolved.canonicalUrl), seq);
+    return { ...base, fetchAttempts, kind: "resolved-failed", resolved };
   }
   // 解析记录键：Google News 条目记在真实 URL 名下，不覆盖 GN 缓存行
   const recordKey = resolved.googleNewsUrl
     ? normalizeUrl(resolved.canonicalUrl ?? resolved.finalUrl)
     : key;
-
+  registerSeq(recordKey, seq);
   const finalUrl = resolved.canonicalUrl ?? resolved.finalUrl;
-  // 标题校验在 resolve 里已做（期望标题存在时）；这里再核对一次提取后的标题
-  let content: ReturnType<typeof extractContent>;
+
+  let content: ExtractedContent | undefined;
   const parseStarted = Date.now();
   try {
-    content = extractContent(resolved.html, finalUrl, resolved.title || expected?.title || "");
+    content = extractContent(resolved.html, finalUrl, resolved.title || "");
     const parseMs = Date.now() - parseStarted;
     if (parseMs > 5000) console.warn(`[article] 解析耗时 ${parseMs}ms（解析超时观测）${finalUrl}`);
   } catch (err) {
-    if (err instanceof ArticleError) {
-      // 阶段2：canonical 提取失败后试页面声明的 AMP/移动版与同站 canonical
-      const alternates = [
-        ...extractAlternateUrls(resolved.html, finalUrl),
-        ...registeredAlternateUrls(finalUrl),
-        ...(resolved.canonicalUrl && normalizeUrl(resolved.canonicalUrl) !== normalizeUrl(resolved.finalUrl)
-          ? [resolved.canonicalUrl] : []),
-      ].slice(0, 2);
-      for (const alt of alternates) {
-        const altResolved = await resolveArticleUrl(alt, expected);
-        if (altResolved.status !== "ok") continue;
-        try {
-          content = extractContent(altResolved.html, alt, altResolved.title || expected?.title || "");
-          break;
-        } catch { /* 下一个替代入口 */ }
-      }
-      if (!content!) {
-        await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", err.code);
-        const summary = await lookupSummary([key, recordKey], expected);
-        await fail([key, recordKey], err.code, err.httpStatus, err.message, resolved.canonicalUrl, {
-          finalDomain: domainOf(finalUrl),
-          titleScore: expected?.title && resolved.title
-            ? titleMatchScore(expected.title, resolved.title)
-            : null,
-        }, summary);
-        if (summary) {
-          return summaryResult(
-            { url: key, finalUrl, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? resolved.title ?? "（无标题）", source: expected?.source },
-            summary, err.message,
-          );
-        }
-        throw err;
-      }
+    if (!(err instanceof ArticleError)) throw err;
+    // 阶段2：canonical 提取失败后试页面声明的 AMP/移动版与同站 canonical
+    const alternates = [
+      ...extractAlternateUrls(resolved.html, finalUrl),
+      ...registeredAlternateUrls(finalUrl),
+      ...(resolved.canonicalUrl && normalizeUrl(resolved.canonicalUrl) !== normalizeUrl(resolved.finalUrl)
+        ? [resolved.canonicalUrl] : []),
+    ].slice(0, 2);
+    for (const alt of alternates) {
+      fetchAttempts.push(`alternate:${domainOf(alt) ?? "unknown"}`);
+      const altResolved = await resolveArticleUrl(alt);
+      if (altResolved.status !== "ok") continue;
+      try {
+        content = extractContent(altResolved.html, alt, altResolved.title || "");
+        break;
+      } catch { /* 下一个替代入口 */ }
     }
-    throw err;
+    if (!content) {
+      return {
+        ...base, fetchAttempts, kind: "extract-failed",
+        err, resolved, recordKey, finalUrl,
+      };
+    }
   }
   if (resolved.truncated && !truncatedContentIsReadable(content.paragraphs)) {
-    await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", "no-content");
-    const msg = "原文页面过大（超过 6MB），已读部分未提取到足够正文，请点“打开原文”在浏览器里看";
-    // 第三批统一降级：截断门失败也走合格摘要（此前直接抛错）
-    const summary = await lookupSummary([key, recordKey], expected);
-    await fail([key, recordKey], "no-content", undefined, msg, resolved.canonicalUrl, {
-      extractionStrategy: content.strategy,
-      paragraphs: content.paragraphs.length,
-      chars: content.paragraphs.reduce((n, x) => n + x.length, 0),
-      titleScore: expected?.title && content.title
-        ? titleMatchScore(expected.title, content.title)
-        : null,
-      finalDomain: domainOf(finalUrl),
-    }, summary);
-    if (summary) {
-      return summaryResult(
-        { url: key, finalUrl, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? content.title ?? "（无标题）", source: expected?.source },
-        summary, msg,
+    return {
+      ...base, fetchAttempts, kind: "truncated",
+      msg: "原文页面过大（超过 6MB），已读部分未提取到足够正文，请点“打开原文”在浏览器里看",
+      content, resolved, recordKey, finalUrl,
+    };
+  }
+  return { ...base, fetchAttempts, kind: "ok", content, resolved, recordKey, finalUrl };
+}
+
+/** 失败判定回写（仲裁：同一执行只写一次基础判定；后到请求方若有
+ * 合格摘要只补写摘要列，不覆盖原始 fetchAttempts）。 */
+async function writeFailedVerdict(
+  outcome: SharedOutcome,
+  keys: string[],
+  input: {
+    code: UrlFailureCode | undefined;
+    httpStatus: number | undefined;
+    reason: string;
+    canonicalUrl?: string;
+    trace?: VerdictTrace;
+    summary?: QualifiedSummary | null;
+    resolution?: { key: string; canonicalUrl?: string; source?: string; code?: string };
+  },
+): Promise<void> {
+  if (outcome.okWritten) return;
+  if (outcome.baseWritten) {
+    if (input.summary) {
+      const summaryKind = input.summary.summaryKind;
+      await enqueueWrite(() => updateVerdictSummary(keys, summaryKind));
+    }
+    return;
+  }
+  outcome.baseWritten = true;
+  const attempts = input.summary
+    ? [...outcome.fetchAttempts, "summary"]
+    : [...outcome.fetchAttempts];
+  const resolution = input.resolution && !outcome.resolutionWritten
+    ? (outcome.resolutionWritten = true, input.resolution)
+    : undefined;
+  await enqueueGuardedWrite(outcome, keys, async () => {
+    if (resolution) {
+      await recordResolution(
+        resolution.key, resolution.canonicalUrl, resolution.source,
+        "failed", resolution.code,
       );
     }
-    throw new ArticleError(502, msg, "no-content");
+    await recordVerdict(keys, {
+      verdict: "failed",
+      category: classifyArticleFailure(input.code, input.httpStatus),
+      httpStatus: input.httpStatus,
+      reason: input.reason,
+      canonicalUrl: input.canonicalUrl,
+      trace: {
+        ...traceBase(input.canonicalUrl ?? outcome.key),
+        ...input.trace,
+        fetchAttempts: attempts,
+      },
+      summaryQualified: Boolean(input.summary),
+      summaryKind: input.summary?.summaryKind ?? null,
+    });
+  });
+}
+
+/** 逐请求 finalize：标题/来源/摘要独立校验，共享的只是抓取结果。 */
+async function finalizeOutcome(
+  outcome: SharedOutcome,
+  expected?: { title?: string; source?: string },
+): Promise<ArticleResult> {
+  const { key } = outcome;
+  if (outcome.kind === "negative") {
+    const { verdict, category } = outcome;
+    const summary = await lookupSummary([key], expected);
+    if (summary) {
+      // 第三批：合格摘要回写 summary-only（不刷新判定 TTL、不覆盖原始路径）
+      if (!verdict.summaryQualified) {
+        await enqueueWrite(() => updateVerdictSummary([key], summary.summaryKind));
+      }
+      return summaryResult(
+        { url: key, finalUrl: verdict.canonicalUrl ?? key, canonicalUrl: verdict.canonicalUrl ?? undefined, title: expected?.title ?? "（无标题）", source: expected?.source },
+        summary,
+        `${verdict.reason ?? FAILURE_CATEGORY_LABELS[category]}（负缓存有效期内未再请求原文站）`,
+        outcome.fetchAttempts,
+      );
+    }
+    throw new ArticleError(
+      502,
+      `${verdict.reason ?? FAILURE_CATEGORY_LABELS[category]}（负缓存：${new Date(verdict.checkedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })} 已验证失败，有效期内未再请求原文站；点“重试”可强制重新抓取）`,
+      category as UrlFailureCode,
+      {
+        httpStatus: verdict.httpStatus ?? undefined,
+        cachedFailure: true,
+        verdictExpiresAt: new Date(verdict.expiresAt).toISOString(),
+        fetchAttempts: [...outcome.fetchAttempts],
+      },
+    );
   }
-  if (
-    expected?.title &&
-    content.title &&
-    !titlesMatch(expected.title, content.title)
-  ) {
-    await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "failed", "title-mismatch");
-    const msg = `最终页面标题与新闻标题不一致（页面标题：“${content.title.slice(0, 60)}”），为防止张冠李戴，不展示该文`;
-    // 第三批统一降级：标题不一致也走合格摘要，但摘要核对以期望
-    // 标题/来源为准，错位摘要会被 qualifySummary 拒绝。
+  if (outcome.kind === "circuit") {
+    const summary = await lookupSummary([key], expected);
+    if (summary) {
+      return summaryResult(
+        { url: key, finalUrl: key, title: expected?.title ?? "（无标题）", source: expected?.source },
+        summary, outcome.reason, outcome.fetchAttempts,
+      );
+    }
+    throw new ArticleError(502, outcome.reason, "blocked", {
+      cachedFailure: true,
+      fetchAttempts: [...outcome.fetchAttempts],
+    });
+  }
+  if (outcome.kind === "resolved-failed") {
+    const { resolved } = outcome;
+    const canonicalKey = resolved.canonicalUrl
+      ? normalizeUrl(resolved.canonicalUrl)
+      : null;
+    const summary = await lookupSummary(
+      [key, ...(canonicalKey ? [canonicalKey] : [])],
+      expected,
+    );
+    // Google News 解析失败时 GN 缓存已记录失败原因，这里不再写
+    // url_resolutions，避免覆盖 GN 缓存行；解析成功但正文失败时
+    // 记录在真实 URL 名下，与 GN 缓存行（GN 链接名下）分离。
+    const resolution = resolved.googleNewsUrl && resolved.canonicalUrl
+      ? { key: normalizeUrl(resolved.canonicalUrl), canonicalUrl: resolved.canonicalUrl, source: expected?.source, code: resolved.failureCode }
+      : !resolved.googleNewsUrl
+        ? { key, canonicalUrl: undefined, source: expected?.source, code: resolved.failureCode }
+        : undefined;
+    await writeFailedVerdict(
+      outcome,
+      [key, ...(canonicalKey ? [canonicalKey] : [])],
+      {
+        code: resolved.failureCode,
+        httpStatus: resolved.httpStatus,
+        reason: resolved.failureReason,
+        canonicalUrl: resolved.canonicalUrl,
+        summary,
+        resolution,
+      },
+    );
+    if (summary) {
+      return summaryResult(
+        { url: key, finalUrl: resolved.canonicalUrl ?? key, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? "（无标题）", source: expected?.source },
+        summary, resolved.failureReason, outcome.fetchAttempts,
+      );
+    }
+    throw new ArticleError(502, resolved.failureReason, resolved.failureCode, {
+      httpStatus: resolved.httpStatus,
+      fetchAttempts: [...outcome.fetchAttempts],
+    });
+  }
+
+  const { resolved, recordKey, finalUrl } = outcome;
+  // 逐请求标题校验：页面标题先行（与原 resolve 层校验同口径），
+  // 提取标题其次；任一请求方不匹配只拒绝该请求方，不张冠李戴。
+  const resolvedMismatch =
+    expected?.title && resolved.title && !titlesMatch(expected.title, resolved.title)
+      ? resolved.title
+      : null;
+  const contentMismatch =
+    !resolvedMismatch && outcome.kind === "ok" &&
+    expected?.title && outcome.content.title &&
+    !titlesMatch(expected.title, outcome.content.title)
+      ? outcome.content.title
+      : null;
+  const mismatchTitle = resolvedMismatch ?? contentMismatch;
+  if (mismatchTitle) {
+    const msg = `最终页面标题与新闻标题不一致（页面标题：“${mismatchTitle.slice(0, 60)}”），为防止张冠李戴，不展示该文`;
     const summary = await lookupSummary([key, recordKey], expected);
-    await fail([key, recordKey], "title-mismatch", undefined, msg, resolved.canonicalUrl, {
-      extractionStrategy: content.strategy,
-      paragraphs: content.paragraphs.length,
-      chars: content.paragraphs.reduce((n, x) => n + x.length, 0),
-      titleScore: expected?.title && content.title
-        ? titleMatchScore(expected.title, content.title)
-        : null,
-      finalDomain: domainOf(finalUrl),
-    }, summary);
+    await writeFailedVerdict(outcome, [key, recordKey], {
+      code: "title-mismatch",
+      httpStatus: undefined,
+      reason: msg,
+      canonicalUrl: resolved.canonicalUrl,
+      trace: contentMismatch && outcome.kind === "ok"
+        ? {
+            extractionStrategy: outcome.content.strategy,
+            paragraphs: outcome.content.paragraphs.length,
+            chars: outcome.content.paragraphs.reduce((n, x) => n + x.length, 0),
+            titleScore: titleMatchScore(expected!.title!, outcome.content.title),
+            finalDomain: domainOf(finalUrl),
+          }
+        : {
+            titleScore: titleMatchScore(expected!.title!, resolved.title),
+            finalDomain: domainOf(finalUrl),
+          },
+      summary,
+      resolution: { key: recordKey, canonicalUrl: resolved.canonicalUrl, source: expected?.source, code: "title-mismatch" },
+    });
     if (summary) {
       return summaryResult(
         { url: key, finalUrl, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? "（无标题）", source: expected?.source },
-        summary, msg,
+        summary, msg, outcome.fetchAttempts,
       );
     }
-    throw new ArticleError(502, msg, "title-mismatch");
+    throw new ArticleError(502, msg, "title-mismatch", {
+      fetchAttempts: [...outcome.fetchAttempts],
+    });
   }
 
+  if (outcome.kind === "extract-failed") {
+    const { err } = outcome;
+    const summary = await lookupSummary([key, recordKey], expected);
+    await writeFailedVerdict(outcome, [key, recordKey], {
+      code: err.code,
+      httpStatus: err.httpStatus,
+      reason: err.message,
+      canonicalUrl: resolved.canonicalUrl,
+      trace: {
+        finalDomain: domainOf(finalUrl),
+        titleScore: expected?.title && resolved.title
+          ? titleMatchScore(expected.title, resolved.title)
+          : null,
+      },
+      summary,
+      resolution: { key: recordKey, canonicalUrl: resolved.canonicalUrl, source: expected?.source, code: err.code },
+    });
+    if (summary) {
+      return summaryResult(
+        { url: key, finalUrl, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? resolved.title ?? "（无标题）", source: expected?.source },
+        summary, err.message, outcome.fetchAttempts,
+      );
+    }
+    throw new ArticleError(err.status, err.message, err.code, {
+      httpStatus: err.httpStatus,
+      fetchAttempts: [...outcome.fetchAttempts],
+    });
+  }
+  if (outcome.kind === "truncated") {
+    const { msg, content } = outcome;
+    const summary = await lookupSummary([key, recordKey], expected);
+    await writeFailedVerdict(outcome, [key, recordKey], {
+      code: "no-content",
+      httpStatus: undefined,
+      reason: msg,
+      canonicalUrl: resolved.canonicalUrl,
+      trace: {
+        extractionStrategy: content.strategy,
+        paragraphs: content.paragraphs.length,
+        chars: content.paragraphs.reduce((n, x) => n + x.length, 0),
+        titleScore: expected?.title && content.title
+          ? titleMatchScore(expected.title, content.title)
+          : null,
+        finalDomain: domainOf(finalUrl),
+      },
+      summary,
+      resolution: { key: recordKey, canonicalUrl: resolved.canonicalUrl, source: expected?.source, code: "no-content" },
+    });
+    if (summary) {
+      return summaryResult(
+        { url: key, finalUrl, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? content.title ?? "（无标题）", source: expected?.source },
+        summary, msg, outcome.fetchAttempts,
+      );
+    }
+    throw new ArticleError(502, msg, "no-content", {
+      fetchAttempts: [...outcome.fetchAttempts],
+    });
+  }
+
+  const { content } = outcome;
   const result: ArticleResult = {
     parserVersion: ARTICLE_PARSER_VERSION,
     contentStatus: "SUCCESS_FULL",
@@ -1147,31 +1361,105 @@ export async function fetchArticle(
           urlResolveStatus: resolved.urlResolveStatus,
         }
       : {}),
-    title: content.title || resolved.title || "（无标题）",
+    title: content.title || resolved.title || expected?.title || "（无标题）",
     paragraphs: content.paragraphs,
     images: content.images,
     source: expected?.source,
     fetchedAt: new Date().toISOString(),
-    fetchAttempts,
+    fetchAttempts: [...outcome.fetchAttempts],
     ...(resolved.truncated ? { truncated: true } : {}),
   };
   // publishedAt 优先用页面提取的，缺失时不编造
   if (content.publishedAt) result.publishedAt = content.publishedAt;
-  await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "resolved");
-  // 成功回写已验证，覆盖旧失败判定
-  await recordVerdict([key, recordKey], {
-    verdict: "ok",
-    canonicalUrl: resolved.canonicalUrl ?? finalUrl,
-    trace: {
-      ...traceBase(finalUrl),
-      extractionStrategy: content.strategy,
-      paragraphs: content.paragraphs.length,
-      chars: content.paragraphs.reduce((n, x) => n + x.length, 0),
-      titleScore: expected?.title && content.title
-        ? titleMatchScore(expected.title, content.title)
-        : null,
-    },
-  });
-  setCached(cacheKey, result);
+  if (!outcome.okWritten) {
+    outcome.okWritten = true;
+    const attempts = [...outcome.fetchAttempts];
+    await enqueueGuardedWrite(outcome, [key, recordKey], async () => {
+      if (!outcome.okResolutionWritten) {
+        outcome.okResolutionWritten = true;
+        await recordResolution(recordKey, resolved.canonicalUrl, expected?.source, "resolved");
+      }
+      // 成功回写已验证，覆盖旧失败判定（含同执行先到的标题不匹配判定）
+      await recordVerdict([key, recordKey], {
+        verdict: "ok",
+        canonicalUrl: resolved.canonicalUrl ?? finalUrl,
+        trace: {
+          ...traceBase(finalUrl),
+          extractionStrategy: content.strategy,
+          paragraphs: content.paragraphs.length,
+          chars: content.paragraphs.reduce((n, x) => n + x.length, 0),
+          titleScore: expected?.title && content.title
+            ? titleMatchScore(expected.title, content.title)
+            : null,
+          fetchAttempts: attempts,
+        },
+      });
+      setCached(outcome.cacheKey, result);
+    });
+  }
   return result;
+}
+
+/**
+ * 按需抓一篇原文正文。缓存 1 小时。
+ * expected.title 存在时做标题校验（不匹配就失败，不张冠李戴）；
+ * 同 URL 并发合并抓取，但每请求独立校验标题/来源/摘要资格。
+ */
+export async function fetchArticle(
+  rawUrl: string | null,
+  expected?: { title?: string; source?: string },
+  opts?: { force?: boolean },
+): Promise<ArticleResult> {
+  let u: URL;
+  try {
+    u = validateArticleUrl(rawUrl);
+  } catch (err) {
+    if (err instanceof UrlResolveError) {
+      // 未发出任何请求：留痕为空数组，错误响应同名字段透传
+      throw new ArticleError(err.status, err.message, err.code, {
+        httpStatus: err.httpStatus,
+        fetchAttempts: [],
+      });
+    }
+    throw err;
+  }
+  const key = normalizeUrl(u.toString());
+  const cacheKey = `parser-v${ARTICLE_PARSER_VERSION}:${key}`;
+  const cached = getCached(cacheKey);
+  if (cached) {
+    // 缓存命中同样逐请求校验标题，缓存不成为张冠李戴通道
+    if (
+      expected?.title && cached.title && cached.title !== "（无标题）" &&
+      !titlesMatch(expected.title, cached.title)
+    ) {
+      throw new ArticleError(
+        502,
+        `最终页面标题与新闻标题不一致（页面标题：“${cached.title.slice(0, 60)}”），为防止张冠李戴，不展示该文`,
+        "title-mismatch",
+        { fetchAttempts: ["cache"] },
+      );
+    }
+    return {
+      ...cached,
+      source: expected?.source ?? cached.source,
+      fetchAttempts: ["cache"],
+    };
+  }
+  const force = Boolean(opts?.force);
+  const existing = inFlight.get(key);
+  if (existing && !force) {
+    const outcome = await existing.promise;
+    return finalizeOutcome(outcome, expected);
+  }
+  const seq = ++executionSeq;
+  registerSeq(key, seq);
+  const promise = executeFetch(rawUrl, u, key, cacheKey, force, seq);
+  const entry = { seq, promise };
+  inFlight.set(key, entry);
+  try {
+    const outcome = await promise;
+    return await finalizeOutcome(outcome, expected);
+  } finally {
+    if (inFlight.get(key) === entry) inFlight.delete(key);
+  }
 }
