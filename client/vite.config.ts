@@ -41,6 +41,7 @@ function preloadGlobeChunk(): Plugin {
 
 export default defineConfig({
   root: clientDir,
+  publicDir: false, // Legacy Earth imagery is no longer used.
   plugins: [react(), preloadGlobeChunk()],
   server: {
     port: 5173,

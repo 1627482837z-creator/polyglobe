@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { bands, type Controls, type View } from "./globeV3";
+import { heatPoints } from "./heatPoints";
 import * as THREE from "three";
 import { decodeLandMask, isLandCell, LAND_MASK_W, LAND_MASK_H } from "./landMask";
 import { clusterThresholds, collisionPadding, fitDistance, labelVisibility } from "./labelVisibility";
@@ -11,10 +13,14 @@ export type GlobeChannel = {
   hasNew: boolean;
   /** 热度（条目数）：标记大小分档用，封顶见 marker effect；缺省按有新闻处理 */
   heat?: number;
+  band?: number;
 };
 
 export type GlobeLayers = {
   markers: boolean;
+  daylight: boolean;
+  particles: boolean;
+  rates: boolean;
   labels: boolean;
   arcs: boolean;
   iss: boolean;
@@ -22,6 +28,10 @@ export type GlobeLayers = {
 };
 
 export type GlobeProps = {
+  controls?: {current: Controls | null};
+  initialView?: View;
+  highlight?: string[];
+  onHemisphere?: (ids:string[])=>void;
   channels: GlobeChannel[];
   selectedId: string | null;
   /** 变化时地球转到该国家（{id, nonce}，nonce 用于重复定位同一国家） */
@@ -52,9 +62,9 @@ const MAX_DIST = 12;
 // 保持期：聚焦到具体国家后 12s、详情卡关闭后 8s（旧值均为 20s，见 I4）。
 const HOLD_AFTER_FOCUS_MS = 12000;
 const HOLD_AFTER_CLOSE_MS = 8000;
-// 拖动惯性（I1）：释放速度按指数衰减继续转，衰减常数 2.8/s（时间常数约 0.36s）；
+// 拖动惯性（I1）：释放速度按指数衰减继续转，衰减常数 6.4/s（最多 790ms）；
 // 速度 < 0.02 rad/s 停下；低于 0.05 rad/s 不启动（轻点/慢拖不滑）；峰值钳制 3.5 rad/s。
-const INERTIA_DECAY = 2.8;
+const INERTIA_DECAY = 6.4;
 const INERTIA_STOP = 0.02;
 const INERTIA_MIN_SPEED = 0.05;
 const INERTIA_MAX_SPEED = 3.5;
@@ -90,12 +100,9 @@ const LOW_STAR_COUNT = 300; // Low 档星空点数（暗星层 setDrawRange 截�
 // 窄屏 fit 距离与标签可见性纯逻辑见 labelVisibility.ts（手机端标签专项：
 // 聚合阈值随 fit 缩放、球边误杀修复、碰撞间距随屏宽收紧）。
 
-// 缩放下限（2.0 第四阶段，I2）：窄屏时是 fitDistance（保证圆盘宽度放得下），
-// 宽屏时初始距离 6 不是下限，允许拉近到 MIN_DIST 3.4（旧行为，
-// 第三阶段近景 z=3.5 即走这条路）。注意不要写成 max(MIN_DIST, fitDistance)——
-// fitDistance 在宽屏恒为 6，那样会把宽屏拉近锁死在 6。
+// 窄屏初始距离仍适配整球，允许主动捏合到区域视图。
 function minZoomDist(aspect: number): number {
-  return aspect < 1 ? Math.max(MIN_DIST, fitDistance(aspect)) : MIN_DIST;
+  return Math.max(MIN_DIST,fitDistance(aspect)*.5);
 }
 
 /**
@@ -182,7 +189,9 @@ function makeGlowTexture(color: string): THREE.CanvasTexture {
   g.addColorStop(1, "rgba(0,0,0,0)");
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, 64, 64);
-  return new THREE.CanvasTexture(c);
+  const glow = new THREE.CanvasTexture(c);
+  glow.colorSpace=THREE.SRGBColorSpace;
+  return glow;
 }
 
 function makeLabelTexture(text: string, highlight: boolean): THREE.CanvasTexture {
@@ -203,20 +212,12 @@ function makeLabelTexture(text: string, highlight: boolean): THREE.CanvasTexture
   ctx.fillStyle = highlight ? "#f0abfc" : "#e2e8f0";
   ctx.fillText(text, 14, 34);
   const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace=THREE.SRGBColorSpace;
   tex.anisotropy = 4;
   return tex;
 }
 
-// 陆地按纬度分带设色（2.0 第三阶段）：热带略偏青绿、温带沿用旧蓝、
-// 高纬去饱和偏冷、极地（|lat|≥72°）直接画冰色；冰盖渐变另见 makeGlobeTexture 末尾。
-// 只是色板微调，不画生物群系（地形/植被/沙漠区分要真实纹理才撑得住，程序色块会显假）。
-function landFillForLat(lat: number): string {
-  const a = Math.abs(lat);
-  if (a >= 72) return "rgba(214, 232, 244, 0.9)";
-  if (a >= 60) return "rgba(96, 138, 175, 0.55)";
-  if (a < 23.5) return "rgba(52, 142, 165, 0.55)";
-  return "rgba(64, 134, 190, 0.55)";
-}
+
 
 
 // ---- 地球优化：真实太阳位置 / 夜面灯光 / 云层 / 海洋高光（程序化，无外部纹理）----
@@ -300,19 +301,14 @@ function makeSpecularTexture(): THREE.CanvasTexture {
   const W = 1024, H = 512;
   const c = document.createElement("canvas"); c.width = W; c.height = H;
   const ctx = c.getContext("2d")!;
-  ctx.fillStyle = "#8a8a8a"; ctx.fillRect(0, 0, W, H);
+  const image = ctx.createImageData(W,H);
   const mask = decodeLandMask();
-  const mc = document.createElement("canvas");
-  mc.width = LAND_MASK_W; mc.height = LAND_MASK_H;
-  const mctx = mc.getContext("2d")!;
-  mctx.fillStyle = "#000";
-  for (let y = 0; y < LAND_MASK_H; y++)
-    for (let x = 0; x < LAND_MASK_W; x++)
-      if (isLandCell(mask, x, y)) mctx.fillRect(x, y, 1, 1);
-  ctx.imageSmoothingEnabled = true;
-  const shiftX = -((90 / 360) * W);
-  ctx.drawImage(mc, shiftX, 0, W, H);
-  ctx.drawImage(mc, shiftX + W, 0, W, H);
+  for(let y=0;y<H;y++) for(let x=0;x<W;x++){
+    const i=(y*W+x)*4;
+    image.data[i]=isLandCell(mask,Math.floor(((x+W/4)%W)*LAND_MASK_W/W),Math.floor(y*LAND_MASK_H/H))?0:138;
+    image.data[i+3]=255;
+  }
+  ctx.putImageData(image,0,0);
   return new THREE.CanvasTexture(c);
 }
 
@@ -321,12 +317,9 @@ export function isEuropeCluster(lat: number, lon: number): boolean {
   return lat >= 35 && lat <= 62 && lon >= -12 && lon <= 32;
 }
 
-function makeGlobeTexture(anisotropy: number): THREE.CanvasTexture {
-  // 2.0 第三阶段：贴图 1024×512 → 2048×1024，掩码 360×180 → 720×360（见 landMask.ts）。
-  // 贴图内存约 2MB → 约 8MB（含 mipmap），初始化 Canvas 绘制约 4 倍格子数，
-  // 一次性成本，首屏 Suspense 文案已覆盖。
-  const W = 2048;
-  const H = 1024;
+function makeGlobeTexture(anisotropy: number, mobile:boolean): THREE.CanvasTexture {
+  const W = mobile ? 1024 : 2048;
+  const H = W/2;
   const c = document.createElement("canvas");
   c.width = W;
   c.height = H;
@@ -349,74 +342,46 @@ function makeGlobeTexture(anisotropy: number): THREE.CanvasTexture {
     ctx.fillStyle = bg;
     ctx.fillRect(bx - br, by - br, br * 2, br * 2);
   }
-  // 细微噪点（面积 4 倍，2600 → 9000，密度大致不变）
-  for (let i = 0; i < 9000; i++) {
-    ctx.fillStyle = `rgba(147,197,253,${Math.random() * 0.08})`;
-    ctx.fillRect(Math.random() * W, Math.random() * H, 1.5, 1.5);
-  }
-  // 陆地：先画到 720×360 的掩码画布（每格恰好 1px，整数坐标，无缝），
-  // 再整体放大贴到主画布——这样做有两个好处：
-  // ① 直接在主画布上逐格 fillRect 会因格宽 2.84px 非整数、边缘抗锯齿
-  //    覆盖不足而留下细网格（旧 1024 版已有，2048 版更显眼）；离屏画布
-  //    1px/格不存在这个问题，放大时一次平滑重采样，网格消失；
-  // ② 放大带平滑，海岸线由硬阶梯变成柔和过渡（0.5° 精度的台阶仍在，
-  //    只是不再是锯齿硬边；再细要矢量海岸线，不在本阶段做）。
-  // 注意 three.js 球面 UV 与经度有 +90° 偏移：标记在经度 L 处采样到的画布 x
-  // 是 ((L + 90) / 360) * 2048，陆地必须按同一偏移画，否则大陆与标记错位。
-  // 换算到掩码画布坐标：画布 x = 掩码 x * (2048/720) - 510.6（mod 2048，
-  // 即向左平移 90°），画两次盖住左右接缝。
+  // One pixel buffer, including the antimeridian seam. No canvas call per cell.
   const mask = decodeLandMask();
-  const maskCanvas = document.createElement("canvas");
-  maskCanvas.width = LAND_MASK_W;
-  maskCanvas.height = LAND_MASK_H;
-  const mctx = maskCanvas.getContext("2d")!;
-  for (let y = 0; y < LAND_MASK_H; y++) {
-    // 单元中心纬度（与 landMask.ts 网格约定一致：lat = 90 - (y + 0.5) * 180 / H）
-    const lat = 90 - (y + 0.5) * (180 / LAND_MASK_H);
-    const fill = landFillForLat(lat);
-    for (let x = 0; x < LAND_MASK_W; x++) {
-      if (!isLandCell(mask, x, y)) continue;
-      mctx.fillStyle = fill;
-      mctx.fillRect(x, y, 1, 1);
+  const image = ctx.createImageData(W,H);
+  const data = image.data;
+  const step = LAND_MASK_W/W;
+  for(let y=0;y<H;y++){
+    const gy=Math.floor(y*step);
+    const polar=Math.pow(Math.abs(y/H*2-1),3);
+    for(let x=0;x<W;x++){
+      const gx=Math.floor((x+W/4)%W*step);
+      if(!isLandCell(mask,gx,gy)) continue;
+      const coast=!isLandCell(mask,(gx+1)%LAND_MASK_W,gy) ||
+        !isLandCell(mask,(gx+LAND_MASK_W-1)%LAND_MASK_W,gy) ||
+        !isLandCell(mask,gx,gy-1) || !isLandCell(mask,gx,gy+1);
+      const i=(y*W+x)*4;
+      const lift=coast?42:0;
+      data[i]=42+polar*55+lift;
+      data[i+1]=98+polar*35+lift;
+      data[i+2]=121+polar*62+lift;
+      data[i+3]=238;
     }
   }
-  // 海岸线提亮：与水域相邻的陆地格（极地冰色格不提亮，冰盖渐变会盖住）
-  for (let y = 0; y < LAND_MASK_H; y++) {
-    const lat = 90 - (y + 0.5) * (180 / LAND_MASK_H);
-    if (Math.abs(lat) >= 72) continue;
-    for (let x = 0; x < LAND_MASK_W; x++) {
-      if (!isLandCell(mask, x, y)) continue;
-      const isCoast = [
-        [1, 0], [-1, 0], [0, 1], [0, -1],
-      ].some(([dx, dy]) => {
-        const nx = (x + dx + LAND_MASK_W) % LAND_MASK_W;
-        const ny = y + dy;
-        return ny < 0 || ny >= LAND_MASK_H || !isLandCell(mask, nx, ny);
-      });
-      if (!isCoast) continue;
-      mctx.fillStyle = "rgba(147, 197, 253, 0.7)";
-      mctx.fillRect(x, y, 1, 1);
-    }
-  }
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
-  const shiftX = -((90 / 360) * W);
-  ctx.drawImage(maskCanvas, shiftX, 0, W, H);
-  ctx.drawImage(maskCanvas, shiftX + W, 0, W, H);
+  const land=document.createElement("canvas");
+  land.width=W; land.height=H;
+  land.getContext("2d")!.putImageData(image,0,0);
+  ctx.drawImage(land,0,0);
   // 极地冰盖：南北两极罩一层向中纬渐隐的冰色（极点最实，约 64° 处隐没）。
   // 盖在海洋与陆地上：北冰洋海冰、格陵兰与南极洲本就是冰原；64° 以北的
   // 加拿大/俄罗斯北岸在 110m 精度下以冰原/冻土过渡色呈现，不单独描边。
   const iceY = (lat: number) => ((90 - lat) / 180) * H;
   const northIce = ctx.createLinearGradient(0, 0, 0, iceY(64));
-  northIce.addColorStop(0, "rgba(222, 238, 248, 0.95)");
-  northIce.addColorStop(0.7, "rgba(222, 238, 248, 0.55)");
+  northIce.addColorStop(0, "rgba(222, 238, 248, 0.76)");
+  northIce.addColorStop(0.52, "rgba(222, 238, 248, 0.24)");
   northIce.addColorStop(1, "rgba(222, 238, 248, 0)");
   ctx.fillStyle = northIce;
   ctx.fillRect(0, 0, W, iceY(64));
   const southIce = ctx.createLinearGradient(0, iceY(-64), 0, H);
   southIce.addColorStop(0, "rgba(222, 238, 248, 0)");
-  southIce.addColorStop(0.3, "rgba(222, 238, 248, 0.55)");
-  southIce.addColorStop(1, "rgba(222, 238, 248, 0.95)");
+  southIce.addColorStop(0.48, "rgba(222, 238, 248, 0.24)");
+  southIce.addColorStop(1, "rgba(222, 238, 248, 0.76)");
   ctx.fillStyle = southIce;
   ctx.fillRect(0, iceY(-64), W, H - iceY(-64));
   // 经纬网格（贴图细节上来了，网格略降透明度，别抢陆地）
@@ -450,14 +415,16 @@ function makeGlobeTexture(anisotropy: number): THREE.CanvasTexture {
   return tex;
 }
 
-export default function Globe({ channels, selectedId, focus, layers, iss, rotationSpeed = 1, detailOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
+export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, layers, iss, rotationSpeed = 1, detailOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   // R-11：WebGL 初始化失败（无 WebGL2/驱动异常）时，effect 里抛错不会被
   // 错误边界捕获——改成记 state、在渲染阶段 throw，边界才能兜底显示。
   const [webglError, setWebglError] = useState<Error | null>(null);
   // 欧洲聚合：相机拉远（z>7.8）时欧洲标记聚合为一簇，拉近（z<7.2）展开（迟滞防抖）
-  const [clusterMode, setClusterMode] = useState(false);
-  const clusterRef = useRef(false);
+  const clusterRef = useRef(initialView?.cluster ?? false);
+  const invalidate = useRef(()=>{});
+  const observers = useRef({highlight,onHemisphere});
+  observers.current = {highlight,onHemisphere};
   if (webglError) throw webglError;
   const stateRef = useRef<{
     renderer: THREE.WebGLRenderer;
@@ -604,7 +571,9 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       );
       return;
     }
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    const mobile = width < 640;
+    const baseDpr = Math.min(window.devicePixelRatio||1,mobile?1.75:2);
+    renderer.setPixelRatio(baseDpr);
     renderer.setSize(width, height);
     mount.appendChild(renderer.domElement);
 
@@ -615,20 +584,19 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     const group = new THREE.Group();
     scene.add(group);
 
-    scene.add(new THREE.AmbientLight(0xdfeaff, 0.85)); // 阶段1调亮：Ethan 反馈太暗，环境光 0.55→0.85 抬海洋/夜面可读性
-    const dir = new THREE.DirectionalLight(0xfff1dd, 1.9); // 阶段1调亮：暖白太阳光 1.65→1.9，适度上调不过曝
-    dir.position.set(5, 3, 5);
-    scene.add(dir);
+    scene.add(new THREE.AmbientLight(0xffffff, 2.45));
+    const dir = new THREE.DirectionalLight(0xfff5ea, .95);
+    group.add(dir,dir.target);
+    const texStart = performance.now();
 
     // 地球本体
     const globeMat = new THREE.MeshPhongMaterial({
-      map: makeGlobeTexture(renderer.capabilities.getMaxAnisotropy()),
+      map: makeGlobeTexture(renderer.capabilities.getMaxAnisotropy(),mobile),
       // 海洋镜面、陆地哑光：specularMap 海洋亮陆地黑
       specularMap: makeSpecularTexture(),
       shininess: 22,
       specular: new THREE.Color(0x2a4a73),
-      // 地球阶段2地形：法线强度 1.0（Ethan 验收后加强一档，原 0.7），不做顶点位移
-      normalScale: new THREE.Vector2(1.0, 1.0),
+
     });
     // 昼夜晨昏线（真实 UTC 太阳位置）+ 夜面城市灯光：
     // 太阳方向取直射点在球体局部坐标的方向，uniform 每分钟更新；
@@ -639,284 +607,62 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       return latLonToVec3(sp.lat, sp.lon, 1).normalize();
     };
     const sunUniform = { value: sunLocal() };
+    let lastSun=Date.now();
+    const daylight = { value: +propsRef.current.layers.daylight };
+    dir.position.copy(sunUniform.value);
     const nightUniform = { value: makeNightLightsTexture() };
     const sunTimer = window.setInterval(() => {
-      sunUniform.value.copy(sunLocal());
-      if (stateRef.current) stateRef.current.dirty = true;
+      if (propsRef.current.layers.daylight && !document.hidden) invalidate.current();
     }, 60000);
-    (renderer.domElement as unknown as { __sunTimer?: number }).__sunTimer = sunTimer;
-    globeMat.userData = { uvUniform: { value: new THREE.Vector4(0, 0, 1, 1) } };
     globeMat.customProgramCacheKey = () => "polyglobe-globe";
     globeMat.onBeforeCompile = function (shader) {
       shader.uniforms.uSunDir = sunUniform;
       shader.uniforms.uNight = nightUniform;
-      shader.uniforms.uUvTransform = (this as THREE.MeshPhongMaterial).userData.uvUniform;
+      shader.uniforms.uDaylight = daylight;
       shader.vertexShader = shader.vertexShader
-        .replace("#include <common>", "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec2 vGlobeUv;\nuniform vec4 uUvTransform;")
+        .replace("#include <common>", "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec2 vGlobeUv;\n")
         .replace(
           "#include <begin_vertex>",
-          "#include <begin_vertex>\nvLocalNormal = normal;\nvGlobeUv = uv * uUvTransform.zw + uUvTransform.xy;",
+          "#include <begin_vertex>\nvLocalNormal = normal;\nvGlobeUv = uv;",
         );
       shader.fragmentShader = shader.fragmentShader
         .replace(
           "#include <common>",
-          "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec2 vGlobeUv;\nuniform vec3 uSunDir;\nuniform sampler2D uNight;",
+          "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec2 vGlobeUv;\nuniform vec3 uSunDir;\nuniform float uDaylight; uniform sampler2D uNight;",
         )
         .replace(
           "#include <opaque_fragment>",
           `
           float sunAmt = dot(normalize(vLocalNormal), uSunDir);
-          float dayF = smoothstep(-0.12, 0.18, sunAmt);
-          outgoingLight *= mix(vec3(0.42, 0.50, 0.66), vec3(1.0), dayF); // 阶段1调亮：夜面地板抬高，昼夜过渡保留不洗白
-          outgoingLight += texture2D(uNight, vGlobeUv).rgb * (1.0 - dayF) * 0.85;
+          float dayF = mix(1.,smoothstep(-.13917,.13917,sunAmt),uDaylight);
+          outgoingLight *= mix(vec3(.55,.60,.72),vec3(1.),dayF);
+          outgoingLight += texture2D(uNight, vGlobeUv).rgb * (1.0 - dayF) * .58;
+          float rim = pow(1.-clamp(dot(normal,normalize(vViewPosition)),0.,1.),4.);
+          outgoingLight += vec3(.065,.20,.39)*rim*mix(.32,1.,dayF);
           #include <opaque_fragment>`,
         );
     };
     const globe = new THREE.Mesh(new THREE.SphereGeometry(RADIUS, 72, 48), globeMat);
     group.add(globe);
-    // 地球视觉升级阶段1：NASA Blue Marble Next Generation（2004年7月，
-    // 纯自然色彩版 world.200407，无烘焙地形阴影，地形留阶段2）。
-    // 素材：NASA Earth Observatory, Blue Marble: Next Generation by
-    // Reto Stöckli。美国政府作品可再分发，需署名、不暗示背书。
-    // 海洋专项调亮（Ethan 反馈海洋过暗）：纹理层仅 remap 海洋色域，
-    // 深海 (3,5,20)→(13,42,84)，陆地/冰川像素不变，不整体提亮。
-    // 程序化纹理先占位保证首屏，真实纹理异步加载成功后平滑替换，
-    // 失败保留占位不白屏。桌面 4096×2048，窄屏 2048×1024 控制显存。
-    // 经度对齐：球面 UV 在经度 L 处 u=(L+90)/360，等距圆柱图 x=(L+180)/360，
-    // 故 offset.x=0.25，与程序化纹理的画布偏移等价，标记落点不变。
-    // 首开修复：渐进加载。先上 2048 版（127KB，index.html 已预加载）尽快
-    // 呈现 NASA 地球，桌面再异步换 4096 版；任一失败重试一次，仍失败才
-    // 保留上一层（占位或 2048），不长期停留原程序化模型。
-    const applyEarthTex = (tex: THREE.Texture) => {
-      tex.colorSpace = THREE.SRGBColorSpace;
-      tex.wrapS = THREE.RepeatWrapping;
-      tex.offset.x = 0.25;
-      tex.anisotropy = Math.max(1, Math.min(8, renderer.capabilities.getMaxAnisotropy()));
-      const old = globeMat.map;
-      globeMat.map = tex;
-      globeMat.needsUpdate = true;
-      old?.dispose();
-      if (stateRef.current) stateRef.current.dirty = true;
-    };
-    const loadEarthTex = (url: string, onOk?: () => void, retried = false) => {
-      new THREE.TextureLoader().load(
-        url,
-        (tex) => { applyEarthTex(tex); onOk?.(); },
-        undefined,
-        () => { if (!retried) loadEarthTex(url, onOk, true); },
-      );
-    };
-    loadEarthTex("/earth-2048.webp?v=20261213", () => {
-      if (width >= 640) loadEarthTex("/earth-4096.webp?v=20261213");
-    });
-    // 地球视觉升级阶段2：适度地形法线贴图。数据源 NOAA ETOPO1
-    // 1 弧分全球地形模型（CC0 公共领域，标注来源见页脚），等距圆柱
-    // 同投影。自生成法线：仅陆地高程参与，海平面以下钳制为平面，
-    // 海洋不凸起；高程 sqrt 压缩避免夸张。桌面 4096×2048、
-    // 窄屏 2048×1024，异步加载失败则无地形效果、不影响阅读。
-    // 经度偏移与彩色纹理一致 offset.x=0.25，标记落点不变。
-    new THREE.TextureLoader().load(
-      width < 640 ? "/earth-normal-2048.webp?v=20261213" : "/earth-normal-4096.webp?v=20261213",
-      (tex) => {
-        tex.wrapS = THREE.RepeatWrapping;
-        tex.offset.x = 0.25;
-        tex.anisotropy = Math.max(1, Math.min(8, renderer.capabilities.getMaxAnisotropy()));
-        const old = globeMat.normalMap;
-        globeMat.normalMap = tex;
-        globeMat.needsUpdate = true;
-        old?.dispose();
-        if (stateRef.current) stateRef.current.dirty = true;
-      },
-      undefined,
-      () => { /* 加载失败保留无地形效果 */ },
-    );
-
-// 地球视觉升级阶段3：局部纹理 LOD（低成本瓦片，先验证视觉与性能）。
-    // 素材：NASA Blue Marble Next Generation 21600×10800 源图（同阶段1授权，
-    // 署名见页脚）离线切瓦片，海洋色域与 L0 同步调亮。L0 全球 4096 常驻；
-    // L1 4×2 瓦片 1536px（洲际，约1.5倍细节）、L2 8×4 瓦片 1024px（国家区域，
-    // 2倍）、L3 16×8 瓦片 1024px（有限城市级，4倍封顶，不再提高）。
-    // 瓦片以球面 patch 贴在 L0 之上（半径×1.0015），随 group 旋转，地理位置
-    // 与标记同一坐标系；加载失败不贴 patch，L0 照常显示，无白块黑块。
-    // 资源管理：请求去重、并发2、LRU 缓存带 GPU 内存上限、卸载统一释放；
-    // 相机运动/拖动/聚焦期间不发起新加载，静止 250ms 后按中心优先补瓦片。
-    const lodGroup = new THREE.Group();
-    group.add(lodGroup);
-    type LodEntry = { mesh: THREE.Mesh; tex: THREE.Texture; bytes: number; last: number };
-    const lodCache = new Map<string, LodEntry>();
-    const lodPending = new Set<string>();
-    const lodFailed = new Map<string, number>();
-    const lodActive = new Set<string>();
-    let lodLevel = 0;
-    let lodLastCheck = 0;
-    let lodStillSince = 0;
-    let lodLastRotX = 0, lodLastRotY = 0, lodLastDist = 0;
-    const LOD_SPEC = [
-      null,
-      { cols: 4, rows: 2, px: 1536, maxActive: 4 },
-      { cols: 8, rows: 4, px: 1024, maxActive: 6 },
-      { cols: 16, rows: 8, px: 1024, maxActive: 8 },
-    ] as const;
-    const lodBudgetBytes = () =>
-      (stateRef.current?.quality.tier === "low" ? 32 : stateRef.current?.quality.tier === "balanced" ? 64 : 96) * 1048576;
-    const lodEvict = () => {
-      let total = 0;
-      lodCache.forEach((e) => { total += e.bytes; });
-      if (total <= lodBudgetBytes()) return;
-      const sorted = [...lodCache.entries()].sort((a, b) => a[1].last - b[1].last);
-      for (const [key, e] of sorted) {
-        if (total <= lodBudgetBytes()) break;
-        if (lodActive.has(key)) continue;
-        lodGroup.remove(e.mesh);
-        e.mesh.geometry.dispose();
-        (e.mesh.material as THREE.Material).dispose();
-        e.tex.dispose();
-        lodCache.delete(key);
-        total -= e.bytes;
-      }
-    };
-    const lodDesiredLevel = (dist: number) => {
-      const tier = stateRef.current?.quality.tier ?? "high";
-      const cap = tier === "low" ? 1 : tier === "balanced" || mount.clientWidth < 640 ? 2 : 3;
-      // 相机距离→屏幕空间误差近似：距离越近，L0 纹素在屏幕上越大，
-      // 阈值带 0.15 迟滞防边界反复横跳。L3 为上限，不无限提高。
-      const raw = dist > 5.4 ? 0 : dist > 4.6 ? 1 : dist > 3.9 ? 2 : 3;
-      const hyst = raw > lodLevel && dist > [0, 5.25, 4.45, 3.75][raw] ? raw - 1 : raw;
-      return Math.min(cap, hyst);
-    };
-    const lodUpdate = (now: number) => {
-      // 淡入推进（平滑替换，不硬切）
-      let fading = false;
-      lodActive.forEach((key) => {
-        const e = lodCache.get(key);
-        if (!e) return;
-        const m = e.mesh.material as THREE.MeshPhongMaterial;
-        if (m.opacity < 1) { m.opacity = Math.min(1, m.opacity + 0.08); fading = true; }
-      });
-      if (fading && stateRef.current) stateRef.current.dirty = true;
-      if (now - lodLastCheck < 200) return;
-      lodLastCheck = now;
-      const st0 = stateRef.current;
-      if (!st0) return;
-      const dist = st0.camera.position.z;
-      const level = lodDesiredLevel(dist);
-      const moved = Math.abs(st0.group.rotation.x - lodLastRotX) + Math.abs(st0.group.rotation.y - lodLastRotY) > 0.002
-        || Math.abs(dist - lodLastDist) > 0.01;
-      lodLastRotX = st0.group.rotation.x; lodLastRotY = st0.group.rotation.y; lodLastDist = dist;
-      if (moved || st0.dragging || st0.focusAnim || st0.inertia) { lodStillSince = now; return; }
-      if (now - lodStillSince < 250 && level === lodLevel) return;
-      lodLevel = level;
-      if (level === 0) {
-        lodActive.forEach((key) => { const e = lodCache.get(key); if (e) lodGroup.remove(e.mesh); });
-        lodActive.clear();
-        st0.dirty = true;
-        return;
-      }
-      const spec = LOD_SPEC[level]!;
-      // 朝向相机的地表中心（group 局部坐标）：逆旋转 (0,0,1)
-      const center = new THREE.Vector3(0, 0, 1).applyEuler(
-        new THREE.Euler(-st0.group.rotation.x, -st0.group.rotation.y, 0, "YXZ"),
-      );
-      const cLat = THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(center.y, -1, 1)));
-      const cLon = THREE.MathUtils.radToDeg(Math.atan2(center.x, center.z));
-      const horizon = THREE.MathUtils.radToDeg(Math.acos(Math.min(1, RADIUS / dist)));
-      const tileW = 360 / spec.cols, tileH = 180 / spec.rows;
-      const halfDiag = Math.hypot(tileW, tileH) / 2;
-      const wanted: { key: string; x: number; y: number; d: number }[] = [];
-      for (let y = 0; y < spec.rows; y++) for (let x = 0; x < spec.cols; x++) {
-        const tLat = 90 - (y + 0.5) * tileH;
-        const tLon = -180 + (x + 0.5) * tileW;
-        const d = angularDistanceDeg(cLat, cLon, tLat, tLon);
-        if (d < horizon + halfDiag) wanted.push({ key: `${level}/${x}-${y}`, x, y, d });
-      }
-      wanted.sort((a, b) => a.d - b.d);
-      const keep = wanted.slice(0, spec.maxActive);
-      const keepKeys = new Set(keep.map((w) => w.key));
-      // 移除不再需要的 patch（纹理留 LRU 缓存，转回来可复用）
-      [...lodActive].forEach((key) => {
-        if (!keepKeys.has(key)) {
-          const e = lodCache.get(key);
-          if (e) lodGroup.remove(e.mesh);
-          lodActive.delete(key);
-          st0.dirty = true;
-        }
-      });
-      for (const w of keep) {
-        const hit = lodCache.get(w.key);
-        if (hit) {
-          hit.last = now;
-          if (!lodActive.has(w.key)) { lodGroup.add(hit.mesh); lodActive.add(w.key); st0.dirty = true; }
-          continue;
-        }
-        if (lodPending.has(w.key) || lodPending.size >= 2) continue;
-        if (now - (lodFailed.get(w.key) ?? -1e9) < 60000) continue; // 失败保留 L0，60s 后才重试
-        lodPending.add(w.key);
-        const lonMin = -180 + w.x * tileW, latMax = 90 - w.y * tileH;
-        const eps = 0.15; // 边缘微重叠防接缝，拉伸可忽略
-        new THREE.TextureLoader().load(
-          `/tiles/l${level}/${w.x}-${w.y}.webp`,
-          (tex) => {
-            lodPending.delete(w.key);
-            tex.colorSpace = THREE.SRGBColorSpace;
-            tex.anisotropy = Math.max(1, Math.min(8, renderer.capabilities.getMaxAnisotropy()));
-            const mat = globeMat.clone();
-            mat.map = tex;
-            mat.normalMap = null; // patch UV 与全球法线图不对齐， relief 由 L0 承担，见阶段报告
-            mat.specularMap = null;
-            mat.transparent = true;
-            mat.opacity = 0;
-            mat.onBeforeCompile = globeMat.onBeforeCompile;
-            mat.customProgramCacheKey = () => "polyglobe-globe";
-            (mat as unknown as { userData: Record<string, unknown> }).userData = {
-              uvUniform: { value: new THREE.Vector4(w.x / spec.cols, 1 - (w.y + 1) / spec.rows, 1 / spec.cols, 1 / spec.rows) },
-            };
-            const geo = new THREE.SphereGeometry(
-              RADIUS * 1.0015, 24, 16,
-              THREE.MathUtils.degToRad(90 + lonMin - eps), THREE.MathUtils.degToRad(tileW + eps * 2),
-              THREE.MathUtils.degToRad(90 - latMax - eps), THREE.MathUtils.degToRad(tileH + eps * 2),
-            );
-            const mesh = new THREE.Mesh(geo, mat);
-            mesh.renderOrder = 0;
-            const entry: LodEntry = { mesh, tex, bytes: spec.px * spec.px * 4 * 1.33, last: performance.now() };
-            lodCache.set(w.key, entry);
-            if (lodLevel === level) { lodGroup.add(mesh); lodActive.add(w.key); }
-            lodEvict();
-            if (stateRef.current) stateRef.current.dirty = true;
-          },
-          undefined,
-          () => { lodPending.delete(w.key); lodFailed.set(w.key, performance.now()); },
-        );
-      }
-    };
-    (renderer.domElement as unknown as { __lodDispose?: () => void }).__lodDispose = () => {
-      lodCache.forEach((e) => { e.mesh.geometry.dispose(); (e.mesh.material as THREE.Material).dispose(); e.tex.dispose(); });
-      lodCache.clear(); lodActive.clear();
-    };
-
-    // 大气光晕（2.0 第三阶段）：菲涅尔 Shader 替代单层纯色球。
-    // BackSide 球体 + 经典大气公式 intensity = pow(0.75 - dot(N, 视线 z), 2.0)：
-    // 球边（法线与视线垂直）最亮，向外渐隐；球心方向的背面碎片被地球
-    // 本体深度遮挡，不会糊住球面。Additive 混合只加光不压暗；
-    // depthWrite false + renderOrder -1，让它在透明标签/标记之前画，
-    // 光晕不会盖到标签上。max(…, 0.0) 防 pow 负数出 NaN。
+    // Inner haze shares the surface pass. Outer shell uses the same local sun.
     const halo = new THREE.Mesh(
-      new THREE.SphereGeometry(RADIUS * 1.15, 48, 32),
+      new THREE.SphereGeometry(RADIUS * 1.034, 48, 32),
       new THREE.ShaderMaterial({
-        uniforms: { uColor: { value: new THREE.Color(0.35, 0.65, 1.0) } },
-        vertexShader: /* glsl */ `
-          varying vec3 vNormal;
-          void main() {
-            vNormal = normalize(normalMatrix * normal);
-            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-          }
-        `,
-        fragmentShader: /* glsl */ `
-          uniform vec3 uColor;
-          varying vec3 vNormal;
-          void main() {
-            float intensity = pow(max(0.75 - dot(vNormal, vec3(0.0, 0.0, 1.0)), 0.0), 2.0);
-            gl_FragColor = vec4(uColor, 1.0) * intensity * 0.85; // 阶段1：大气辉光收敛，不过强
-          }
+        uniforms: { sun:sunUniform, enabled:daylight },
+        vertexShader: `
+          uniform vec3 sun;
+          uniform float enabled;
+          varying float strength;
+          void main(){
+            vec4 p=modelViewMatrix*vec4(position,1.);
+            float facing=abs(dot(normalize(normalMatrix*normal),normalize(-p.xyz)));
+            float day=mix(1.,smoothstep(-.13917,.13917,dot(normal,sun)),enabled);
+            strength=pow(smoothstep(0.,.26,facing),1.6)*mix(.32,1.,day);
+            gl_Position=projectionMatrix*p;
+          }`,
+        fragmentShader: `
+          varying float strength;
+          void main(){ gl_FragColor=vec4(.21,.54,1.,strength*.55); }
         `,
         transparent: true,
         blending: THREE.AdditiveBlending,
@@ -938,9 +684,20 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         depthWrite: false,
       }),
     );
-    cloud.renderOrder = 1;
-    if (width < 640) cloud.visible = false;
+    cloud.material.opacity=.29;
+    cloud.material.onBeforeCompile = shader=>{
+      shader.uniforms.sun=sunUniform;
+      shader.uniforms.enabled=daylight;
+      shader.vertexShader="uniform vec3 sun; uniform float enabled; varying float lightF;\n"+shader.vertexShader.replace(
+        "#include <begin_vertex>", "#include <begin_vertex>\nlightF=mix(1.,.32+.68*smoothstep(-.13917,.13917,dot(normal,sun)),enabled);");
+      shader.fragmentShader="varying float lightF;\n"+shader.fragmentShader.replace("#include <opaque_fragment>","diffuseColor.a*=lightF;\n#include <opaque_fragment>");
+    };
+    cloud.renderOrder = -2;
+    cloud.visible=!mobile;
     group.add(cloud);
+    const textureMs=performance.now()-texStart;
+    const heat=heatPoints();
+    group.add(heat.points);
 
     // 星空背景（2.0 第三阶段）：点数不变（仍 900 点），分两层——
     // 860 颗暗星：逐点亮度分级（vertexColors，0.45–0.85 的蓝白），尺寸 0.055；
@@ -952,8 +709,9 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     const brightPos: number[] = [];
     // 恰好 40 颗亮星：先抽 40 个不重复下标，再分层
     const brightIdx = new Set<number>();
-    while (brightIdx.size < 40) brightIdx.add(Math.floor(Math.random() * 900));
-    for (let i = 0; i < 900; i++) {
+    const starCount=mobile?300:900;
+    while (brightIdx.size < starCount/25) brightIdx.add(Math.floor(Math.random()*starCount));
+    for (let i=0;i<starCount;i++) {
       const v = new THREE.Vector3(
         Math.random() * 2 - 1,
         Math.random() * 2 - 1,
@@ -965,7 +723,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         brightPos.push(v.x, v.y, v.z);
       } else {
         starPos.push(v.x, v.y, v.z);
-        const b = 0.45 + Math.random() * 0.4;
+        const b = i%5===0?.33:.15;
         starCol.push(b * 0.82, b * 0.88, b);
       }
     }
@@ -978,7 +736,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       dimGeo,
       new THREE.PointsMaterial({
         vertexColors: true,
-        size: 0.055,
+        size: 1, sizeAttenuation:false,
         transparent: true,
         opacity: 0.75,
       }),
@@ -988,7 +746,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     brightGeo.setAttribute("position", new THREE.Float32BufferAttribute(brightPos, 3));
     const brightStarMat = new THREE.PointsMaterial({
       color: 0xeaf2ff,
-      size: 0.13,
+      size: 1.8, sizeAttenuation:false,
       transparent: true,
       opacity: 0.8,
     });
@@ -1000,7 +758,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     const arcGroup = new THREE.Group();
     const issGroup = new THREE.Group();
     group.add(markerGroup, labelGroup, arcGroup);
-    scene.add(issGroup); // ISS 标记不随地球自转（按真实经纬度定位在惯性空间近似）
+    group.add(issGroup);
 
     const st = {
       renderer,
@@ -1049,8 +807,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         frames: 0,
         windowStart: performance.now(),
         lastFps: 0,
-        // 去重降序：DPR 2 的设备是 [2, 1.5, 1]，DPR 1 的设备只有 [1]（无头环境即如此，无法验证降档）
-        dprLevels: [...new Set([Math.min(window.devicePixelRatio || 1, 2), 1.5, 1])].sort((a, b) => b - a),
+        dprLevels:[baseDpr,baseDpr*.875,baseDpr*.75],
         dprIndex: 0,
       },
       // 2.0 第五阶段：档位状态机初始 high（先全开再按实测降级）；
@@ -1085,6 +842,21 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       raf: 0,
     };
     stateRef.current = st;
+    if(initialView){
+      group.rotation.set(initialView.lat*Math.PI/180,-initialView.lon*Math.PI/180,0);
+      st.targetDist=camera.position.z=THREE.MathUtils.clamp(initialView.z,minZoomDist(camera.aspect),MAX_DIST);
+      st.holdUntil=performance.now()+HOLD_AFTER_FOCUS_MS;
+    }
+    if(controls) controls.current={
+      read:()=>({lat:group.rotation.x*180/Math.PI,lon:THREE.MathUtils.euclideanModulo(-group.rotation.y*180/Math.PI+180,360)-180,z:camera.position.z,cluster:clusterRef.current}),
+      reset:()=>{
+        st.focusAnim=null; st.inertia=null; anchor=null;
+        group.rotation.set(0,0,0);
+        camera.position.z=st.targetDist=fitDistance(camera.aspect);
+        st.lastInteract=performance.now();
+        invalidate.current();
+      }
+    };
 
     // 2.0 第二阶段调试口：仅开发模式暴露，供冒烟测试读 renderer.info / perf；
     // 生产构建中 import.meta.env.DEV 为 false，分支会被 Vite 消除，不进线上包。
@@ -1097,13 +869,14 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     // 指标口径：FPS/帧时间来自 rAF 间隔真实采样；纹理内存为已加载纹理
     // 宽×高×4×1.33(mipmap) 估算；CPU/GPU 占用浏览器无标准 API，标不可测，
     // JS heap（Chrome performance.memory）仅作替代参考。
+    let recordTimer=0;
     if (st.perfDebug.enabled) {
       const pd = st.perfDebug;
       const panel = document.createElement("div");
       panel.style.cssText = "position:fixed;left:8px;bottom:8px;z-index:9999;background:rgba(2,6,23,.88);color:#e2e8f0;font:12px/1.5 monospace;padding:10px;border-radius:8px;max-width:92vw";
       panel.innerHTML = `<b>POLYGLOBE Perf Debug</b> <span data-k="stats"></span><br/>
         档位 <button data-tier="high">高</button><button data-tier="balanced">中</button><button data-tier="low">低</button><button data-tier="auto">自动</button><br/>
-        场景记录5s <button data-act="idle">空闲</button><button data-act="rotate">旋转</button><button data-act="zoom">缩放</button><button data-act="focus">聚焦</button>
+        场景记录10s <button data-act="drag">手动拖动</button> <button data-act="idle">空闲</button><button data-act="rotate">旋转</button><button data-act="zoom">缩放</button><button data-act="focus">聚焦</button>
         <button data-k="export">导出JSON</button><div data-k="records"></div>
         <div>CPU/GPU占用: 不可测(无浏览器API) · JS heap见导出</div>`;
       document.body.appendChild(panel);
@@ -1111,7 +884,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       const statsEl = panel.querySelector('[data-k="stats"]') as HTMLElement;
       const recEl = panel.querySelector('[data-k="records"]') as HTMLElement;
       const texMemMB = () => {
-        let bytes = 0; const seen = new Set<unknown>();
+        let bytes=1024*512*4*4/3; const seen = new Set<unknown>();
         st.scene.traverse((o) => {
           const m = (o as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
           const mats = Array.isArray(m) ? m : m ? [m] : [];
@@ -1127,24 +900,29 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         const sorted = [...arr].sort((a, b) => a - b);
         const avg = arr.reduce((a, b) => a + b, 0) / arr.length;
         return { fps: Math.round((1000 / avg) * 10) / 10, avgMs: Math.round(avg * 100) / 100,
+          low1: 1000 / (sorted.slice(-Math.ceil(arr.length*.01)).reduce((s,n)=>s+n,0)/Math.ceil(arr.length*.01)), longFrames:arr.filter(n=>n>50).length,
           p95Ms: Math.round(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] * 100) / 100, frames: arr.length };
       };
       panel.querySelectorAll("[data-tier]").forEach((b) => b.addEventListener("click", () => {
         const t = (b as HTMLElement).dataset.tier!;
         pd.manualTier = t === "auto" ? null : (t as QualityTier);
         if (pd.manualTier) applyTier(pd.manualTier, 0, performance.now());
+        invalidate.current();
       }));
       panel.querySelectorAll("[data-act]").forEach((b) => b.addEventListener("click", () => {
         const type = (b as HTMLElement).dataset.act!;
-        pd.samples = []; pd.renderFrames = 0;
+        pd.samples = []; pd.renderFrames = 0; lastRender=0;
         if (type === "focus") {
           st.focusAnim = { startX: st.group.rotation.x, startY: st.group.rotation.y,
             targetX: 0.5, targetY: st.group.rotation.y + 2.2, startTime: performance.now(), duration: 1200 };
         }
-        pd.action = { type, until: performance.now() + 5000 };
-        window.setTimeout(() => {
+        pd.action = { type, until: performance.now() + 10000 };
+        invalidate.current();
+        window.clearTimeout(recordTimer);
+        recordTimer=window.setTimeout(() => {
           const rec = { tier: st.quality.tier, manual: !!pd.manualTier, scenario: type,
             ...compute(pd.samples), renderFrames: pd.renderFrames, texMemMB: texMemMB(),
+            textureMs,calls:renderer.info.render.calls,
             dpr: st.renderer.getPixelRatio(), size: [mount.clientWidth, mount.clientHeight],
             deviceDpr: window.devicePixelRatio, ua: navigator.userAgent,
             jsHeapMB: (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory
@@ -1152,7 +930,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
             cpuGpu: "不可测", at: new Date().toISOString() };
           pd.records.push(rec);
           recEl.textContent = pd.records.map((r) => `${r.tier}/${r.scenario} ${r.fps}fps avg${r.avgMs}ms p95 ${r.p95Ms}ms`).join(" | ");
-        }, 5100);
+        }, 10100);
       }));
       panel.querySelector('[data-k="export"]')!.addEventListener("click", () => {
         const blob = new Blob([JSON.stringify(pd.records, null, 2)], { type: "application/json" });
@@ -1161,7 +939,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       });
       pd.timer = window.setInterval(() => {
         const c = compute(pd.samples.slice(-300));
-        statsEl.textContent = `${st.quality.tier}${pd.manualTier ? "(手动)" : ""} ${c.fps}fps avg${c.avgMs}ms p95 ${c.p95Ms}ms 纹理~${texMemMB()}MB DPR${st.renderer.getPixelRatio()}`;
+        statsEl.textContent = `${st.quality.tier}${pd.manualTier ? "(手动)" : ""} ${c.fps}fps avg${c.avgMs}ms p95 ${c.p95Ms}ms 纹理~${texMemMB()}MB 生成${textureMs.toFixed(1)}ms 调用${renderer.info.render.calls} DPR${st.renderer.getPixelRatio()}`;
       }, 500);
     }
 
@@ -1178,6 +956,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         st.camera.position.z = st.targetDist; // 缩放立即贴合，不插值
       }
       st.dirty = true;
+      invalidate.current();
     };
     rmMq.addEventListener("change", onReducedMotionChange);
 
@@ -1203,7 +982,33 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     // 供聚焦 effect 打断时清悬停（聚焦动画中不显示悬停卡）
     (st as unknown as { clearHover: () => void }).clearHover = clearHover;
 
+    // Intersect the pointer ray with the sphere, then solve pitch/yaw without roll.
+    let anchor: {ray:THREE.Ray; local:THREE.Vector3}|null=null;
+    const sphere=new THREE.Sphere(new THREE.Vector3(),RADIUS);
+    const setAnchor=(x:number,y:number)=>{
+      const rect=el.getBoundingClientRect();
+      const ray=new THREE.Raycaster();
+      camera.updateMatrixWorld();
+      ray.setFromCamera(new THREE.Vector2((x-rect.left)*2/rect.width-1,1-(y-rect.top)*2/rect.height),camera);
+      const hit=ray.ray.intersectSphere(sphere,new THREE.Vector3());
+      anchor=hit?{ray:ray.ray,local:hit.applyQuaternion(group.quaternion.clone().invert())}:null;
+      st.focusAnim=null; st.inertia=null;
+    };
+    const followAnchor=()=>{
+      if(!anchor) return;
+      anchor.ray.origin.copy(camera.position);
+      const hit=anchor.ray.intersectSphere(sphere,new THREE.Vector3());
+      if(!hit) return;
+      const {local}=anchor;
+      const pitch=Math.asin(THREE.MathUtils.clamp(local.y/Math.hypot(hit.y,hit.z),-1,1))-Math.atan2(hit.y,hit.z);
+      const z=hit.z*Math.cos(pitch)-hit.y*Math.sin(pitch);
+      const yaw=Math.atan2(hit.x,z)-Math.atan2(local.x,local.z);
+      group.rotation.set(THREE.MathUtils.clamp(pitch,-MAX_PITCH,MAX_PITCH),yaw,0);
+    };
+    let coastUntil=0;
     const onPointerDown = (e: PointerEvent) => {
+      anchor=null;
+      invalidate.current();
       clearHover();
       st.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (st.pointers.size === 1) {
@@ -1231,7 +1036,10 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       if (st.pointers.size === 2 && st.pinchDist) {
         const [a, b] = [...st.pointers.values()];
         const d = Math.hypot(a.x - b.x, a.y - b.y);
-        const ratio = st.pinchDist / d;
+        if(d<1) return;
+        invalidate.current();
+        setAnchor((a.x+b.x)/2,(a.y+b.y)/2);
+        const ratio=st.pinchDist/d;
         // 2.0 第四阶段（I2）：捏合只改缩放目标值，实际距离由 animate 插值逼近，
         // 与滚轮走同一目标值、同一钳制；下限取 max(MIN_DIST, 窄屏 fitDistance)。
         const minD = minZoomDist(st.camera.aspect);
@@ -1246,9 +1054,9 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       const dy = e.clientY - st.lastPointer.y;
       st.moved += Math.abs(dx) + Math.abs(dy);
       // 地球跟随手指：右拖 → 经度右转，下拖 → 表面向下
-      st.group.rotation.y += dx * 0.005;
+      st.group.rotation.y += THREE.MathUtils.clamp(dx*.005,-.12,.12);
       st.group.rotation.x = THREE.MathUtils.clamp(
-        st.group.rotation.x + dy * 0.005,
+        st.group.rotation.x + THREE.MathUtils.clamp(dy*.005,-.12,.12),
         -MAX_PITCH,
         MAX_PITCH,
       );
@@ -1276,6 +1084,8 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       // 2.0 第四阶段（I7）：命中容差按相机距离与 DPR 自适应，不再固定 36px。
       let bestD = pickTolerance(st.camera.position.z, window.devicePixelRatio || 1);
       for (const ch of p.channels) {
+        if(!p.layers.markers&&!p.layers.labels) return null;
+        if(clusterRef.current && ch.id!==p.selectedId && isEuropeCluster(ch.lat,ch.lon)) continue;
         // 朝向：旋转后的位置 z > 0 才朝向相机，背面不可点
         // （2.0 第二阶段：写入式复用 _tmpV1，不再每国每点 new Vector3）
         const dir = latLonToVec3Into(ch.lat, ch.lon, 1, _tmpV1).applyEuler(st.group.rotation);
@@ -1331,6 +1141,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       el.style.cursor = "grab";
     };
     const onPointerUp = (e: PointerEvent) => {
+      invalidate.current(); st.lastLabelKey=null;
       const wasPinch = st.pinchDist !== null;
       st.pointers.delete(e.pointerId);
       if (st.pointers.size < 2) st.pinchDist = null;
@@ -1340,7 +1151,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         // 不判点击、不启动惯性（捏合本身不是拖动释放）。
         const [p] = [...st.pointers.values()];
         st.dragging = true;
-        st.moved = 0;
+        st.moved = 6;
         st.lastPointer = { x: p.x, y: p.y };
         st.dragVel.x = 0;
         st.dragVel.y = 0;
@@ -1348,16 +1159,17 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         st.lastInteract = performance.now();
         return;
       }
-      if (st.dragging && st.moved < 6) {
+      if (e.type!=="pointercancel" && st.dragging && st.moved < 6) {
         // 欧洲聚合簇点击：拉近展开，不选国家
-        if (clusterRef.current) {
+        if (clusterRef.current && (propsRef.current.layers.markers||propsRef.current.layers.labels)) {
           const rect = el.getBoundingClientRect();
           const cv = latLonToVec3Into(50, 12, RADIUS * 1.05, _tmpV1)
             .applyEuler(st.group.rotation).project(st.camera);
           const cxp = rect.left + ((cv.x + 1) / 2) * rect.width;
           const cyp = rect.top + ((1 - cv.y) / 2) * rect.height;
-          if (cv.z < 1 && Math.hypot(e.clientX - cxp, e.clientY - cyp) < 56) {
-            st.targetDist = 5.2;
+          if (latLonToVec3(50,12,1).applyEuler(group.rotation).z>0 && cv.z < 1 && Math.hypot(e.clientX - cxp, e.clientY - cyp) < 56) {
+            st.targetDist = Math.max(minZoomDist(camera.aspect),5.2);
+            st.focusAnim={startX:group.rotation.x,startY:group.rotation.y,targetX:50*Math.PI/180,targetY:-12*Math.PI/180,startTime:performance.now(),duration:700};
             st.dragging = false;
             st.lastInteract = performance.now();
             return;
@@ -1378,6 +1190,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         if (speed > INERTIA_MIN_SPEED) {
           const k = Math.min(1, INERTIA_MAX_SPEED / speed);
           st.inertia = { vx: st.dragVel.x * k, vy: st.dragVel.y * k };
+          coastUntil=performance.now()+790;
         }
       }
       st.dragging = false;
@@ -1386,6 +1199,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     };
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      setAnchor(e.clientX,e.clientY); invalidate.current();
       // 2.0 第四阶段（I2）：滚轮只改缩放目标值，实际距离由 animate 插值逼近，
       // 与捏合走同一目标值、同一钳制；下限取 max(MIN_DIST, 窄屏 fitDistance)。
       const minD = minZoomDist(st.camera.aspect);
@@ -1408,17 +1222,20 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     const onResize = () => {
       const w = mount.clientWidth || 800;
       const h = mount.clientHeight || 600;
+      const fitted=Math.abs(st.targetDist-fitDistance(st.camera.aspect))<.01;
       st.camera.aspect = w / h;
       st.camera.updateProjectionMatrix();
       st.renderer.setSize(w, h);
       // 窄屏时保证圆盘宽度放得下（只拉远、不替用户拉近）；
       // 目标距离同步抬到下限之上，否则插值会把相机拉回下限以下。
       const fit = fitDistance(w / h);
-      if (st.camera.position.z < fit) st.camera.position.z = fit;
-      if (st.targetDist < fit) st.targetDist = fit;
+      if (fitted || st.camera.position.z < minZoomDist(w/h)) st.camera.position.z = fit;
+      if (fitted || st.targetDist < minZoomDist(w/h)) st.targetDist = fit;
       st.dirty = true; // 尺寸变了，下一帧必须渲染
+      invalidate.current();
     };
-    window.addEventListener("resize", onResize);
+    const resizeObserver=new ResizeObserver(onResize);
+    resizeObserver.observe(mount);
 
     // ---- 动画循环 ----
     const timer = new THREE.Timer();
@@ -1426,6 +1243,9 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     // labelVisibility.ts）。朝向负责只正面显示，画布边距负责不裁切名称，
     // 与已保留标签重叠的变淡（选中除外）。旧球边淡出以圆盘半径为基准，
     // 会误杀锚点在 1.12R、投影已超圆盘半径的正面标签，手机端尤甚。
+    let detail=0, region=1, lastHemisphere="", lastCheck=0;
+    let lastHeatKey: GlobeChannel[] | null=null;
+    let particleRatio=1, slow=0, verySlow=0, healthy=0, lastTick=-1;
     const updateLabelFacing = () => {
       // 脏检查（2.0 第二阶段）：先读一次 rect（浏览器有缓存、无 DOM 写时不强制同步布局），
       // 与旋转角/相机距离/选中态/标签集版本/两组可见性/画布尺寸组成输入快照；
@@ -1475,18 +1295,21 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
           if (ud.lat === undefined || ud.lon === undefined || ud.baseW === undefined || ud.baseH === undefined) continue;
           // （2.0 第二阶段：写入式复用 _tmpV1/_tmpV2；两处先后用不同临时量，无冲突）
           const facing = latLonToVec3Into(ud.lat, ud.lon, 1, _tmpV1).applyEuler(st.group.rotation).z;
-          const v = latLonToVec3Into(ud.lat, ud.lon, RADIUS * 1.12, _tmpV2)
+          const v = _tmpV2.copy(s.position)
             .applyEuler(st.group.rotation)
             .project(st.camera);
+          // Perspective compensation keeps labels readable at the limb and at close zoom.
+          const worldPixels=pxPerUnit*st.camera.position.z/Math.max(.1,st.camera.position.z-facing*s.position.length());
+          const scale=ud.channelId?Math.min(1,(mobile?19:24)/(ud.baseH*worldPixels)):1;
           entries.push({
             s,
             channelId: ud.channelId,
             hasNew: ud.hasNew,
             facing,
             sx: rect.left + ((v.x + 1) / 2) * rect.width,
-            sy: rect.top + ((1 - v.y) / 2) * rect.height,
-            baseW: ud.baseW,
-            baseH: ud.baseH,
+            sy: rect.top + ((1 - v.y) / 2) * rect.height + (s.center.y-.5)*ud.baseH*worldPixels*scale,
+            baseW: ud.baseW*scale,
+            baseH: ud.baseH*scale,
           });
         }
       };
@@ -1502,9 +1325,13 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       const kept: { x: number; y: number; w: number; h: number }[] = [];
       const pad = collisionPadding(rect.width);
       for (const e of entries) {
-        const w = e.baseW * pxPerUnit;
-        const h = e.baseH * pxPerUnit;
+        const perspective=st.camera.position.z/Math.max(.1,st.camera.position.z-e.facing*e.s.position.length());
+        const w = e.baseW * pxPerUnit * perspective;
+        const h = e.baseH * pxPerUnit * perspective;
         const isSel = e.channelId !== undefined && e.channelId === selectedId;
+        const major=isSel || e.hasNew || e.channelId==="__europe_cluster" || !e.channelId;
+        const weight=e.channelId==="__europe_cluster"?1-region:(e.s.userData.grouped?region:1)*(major?1:st.dragging?0:region*(.75+.25*detail));
+        if(weight===0){e.s.visible=false;continue;}
         const collides = kept.some(
           (k) => Math.abs(e.sx - k.x) < (w + k.w) / 2 + pad.x && Math.abs(e.sy - k.y) < (h + k.h) / 2 + pad.y,
         );
@@ -1521,14 +1348,14 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
           collides,
           isSelected: isSel,
         });
-        (e.s.material as THREE.SpriteMaterial).opacity = opacity;
-        e.s.visible = visible;
-        const k = 0.72 + 0.28 * Math.min(1, opacity);
+        (e.s.material as THREE.SpriteMaterial).opacity = opacity*weight;
+        e.s.visible = visible && weight>.02;
+        const k = 0.82 + 0.18 * Math.min(1, opacity);
         e.s.scale.set(e.baseW * k, e.baseH * k, 1);
       }
     };
     const animate = (time?: number) => {
-      st.raf = requestAnimationFrame(animate);
+      st.raf=0;
       // THREE.Timer 必须每帧调 update() 才会推进内部时间；
       // 之前只调 getDelta() 导致 dt 恒为 0，自动旋转与聚焦动画全都不动。
       timer.update(time);
@@ -1556,20 +1383,14 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       // 60 帧约等于 1 秒，两者几乎一致；帧率低时 60 帧覆盖的时间更长
       // （3 FPS 时约 20 秒），fps60 更平滑、滞后更大。档位判定每秒评估一次，
       // 用当时已采到的样本（不足 60 帧时按已有样本算），不等待采满 60 帧。
-      // 采样的是 rAF 节奏（静态时循环空转也计入，不只渲染帧），故静态高帧率
-      // 不会误降档；循环停止时不采样，恢复时窗口与缓冲都重置（见 startLoop）。
+      // 空闲时停止采样，恢复后重置窗口。粒子独立更新时不触发主场景降档。
       if (st.perfDebug.enabled) {
         const pd = st.perfDebug;
-        const fdt2 = now - (pd as unknown as { lastNow?: number }).lastNow!;
-        if ((pd as unknown as { lastNow?: number }).lastNow && fdt2 > 0 && fdt2 <= 1000) {
-          pd.samples.push(fdt2);
-          if (pd.samples.length > 1200) pd.samples.shift();
-        }
-        (pd as unknown as { lastNow?: number }).lastNow = now;
+
         if (pd.action && now < pd.action.until) {
-          if (pd.action.type === "rotate") { st.group.rotation.y += dt * 0.5; st.dirty = true; }
+          if (pd.action.type === "rotate") { st.holdUntil=pd.action.until; st.group.rotation.y += dt * 0.03; st.dirty = true; }
           if (pd.action.type === "zoom") { st.targetDist = 6 + 2.2 * Math.sin(now / 700); st.dirty = true; }
-          if (pd.action.type === "idle") { st.holdUntil = now + 1000; }
+          if (pd.action.type === "idle") { st.holdUntil = pd.action.until; }
         } else if (pd.action) pd.action = null;
       }
       {
@@ -1588,7 +1409,21 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
             for (let i = 0; i < q.count; i++) sum += q.times[i];
             fps60 = 1000 / (sum / q.count);
           }
-          if (!st.perfDebug.manualTier) evaluateTier(fps60, now);
+          if (!st.perfDebug.manualTier) {
+            if(fps60<55 && st.perf.dprIndex<2){
+              applyDpr(st.perf.dprLevels[++st.perf.dprIndex]);
+            }else if(fps60>=55 && st.quality.tier==="high" && st.perf.dprIndex>0){
+              if(++st.quality.upStreak>=10){applyDpr(st.perf.dprLevels[--st.perf.dprIndex]);st.quality.upStreak=0;}
+            }else evaluateTier(fps60, now);
+          }
+          if(!st.reducedMotion && (st.dragging||st.focusAnim||p.layers.autoRotate)){
+            slow=fps60<45?slow+1:0;
+            verySlow=fps60<30?verySlow+1:0;
+            healthy=fps60>=50?healthy+1:0;
+            if(verySlow>=2) particleRatio=0;
+            else if(slow>=2) particleRatio=Math.min(.5,particleRatio);
+            else if(healthy>=5) particleRatio=1;
+          }
         }
       }
       // 详情卡刚关闭：保持 8 秒不动再恢复（2.0 第四阶段，I4：旧值 20 秒）
@@ -1605,13 +1440,14 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         if (st.reducedMotion) {
           st.camera.position.z = st.targetDist;
         } else {
-          st.camera.position.z += zoomDz * (1 - Math.exp(-dt * ZOOM_LERP_RATE));
+          st.camera.position.z += THREE.MathUtils.clamp(zoomDz*(1-Math.exp(-dt*ZOOM_LERP_RATE)),-.28,.28);
           if (Math.abs(st.targetDist - st.camera.position.z) <= ZOOM_SNAP) {
             st.camera.position.z = st.targetDist;
           }
         }
       }
-      lodUpdate(now); // 阶段3 LOD：节流检查，运动中不加载
+      if(zooming && !st.focusAnim) followAnchor();
+      if(!zooming || st.focusAnim) anchor=null;
       // 欧洲聚合迟滞：拉远聚合、拉近展开。阈值随窄屏 fit 距离缩放，
       // 否则手机端初始距离（约 10）恒超写死的 7.8，聚合恒开无法展开。
       {
@@ -1620,7 +1456,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         const want = clusterRef.current ? z > th.off : z > th.on;
         if (want !== clusterRef.current) {
           clusterRef.current = want;
-          setClusterMode(want);
+          st.lastLabelKey=null;
         }
       }
       // 聚焦动画：easeInOutCubic 定时缓动，时长按角距离自适应
@@ -1636,8 +1472,12 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         const anim = st.focusAnim;
         const t = st.reducedMotion ? 1 : Math.min(1, (now - anim.startTime) / anim.duration);
         const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-        st.group.rotation.x = anim.startX + (anim.targetX - anim.startX) * e;
-        st.group.rotation.y = anim.startY + (anim.targetY - anim.startY) * e;
+        const from=latLonToVec3(anim.startX*180/Math.PI,-anim.startY*180/Math.PI,1);
+        const to=latLonToVec3(anim.targetX*180/Math.PI,-anim.targetY*180/Math.PI,1);
+        const arc=new THREE.Quaternion().setFromUnitVectors(from,to);
+        from.applyQuaternion(new THREE.Quaternion().slerp(arc,e));
+        group.rotation.x=THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(from.y,-1,1)),-MAX_PITCH,MAX_PITCH);
+        group.rotation.y=-Math.atan2(from.x,from.z);
         if (t >= 1) {
           st.group.rotation.x = anim.targetX;
           st.group.rotation.y = anim.targetY;
@@ -1666,14 +1506,14 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         inv.vx *= decay;
         inv.vy *= decay;
         st.lastInteract = now;
-        if (Math.hypot(inv.vx, inv.vy) < INERTIA_STOP) st.inertia = null;
+        if (now>=coastUntil || Math.hypot(inv.vx, inv.vy) < INERTIA_STOP) st.inertia = null;
       } else if (
         // 自动旋转：开关开、未拖动、未聚焦动画、详情卡未打开、
         // 空闲超 3 秒，且不在聚焦/关卡后的保持期内。
         // 减速模式下不自转（2026-12-11 修）：CSS 的 animation:none 管不到 rAF。
         p.layers.autoRotate &&
         !st.reducedMotion &&
-        !st.dragging &&
+        !st.pointers.size &&
         !p.detailOpen &&
         now - st.lastInteract > 3000 &&
         now > st.holdUntil
@@ -1689,11 +1529,24 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         !st.inertia &&
         p.layers.autoRotate &&
         !st.reducedMotion &&
-        !st.dragging &&
+        !st.pointers.size &&
         !p.detailOpen &&
         now - st.lastInteract > 3000 &&
         now > st.holdUntil;
-      if (wasFocusing || wasInertial || st.dragging || rotating || zooming || st.dirty) {
+      const active = wasFocusing || wasInertial || st.dragging || rotating || zooming;
+      const targetRegion=clusterRef.current?0:1;
+      const targetDetail=camera.position.z<5.5 || (p.selectedId && p.selectedId!=="global")?1:0;
+      const fading=region!==targetRegion || detail!==targetDetail;
+      if(fading){
+        const step=st.reducedMotion?1:dt/.28;
+        region+=THREE.MathUtils.clamp(targetRegion-region,-step,step);
+        detail+=THREE.MathUtils.clamp(targetDetail-detail,-step,step);
+        st.lastLabelKey=null;
+      }
+      const particles=p.layers.particles && !st.reducedMotion && !st.pointers.size && particleRatio>0;
+      const tick=Math.floor(now/40);
+      if (active || fading || st.dirty || (particles && lastTick!==tick)) {
+        if(st.pointers.size) st.lastLabelKey=null;
         updateLabelFacing();
         // 弧线微动：减速模式下固定 0.3 不脉动。
         // （2.0 第二阶段：弧线已合批为一条 LineSegments，单材质整体脉动；
@@ -1704,23 +1557,63 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
           : undefined;
         if (arcLine) {
           const mat = arcLine.material as THREE.LineBasicMaterial;
-          mat.opacity = st.reducedMotion ? 0.3 : 0.25 + 0.15 * Math.sin(now / 700);
+          mat.opacity=detail*(st.reducedMotion?.3:.25+.10*Math.sin(now/700));
+          arcLine.visible=detail>.01;
         }
-        // 亮星轻微闪烁（2.0 第三阶段）：只在渲染帧里更新，静止时定格；
-        // 减速模式下固定 0.8 不闪。
-        if (st.brightStarMat) {
-          st.brightStarMat.opacity = st.reducedMotion ? 0.8 : 0.65 + 0.25 * Math.sin(now / 900);
+
+        if(st.brightStarMat) st.brightStarMat.opacity=.55;
+        cloud.visible=!mobile && !st.pointers.size && st.quality.tier!=="low";
+        if(cloud.visible && !st.reducedMotion) cloud.material.map!.offset.x=now*.0000006;
+        daylight.value=+p.layers.daylight;
+        if(daylight.value && Date.now()-lastSun>=60000){sunUniform.value.copy(sunLocal());lastSun=Date.now();}
+        dir.position.copy(sunUniform.value);
+        dir.intensity=daylight.value*.95;
+        const heatKey=p.layers.particles?p.channels:null;
+        if(heatKey!==lastHeatKey){
+          lastHeatKey=heatKey;
+          if(heatKey) heat.rebuild(p.channels,mobile);
         }
-        // 云层缓慢漂移（只在渲染帧推进，静态定格，不破空闲停渲）
-        if (st.cloud.visible && !st.reducedMotion) st.cloud.rotation.y += dt * 0.004;
+        heat.tick(now,particles?particleRatio:0,!!(st.focusAnim||st.hoverSlow||p.detailOpen||targetDetail),renderer.getPixelRatio());
+        lastTick=tick;
+        for(const child of markerGroup.children){
+          const sprite=child as THREE.Sprite;
+          const id=sprite.userData.channelId;
+          const selected=observers.current.highlight?.includes(id) || (id==="__europe_cluster" && p.channels.some(c=>observers.current.highlight?.includes(c.id)&&isEuropeCluster(c.lat,c.lon)));
+          const facing=_tmpV1.copy(sprite.position).normalize().applyEuler(group.rotation).z;
+          const opacity=id==="__europe_cluster"?1-region:sprite.userData.grouped?region:1;
+          sprite.userData.alpha??=sprite.material.opacity;
+          sprite.material.opacity=opacity*sprite.userData.alpha;
+          sprite.visible=facing>0 && opacity>.02;
+          sprite.material.color.setScalar(selected?2.2:1);
+          if(sprite.userData.size) sprite.scale.setScalar(sprite.userData.size*(selected?1.65:1));
+        }
+        if(observers.current.onHemisphere && (!active||now-lastCheck>120)){
+          lastCheck=now;
+          const ids=p.channels.filter(c=>c.id!=="global" && latLonToVec3Into(c.lat,c.lon,1,_tmpV1).applyEuler(group.rotation).z>0).map(c=>c.id);
+          if(ids.join()!==lastHemisphere){lastHemisphere=ids.join();observers.current.onHemisphere(ids);}
+        }
         // 选中标记呼吸脉动
         if (st.selMarker && !st.reducedMotion) {
           const bs = 0.24 + 0.035 * Math.sin(now / 420);
           st.selMarker.scale.set(bs, bs, 1);
         }
         st.renderer.render(st.scene, st.camera);
-        if (st.perfDebug.enabled) st.perfDebug.renderFrames += 1;
-        st.dirty = false;
+        if(st.perfDebug.enabled){
+          const pd=st.perfDebug;
+          if(lastRender && now>lastRender) pd.samples.push(now-lastRender);
+          if(pd.samples.length>3000) pd.samples.shift();
+          lastRender=now;
+          pd.renderFrames++;
+        }
+        st.dirty=false;
+      }
+      if(active || fading || (st.perfDebug.action && ["rotate","zoom"].includes(st.perfDebug.action.type))){
+        st.raf=requestAnimationFrame(animate);
+      }else{
+        if(!particles) lastRender=0;
+        const resume=p.layers.autoRotate && !st.reducedMotion && !p.detailOpen && !st.pointers.size;
+        const delay=resume?Math.max(1,st.lastInteract+3001-now,st.holdUntil+1-now):Infinity;
+        if(particles||resume) wakeTimer=window.setTimeout(startLoop,Math.min(delay,particles?Math.max(1,40-now%40):Infinity));
       }
     };
     // 自适应像素比应用（2.0 第二阶段）：改像素比后必须 setSize 才会生效。
@@ -1758,7 +1651,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     const TIER_ORDER: QualityTier[] = ["high", "balanced", "low"];
     const applyTier = (tier: QualityTier, fps60: number, nowMs: number) => {
       const q = st.quality;
-      if (q.tier === tier) return;
+      if (q.tier === tier && !st.perfDebug.manualTier) return;
       q.tier = tier;
       q.downStreak = 0;
       q.upStreak = 0;
@@ -1770,7 +1663,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
           : tier === "balanced"
             ? Math.min(1, st.perf.dprLevels.length - 1)
             : st.perf.dprLevels.length - 1;
-      if (dprIdx !== st.perf.dprIndex) {
+      if ((st.perfDebug.manualTier || tier==="high" || dprIdx>st.perf.dprIndex) && dprIdx !== st.perf.dprIndex) {
         st.perf.dprIndex = dprIdx;
         applyDpr(st.perf.dprLevels[dprIdx]);
       }
@@ -1815,9 +1708,10 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     // 进行中的聚焦动画按墙钟计时，隐藏期间会自然播完（恢复时直接落到终点，不跳变）。
     // IntersectionObserver 覆盖“画布被滚出视口”的情况；抽屉/弹窗遮挡不在 IO
     // 检测范围内，但详情卡打开时自转已停、dirty 门控已跳过渲染，见 animate。
-    let ioVisible = true;
+    let ioVisible=true, wakeTimer=0, lastRender=0;
     const startLoop = () => {
-      if (st.raf !== 0) return; // 已在跑，不重复启动
+      if (!ioVisible || document.hidden || st.raf!==0) return;
+      window.clearTimeout(wakeTimer);
       st.perf.frames = 0;
       st.perf.windowStart = performance.now();
       // 2.0 第五阶段：恢复时清空 60 帧采样缓冲与升降档计数——停表期间
@@ -1830,13 +1724,12 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       st.quality.downStreak = 0;
       st.quality.upStreak = 0;
       st.dirty = true; // 恢复后立即渲染一帧
-      animate();
+      st.raf=requestAnimationFrame(animate);
     };
     const stopLoop = () => {
-      if (st.raf === 0) return;
+      window.clearTimeout(wakeTimer);
+      lastRender=0;
       cancelAnimationFrame(st.raf);
-      const sunT = (el as unknown as { __sunTimer?: number }).__sunTimer;
-      if (sunT) window.clearInterval(sunT);
       st.raf = 0;
     };
     const onVisibilityChange = () => {
@@ -1856,10 +1749,15 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       { threshold: 0 },
     );
     io.observe(mount);
-    if (!document.hidden) animate();
+    invalidate.current=()=>{st.dirty=true;startLoop();};
+    startLoop();
 
     return () => {
-      cancelAnimationFrame(st.raf);
+      stopLoop();
+      window.clearInterval(sunTimer);
+      window.clearTimeout(recordTimer);
+      invalidate.current=()=>{};
+      if(controls) controls.current=null;
       // 2.0 第二阶段：断开可见性监听（否则卸载后回调仍会调 startLoop）
       io.disconnect();
       if (st.perfDebug.panel) { window.clearInterval(st.perfDebug.timer); st.perfDebug.panel.remove(); }
@@ -1870,7 +1768,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         const w = window as unknown as { __POLYGLOBE_GLOBE__?: unknown };
         if (w.__POLYGLOBE_GLOBE__ === st) delete w.__POLYGLOBE_GLOBE__;
       }
-      window.removeEventListener("resize", onResize);
+      resizeObserver.disconnect();
       window.clearTimeout(hoverTimer);
       el.removeEventListener("pointerdown", onPointerDown);
       el.removeEventListener("pointermove", onPointerMove);
@@ -1905,11 +1803,13 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
           sprite.material.dispose();
         }
       });
+      timer.dispose();
       renderer.dispose();
       mount.removeChild(renderer.domElement);
       // 2.0 第二阶段：缓存纹理中未挂在场景上的（理论上不应有，逐出时已 dispose）
       // 在此统一释放；Texture.dispose() 多次调用是安全的（只重复派发事件）。
-      (el as unknown as { __lodDispose?: () => void }).__lodDispose?.();
+      nightUniform.value.dispose();
+      globeMat.specularMap?.dispose();
       st.labelCache.forEach((t) => t.dispose());
       st.glowCache.forEach((t) => t.dispose());
       st.issLabelTex?.dispose();
@@ -1923,6 +1823,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
   // 缓存，5 分钟轮询只重建变化的，失效的逐出并 dispose。缓存拥有 map 的生命周期，
   // 重建精灵时只 dispose 材质、不碰 map，否则共享纹理会被误删致黑块。
   // “全球综合”不画标签：直接跳过建纹理，不再建完又 dispose。）
+  useEffect(()=>{invalidate.current();},[channels,selectedId,layers,iss,focus,detailOpen,rotationSpeed,highlight,onHemisphere]);
   useEffect(() => {
     const st = stateRef.current;
     if (!st) return;
@@ -1958,7 +1859,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     };
     st.selMarker = null;
     const europe = channels.filter((c) => isEuropeCluster(c.lat, c.lon));
-    if (clusterMode && europe.length > 1) {
+    if (europe.length > 1) {
       const cpos = latLonToVec3(50, 12, RADIUS * 1.03);
       const cluster = new THREE.Sprite(
         new THREE.SpriteMaterial({ map: dotTex, transparent: true, opacity: 0.9, depthTest: true }),
@@ -1967,7 +1868,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       cluster.scale.set(0.42, 0.42, 1);
       cluster.userData = { channelId: "__europe_cluster" };
       st.markerGroup.add(cluster);
-      const ctex = makeLabelTexture(`欧洲 · ${europe.length}`, false);
+      const ctex = getLabelTex({id:"__europe_cluster",name:`欧洲 · ${europe.length}`,lat:50,lon:12,hasNew:false},false);
       const clabel = new THREE.Sprite(
         new THREE.SpriteMaterial({ map: ctex, transparent: true, depthTest: true }),
       );
@@ -1978,7 +1879,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       st.labelGroup.add(clabel);
     }
     for (const ch of channels) {
-      if (clusterMode && ch.id !== selectedId && isEuropeCluster(ch.lat, ch.lon)) continue;
+      const grouped=europe.length>1 && ch.id!==selectedId && isEuropeCluster(ch.lat,ch.lon);
       const pos = latLonToVec3(ch.lat, ch.lon, RADIUS * 1.01);
       const isSel = ch.id === selectedId;
       // 标记三级：选中（金、放大呼吸）/ 有新闻（亮）/ 无新闻（暗）；
@@ -1987,7 +1888,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       const noNews = heat <= 0;
       const marker = new THREE.Sprite(
         new THREE.SpriteMaterial({
-          map: isSel ? selTex : ch.hasNew ? newTex : dotTex,
+          map: layers.rates ? getGlow(bands[ch.band??3][1]) : isSel ? selTex : ch.hasNew ? newTex : dotTex,
           transparent: true,
           opacity: isSel ? 1 : noNews ? 0.35 : 0.95,
           depthTest: true,
@@ -1997,16 +1898,16 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       const s = isSel ? 0.24 : noNews ? 0.09 : Math.min(0.17, 0.11 + heat * 0.004);
       marker.scale.set(s, s, 1);
       if (isSel) st.selMarker = marker;
-      marker.userData = { channelId: ch.id };
+      marker.userData = { channelId: ch.id, size:s, grouped };
       st.markerGroup.add(marker);
       // NEW 光晕
-      if (ch.hasNew && !isSel) {
+      if (ch.hasNew && !isSel && !layers.rates) {
         const haloM = new THREE.Sprite(
           new THREE.SpriteMaterial({ map: newTex, transparent: true, opacity: 0.5, depthTest: true }),
         );
         haloM.position.copy(pos);
         haloM.scale.set(0.34, 0.34, 1);
-        haloM.userData = { channelId: ch.id };
+        haloM.userData = { channelId: ch.id, grouped };
         st.markerGroup.add(haloM);
       }
       // “全球综合”不是国家，位置（22°N, 60°E）正落在欧亚标签密集区：
@@ -2019,6 +1920,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       );
       const lp = latLonToVec3(ch.lat, ch.lon, RADIUS * 1.12);
       label.position.copy(lp);
+      label.center.y=-.03;
       // 标签世界尺寸：高约 0.15（相对直径 4 的地球），宽按画布比例换算。
       // 亚洲密集区（纬度 5–55、经度 60–145：哈萨克斯坦/蒙古/伊朗/巴基斯坦/
       // 沙特/印度/泰国/越南等）标签再小一档（0.12），给碰撞淡出留出空间；
@@ -2030,7 +1932,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       const baseH = labelH;
       label.scale.set(baseW, baseH, 1);
       // 逐帧朝向淡出用的数据（2.0 第五阶段：hasNew 供签名用；不进纹理缓存 key，缓存 key 仍是 id|name|选中态）。
-      label.userData = { channelId: ch.id, hasNew: ch.hasNew, lat: ch.lat, lon: ch.lon, baseW, baseH };
+      label.userData = { grouped, channelId: ch.id, hasNew: ch.hasNew, lat: ch.lat, lon: ch.lon, baseW, baseH };
       st.labelGroup.add(label);
     }
     // 逐出本轮不再需要的标签纹理（频道删除/改名/选中态翻转后旧 key 失效）
@@ -2048,7 +1950,8 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     }
     st.markerGroup.visible = layers.markers;
     st.labelGroup.visible = layers.labels;
-  }, [channels, selectedId, layers.markers, layers.labels, clusterMode]);
+    st.lastLabelKey=null;
+  }, [channels, selectedId, layers.markers, layers.labels,layers.rates]);
 
   // ---- 弧线：选中国家连向其他国家 ----
   // （2.0 第二阶段：33 条独立 Line 合批为一条 LineSegments + 一个材质，

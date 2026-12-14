@@ -5,11 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <title>POLYGLOBE 3D · 情报图层</title>
     <meta name="description" content="交互式 3D 地球：34 个频道、每小时更新的全球头条、ISS 实时追踪。" />
-    <!-- 首开修复：地球纹理与 JS 并行预加载，不等 Globe 懒加载包挂载后再请求，
-         避免首次打开长时间停留在程序化占位模型。窄屏只预加载 2048 版。 -->
-    <link rel="preload" as="image" type="image/webp" href="/earth-2048.webp?v=20261213" media="(max-width: 639px)" />
-    <link rel="preload" as="image" type="image/webp" href="/earth-2048.webp?v=20261213" media="(min-width: 640px)" />
-    <link rel="preload" as="image" type="image/webp" href="/earth-4096.webp?v=20261213" media="(min-width: 640px)" fetchpriority="low" />
   </head>
   <body>
     <div id="root"></div>

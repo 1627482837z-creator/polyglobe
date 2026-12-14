@@ -625,3 +625,19 @@ html[data-theme="dark"] .badge-failed { color: #fda29b; background: rgba(240, 68
   .detail-head { padding: 12px 12px 8px; }
   .filter-row .chip { padding: 4px 10px; }
 }
+.view-tools,.near-only { display:flex; padding:6px 12px; gap:8px; font-size:12px }
+.layer-panel { flex:none; max-height:33%; overflow:auto; border-bottom:1px solid var(--glass-border) }
+.layer-panel summary,.topic-list summary { padding:7px 12px; cursor:pointer; color:var(--accent); font-size:13px }
+.layer-panel .layers {display:grid; grid-template-columns:1fr 1fr; gap:9px 6px; font-size:12px }
+.layer-panel .toggle:has(select),.layer-panel small { grid-column:span 2 }
+.layer-panel small { line-height:1.6 }
+.layer-panel input { position:absolute; width:1px; height:1px; opacity:0 }
+.layer-panel input:focus-visible + svg { outline:2px solid var(--accent) }
+.layer-panel input:checked + svg { color:var(--accent) }
+.layer-panel input:not(:checked) + svg { opacity:.55 }
+.rate-key { font-size:11px; padding:5px 12px; line-height:1.8 }
+.rate-key span { display:inline-block; padding:0 4px; border-radius:5px }
+.rate-key i { display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:4px }
+.topic-list button { display:block; width:100%; background:transparent; border:0; color:inherit; text-align:left; font:inherit; font-size:12px; padding:8px; cursor:pointer }
+.topic-list small { display:block; opacity:.78; margin-top:4px }
+.topic-list button:hover,.topic-list .active,.rate-key .active { background:var(--hover); box-shadow:inset 0 0 0 1px var(--accent) }

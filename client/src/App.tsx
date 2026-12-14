@@ -21,6 +21,7 @@ import {
   type TranslateStats,
 } from "./api";
 import type { GlobeLayers, QualityTier } from "./Globe";
+import { bands, rateBand, readLayers, readView, viewLink, type Controls } from "./globeV3";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ReaderBody } from "./ReaderBody";
 import {
@@ -77,7 +78,7 @@ type Prefs = {
 };
 
 const DEFAULT_PREFS: Prefs = {
-  layers: { markers: true, labels: true, arcs: true, iss: true, autoRotate: true },
+  layers: { markers:true, labels:true, daylight:true, arcs:false, iss:false, particles:false, rates:false, autoRotate:true },
   rotationSpeed: 1,
   targetLang: "orig",
   selectedId: "global",
@@ -233,7 +234,19 @@ function EventBadge({ item }: { item: NewsItem }) {
 export default function App() {
   const queryClient = useQueryClient();
   const [theme, setTheme] = useState<"dark" | "light">(loadTheme);
-  const [prefs, setPrefs] = useState<Prefs>(loadPrefs);
+  const [params] = useState(()=>new URLSearchParams(location.search));
+  const [initialView]=useState(()=>readView(params));
+  const controls=useRef<Controls|null>(null);
+  const [prefs,setPrefs]=useState<Prefs>(()=>{
+    const p=loadPrefs();
+    if(!initialView) return p;
+    return {...p, selectedId:params.get("country")||"global", layers:readLayers(params.get("layers"),p.layers),
+      filter:sanitizeNewsFilter({...DEFAULT_NEWS_FILTER,time:params.get("time")})};
+  });
+  const [nearOnly,setNearOnly]=useState(false);
+  const [near,setNear]=useState<string[]>([]);
+  const [topicIds,setTopicIds]=useState<string[]>();
+  const [linkFallback,setLinkFallback]=useState("");
   const [focus, setFocus] = useState<{ id: string; nonce: number } | null>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
   // 站内阅读（2026-12-10 加）：详情卡标题不再直接跳外链，点开后由服务端
@@ -330,8 +343,8 @@ export default function App() {
 
   // ---------- 个人设置自动保存 ----------
   useEffect(() => {
-    localStorage.setItem(LS_PREFS, JSON.stringify(prefs));
-  }, [prefs]);
+    if(!initialView) localStorage.setItem(LS_PREFS, JSON.stringify(prefs));
+  }, [prefs,initialView]);
 
   const updatePrefs = useCallback((patch: Partial<Prefs>) => {
     setPrefs((p) => ({ ...p, ...patch }));
@@ -353,6 +366,7 @@ export default function App() {
 
   const issQuery = useQuery({
     queryKey: ["iss"],
+    enabled:prefs.layers.iss,
     queryFn: fetchIssPosition,
     refetchInterval: 10_000, // ISS 每 10 秒
     retry: 1,
@@ -1129,21 +1143,44 @@ export default function App() {
     [effectiveHasNew],
   );
 
-  const globeChannels = useMemo(
-    () =>
-      channels.map((c) => ({
-        id: c.id,
-        name: c.name,
-        lat: c.lat,
-        lon: c.lon,
-        hasNew: effectiveHasNew(c),
-        heat: c.items.length,
-      })),
-    [channels, effectiveHasNew],
-  );
+  const visibleChannels = nearOnly ? filteredChannels.filter(c=>near.includes(c.id)) : filteredChannels;
+  const timeline = useMemo(()=>channels.map(c=>({
+    channel:c,items:filterNews(c.items,{...DEFAULT_NEWS_FILTER,time:newsFilter.time}).items,
+  })),[channels,newsFilter.time]);
+  const globeChannels = useMemo(()=>timeline.map(({channel:c,items})=>{
+    let ok=0,total=0;
+    if(prefs.layers.rates) for(const item of items){
+      const status=translations[item.url]?.status;
+      if(status==="ok") ok++;
+      if(status==="ok"||status==="failed") total++;
+    }
+    return {id:c.id,name:c.name,lat:c.lat,lon:c.lon,hasNew:effectiveHasNew(c),heat:items.length,
+      band:rateBand(ok,total,!!c.supplyLimited),ok,total};
+  }),[timeline,effectiveHasNew,prefs.layers.rates,translations]);
+  const hoveredCountry=globeChannels.find(c=>c.id===hoverId);
+  const events=useMemo(()=>{
+    const groups=new Map<string,{title:string,ids:Set<string>,sources:Set<string>,first:number}>();
+    for(const {channel,items} of timeline) for(const it of items){
+      if(!it.eventId || (it.eventSize??0)<2) continue;
+      const g=groups.get(it.eventId)??{title:it.title,ids:new Set<string>(),sources:new Set<string>(),first:Infinity};
+      if(channel.id!=="global") g.ids.add(channel.id);
+      if(it.source) g.sources.add(it.source);
+      if(it.publishedAtKind==="exact" && it.publishedAt){
+        const ms=Date.parse(it.publishedAt);
+        if(ms<g.first){g.first=ms;g.title=it.title;}
+      }
+      groups.set(it.eventId,g);
+    }
+    return [...groups].filter(([,g])=>g.ids.size && (!nearOnly || [...g.ids].some(id=>near.includes(id))));
+  },[timeline,nearOnly,near]);
+  const copyView=async()=>{
+    if(!controls.current) return showToast("地球尚未就绪");
+    const url=viewLink(new URL(location.href),controls.current.read(),prefs.layers,prefs.selectedId,newsFilter.time);
+    try{await navigator.clipboard.writeText(url);setLinkFallback("");showToast("已复制当前地球视图","success");}
+    catch{setLinkFallback(url);}
+  };
 
-  const issPos =
-    iss && iss.available ? { lat: iss.lat, lon: iss.lon } : null;
+  const issPos = useMemo(()=>iss?.available ? { lat: iss.lat, lon: iss.lon } : null,[iss]);
 
   const totalItems = channels.reduce((n, c) => n + c.items.length, 0);
 
@@ -1220,12 +1257,12 @@ export default function App() {
           </span>
         </div>
         <div className="topbar-actions">
-          <span className="iss-chip" title={iss && iss.available ? `高度 ${iss.altKm} km · 速度 ${iss.velKmS} km/s · ${fmtTleAge(iss.tleAgeMs)}` : iss && !iss.available ? `${iss.reason}${iss.tleAgeMs !== undefined ? `（${fmtTleAge(iss.tleAgeMs)}）` : ""}` : ""}>
+          {prefs.layers.iss && <span className="iss-chip" title={iss && iss.available ? `高度 ${iss.altKm} km · 速度 ${iss.velKmS} km/s · ${fmtTleAge(iss.tleAgeMs)}` : iss && !iss.available ? `${iss.reason}${iss.tleAgeMs !== undefined ? `（${fmtTleAge(iss.tleAgeMs)}）` : ""}` : ""}>
             🛰 ISS{" "}
             {iss && iss.available
               ? `${iss.lat.toFixed(2)}°, ${iss.lon.toFixed(2)}° · ${iss.altKm} km`
               : "位置暂不可用"}
-          </span>
+          </span>}
           <select
             className="control"
             value={targetLang}
@@ -1360,23 +1397,27 @@ export default function App() {
                   </button>
                 </div>
               )}
-              <div className="layers">
-                {(
-                  [
-                    ["markers", "国家标记"],
-                    ["labels", "国家标签"],
-                    ["arcs", "弧线"],
-                    ["iss", "ISS 标记"],
-                    ["autoRotate", "自动旋转"],
-                  ] as [keyof GlobeLayers, string][]
+              <div className="view-tools">
+                <button className="btn small" onClick={()=>controls.current?.reset()}>正北复位</button>
+                <button className="btn small" onClick={copyView}>复制视图链接</button>
+              </div>
+              {linkFallback && <input readOnly aria-label="视图链接" value={linkFallback} onFocus={e=>e.target.select()}/>}
+              <details className="layer-panel">
+                <summary>地球图层 · {Object.values(prefs.layers).filter(Boolean).length-Number(prefs.layers.autoRotate)} 项开启</summary>
+                <div className="layers">
+                {([
+                  ["markers","国家标记"],["labels","国家标签"],["arcs","聚焦弧线"],
+                  ["daylight","昼夜光照"],["particles","热度粒子"],["iss","ISS 标记"],
+                  ["rates","翻译成功率"],["autoRotate","自动旋转"],
+                ] as [keyof GlobeLayers,string][]
                 ).map(([key, label]) => (
                   <label key={key} className="toggle">
                     <input
                       type="checkbox"
                       checked={prefs.layers[key]}
-                      onChange={(e) => updateLayers({ [key]: e.target.checked })}
+                      onChange={(e) => updateLayers({ [key]: e.target.checked, ...(key==="rates" && e.target.checked ? {markers:true} : {}) })}
                     />
-                    {label}
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/>{!prefs.layers[key] && <path d="M3 3L21 21"/>}</svg>{label}
                   </label>
                 ))}
                 <label className="toggle">
@@ -1390,8 +1431,34 @@ export default function App() {
                     <option value={2}>2×</option>
                   </select>
                 </label>
-              </div>
+                  <label className="toggle">头条窗口
+                    <select value={newsFilter.time} onChange={e=>updatePrefs({filter:{...newsFilter,time:e.target.value as TimeFilter}})}>
+                      {Object.entries({all:"全部","1h":"1 小时","6h":"6 小时","24h":"24 小时","date-only":"仅日期",uncertain:"时间不确定"}).map(([key,name])=><option key={key} value={key}>{name}</option>)}
+                    </select>
+                  </label>
+                  {prefs.layers.daylight && <small>夜面灯光为示意，非实时。</small>}
+                  {prefs.layers.particles && <small>粒子密度示意窗口内头条量，扩散方向无实际含义。减少动态效果时暂停。</small>}
+                </div>
+              </details>
+              {prefs.layers.rates && <div className="rate-key">
+                <div>翻译成功率 · 本次会话 / 当前窗口</div>
+                <div>成功标题 ÷ 有结果的标题 {hoveredCountry && hoveredCountry.band<3 && ` · ${hoveredCountry.name} ${hoveredCountry.ok}/${hoveredCountry.total}`}</div>
+                {bands.map(([label,color],i)=><span key={label} className={hoveredCountry?.band===i?"active":""}><i style={{background:color}}/>{label}</span>)}
+              </div>}
+              <label className="near-only toggle"><input type="checkbox" checked={nearOnly} onChange={e=>setNearOnly(e.target.checked)}/>只看当前半球</label>
               <div className="channel-list" ref={leftListRef} onScroll={saveScroll}>
+                {events.length>0 && <details className="topic-list" onToggle={()=>setTopicIds(undefined)}>
+                  <summary>同题报道 · {events.length}</summary>
+                  {events.map(([id,g])=>{
+                    const ids=[...g.ids].filter(key=>!nearOnly||near.includes(key));
+                    return <button key={id} className={ids.includes(hoverId??prefs.selectedId??"")?"active":""}
+                      onMouseEnter={()=>setTopicIds(ids)} onMouseLeave={()=>setTopicIds(undefined)}
+                      onFocus={()=>setTopicIds(ids)} onBlur={()=>setTopicIds(undefined)}
+                      onClick={()=>{setTopicIds(undefined);selectChannel(ids[0]);}}>
+                      {g.title}<small>{[...g.sources].join("、")} · {Number.isFinite(g.first)?"最早已知发布 "+new Date(g.first).toLocaleString():"首发时间未知"}</small>
+                    </button>;
+                  })}
+                </details>}
                 {globeQuery.isLoading && <div className="empty">正在拉取新闻…</div>}
                 {globeQuery.isError && (
                   <div className="empty">
@@ -1401,10 +1468,10 @@ export default function App() {
                     </button>
                   </div>
                 )}
-                {filteredChannels.map((c, idx) => (
+                {visibleChannels.map((c, idx) => (
                   <div
                     key={c.id}
-                    className={`channel-row pg-reveal ${prefs.selectedId === c.id ? "selected" : ""}`}
+                    className={`channel-row pg-reveal ${hoverId === c.id || prefs.selectedId === c.id ? "selected" : ""}`}
                     style={{ "--i": Math.min(idx, 10) } as CSSProperties}
                   >
                     {/* 语义化 button（P0-1）：主按钮选中频道，右侧“查看头条”是独立按钮，不嵌套 */}
@@ -1432,7 +1499,7 @@ export default function App() {
                     </button>
                   </div>
                 ))}
-                {filteredChannels.length === 0 && !globeQuery.isLoading && (
+                {visibleChannels.length === 0 && !globeQuery.isLoading && (
                   <div className="empty">没有匹配的频道</div>
                 )}
               </div>
@@ -1458,6 +1525,8 @@ export default function App() {
               }
             >
               <Globe
+                controls={controls} initialView={initialView} highlight={topicIds}
+                onHemisphere={nearOnly?setNear:undefined}
                 channels={globeChannels}
                 selectedId={prefs.selectedId}
                 focus={focus}
@@ -1482,12 +1551,12 @@ export default function App() {
                 <strong key={selectedChannel.id} className="pg-swap">{selectedChannel.name}</strong>
                 <span key={`n-${selectedChannel.id}`} className="pg-swap"> · <CountUp value={selectedChannel.items.length} /> 条头条</span>
                 {effectiveHasNew(selectedChannel) && <span className="badge-new">NEW</span>}
-                <span className="hud-legend" aria-label="地球标记图例">
+                  {!prefs.layers.rates && <span className="hud-legend" aria-label="地球标记图例">
                   <span className="lg-item"><i className="lg-dot lg-sel" />选中</span>
                   <span className="lg-item"><i className="lg-dot lg-new" />有新头条</span>
                   <span className="lg-item"><i className="lg-dot lg-plain" />频道</span>
-                  <span className="lg-item"><i className="lg-dot lg-iss" />ISS</span>
-                </span>
+                    {prefs.layers.iss && <span className="lg-item"><i className="lg-dot lg-iss" />ISS</span>}
+                  </span>}
                 <span className="hud-hint">拖动旋转 · 滚轮/捏合缩放 · 点击国家打开头条</span>
               </>
             ) : (
@@ -1991,7 +2060,7 @@ export default function App() {
       )}
 
       <div style={{ position: "fixed", right: 8, bottom: 6, fontSize: 10, opacity: 0.45, pointerEvents: "none", zIndex: 5 }}>
-        Earth texture: NASA Earth Observatory, Blue Marble: Next Generation by Reto Stöckli · Relief: NOAA ETOPO1
+        海岸线 · Natural Earth {prefs.layers.daylight && " · 夜灯示意，非实时"}
       </div>
       {toast && (
         <div
