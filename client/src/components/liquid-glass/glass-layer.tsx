@@ -41,6 +41,7 @@
 import { isValidElement, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react'
 
 import { drawAround, drawDom } from './dom-snapshot'
+import { shouldTakeSnapshot } from './snapshot-freeze'
 import {
   BUD,
   DESIGN_HEIGHT,
@@ -162,6 +163,14 @@ export type GlassLayerProps = {
   backdrop?: string
   /** Clear glass: repaint the backdrop every frame (for animated content behind the glass). */
   live?: boolean
+  /**
+   * Clear glass: take the backdrop picture once (first valid frame) and freeze it for this
+   * host's lifetime — no repaints while frozen, whatever moves behind it. Only a viewport
+   * resize/orientation change or a theme switch invalidates it (one retake). For modal
+   * cards over a still globe: repainting reads the WebGL canvas back unreliably and the
+   * globe flashes through for a frame. Overrides `live`.
+   */
+  frozen?: boolean
   /**
    * Clear glass that travels or grows over a still page (an accordion's tiles): the picture of
    * the page is taken this many px wider on every side, and the glass keeps reading from it
@@ -508,6 +517,7 @@ export function GlassLayer({
   blur = 0,
   backdrop,
   live = false,
+  frozen = false,
   slack = 0,
   except,
   trigger,
@@ -621,6 +631,13 @@ export function GlassLayer({
       timer: 0,
       /** The glass this one melted into when the picture was taken (COHESION): left out of it. */
       near: undefined as Element[] | undefined,
+      /** Frozen backdrop (see `frozen`): a picture has been taken, a controlled invalidation
+       *  is pending, and how many pictures were taken in all (evidence: frozen means 1). */
+      taken: false,
+      invalidated: false,
+      draws: 0,
+      /** Frozen rim-reflection picture, cached so drawAround also runs only once. */
+      aroundCache: null as HTMLCanvasElement | null,
     }
     const press: Spring = { x: 0, v: 0 }
     const growX: Spring = { x: 0, v: 0 }
@@ -741,7 +758,7 @@ export function GlassLayer({
         view.grow = scale.x
         const fading = 1 - colorT > 0.004
         colorT = fading ? colorT + (1 - colorT) * Math.min(1, dt * 14) : 1
-        return a || b || c || d || e || greeting || nodding || nodDue || bend > 0 || fading || (clear && live && view.visible)
+        return a || b || c || d || e || greeting || nodding || nodDue || bend > 0 || fading || (clear && live && !frozen && view.visible)
       },
       lens: (refresh) => {
         if (refresh) {
@@ -977,14 +994,28 @@ export function GlassLayer({
           // What the rim of clear glass mirrors: the page around it. Tinted glass mirrors nothing.
           reflection: !clear ? undefined : {
             height: sh,
-            live,
+            live: live && !frozen,
             paint: (around, reach) => {
               const r = host.getBoundingClientRect()
               const box = { left: r.left + (r.width - w) / 2 - padX, top: r.top + (r.height - h) / 2 - padTop, width: w + 2 * padX + spare, height: h + padTop + padBottom }
+              // Frozen: the engine clears its around-canvas before every paint, so keep our
+              // own copy of the first picture and replay it — drawAround (which also reads
+              // the globe canvas back) runs once, like drawDom. A size change retakes it.
+              if (frozen && page.aroundCache && page.aroundCache.width === around.canvas.width && page.aroundCache.height === around.canvas.height && !page.invalidated) {
+                around.drawImage(page.aroundCache, 0, 0)
+                return
+              }
               drawAround(around, (backdrop ? host.closest(backdrop) : null) ?? document.body, box, reach, {
                 skip: (el) => el === host || el.hasAttribute('data-glass-skip') || (!!except && el.matches(except)),
                 onStale: dirty,
               })
+              if (frozen) {
+                const cache = document.createElement('canvas')
+                cache.width = around.canvas.width
+                cache.height = around.canvas.height
+                cache.getContext('2d')?.drawImage(around.canvas, 0, 0)
+                page.aroundCache = cache
+              }
             },
           },
           refraction: clear
@@ -1058,7 +1089,12 @@ export function GlassLayer({
                   // when the colour of the page itself has changed: a theme.)
                   const aged = now - page.at > (live ? 12 : 120)
                   const carried = rides && byScroll
-                  const again = !!page.ctx && (page.stale || (holds ? recoloured : (moved && !rides) || (aged && !carried)))
+                  const baseAgain = page.stale || (holds ? recoloured : (moved && !rides) || (aged && !carried))
+                  // Frozen: first picture or a controlled invalidation only — aged/stale/moved
+                  // (ISS, polling, tier flips, list scroll) never repaint. A canvas size change
+                  // (viewport/orientation) is an invalidation too.
+                  const sizeChanged = page.taken && page.size !== '' && page.size !== `${target.width}:${target.height}`
+                  const again = !!page.ctx && shouldTakeSnapshot({ frozen, hasSnapshot: page.taken, invalidated: page.invalidated || sizeChanged, baseAgain })
                   clearTimeout(page.timer)
                   page.timer = 0
                   if (page.ctx && again) {
@@ -1104,6 +1140,10 @@ export function GlassLayer({
                       },
                       found,
                     })
+                    page.taken = true
+                    page.invalidated = false
+                    page.draws++
+                    host.dataset.glassSnapshotDraws = String(page.draws)
                     page.pinned = found.pinned
                     page.rigid = !found.loose
                     page.painted = []
@@ -1119,8 +1159,11 @@ export function GlassLayer({
                   back.setTransform(1, 0, 0, 1, 0, 0)
                   // Whole device pixels: the picture is not resampled on the way.
                   const kept = holds && !again
-                  const ox = kept ? -Math.round(page.ex + page.a * dx + page.e - at.e) : -page.ex
-                  const oy = kept ? -Math.round(page.ey + page.d * dy + page.f - at.f) : -page.ey
+                  // Frozen reuse while the card is still entering (it moves/slides): shift the
+                  // one picture by how far the glass has travelled since it was taken, so the
+                  // backdrop stays registered to the page instead of sliding with the card.
+                  const ox = frozen && !again ? -page.ex - Math.round(dx * at.a) : kept ? -Math.round(page.ex + page.a * dx + page.e - at.e) : -page.ex
+                  const oy = frozen && !again ? -page.ey - Math.round(dy * at.d) : kept ? -Math.round(page.ey + page.d * dy + page.f - at.f) : -page.ey
                   back.drawImage(page.canvas, ox, oy)
                   back.restore()
                   // Away from where the picture was taken, or asked to draw again with one that has
@@ -1128,7 +1171,7 @@ export function GlassLayer({
                   // where it rests. One glass at a time (SETTLE). A scroll is no reason for glass with
                   // room in its picture (the page is still by its own word); other glass that a scroll
                   // carried along takes one picture after it.
-                  if (kept ? !rides || (!byScroll && now - page.at > SETTLE.after) : carried && aged && !again) {
+                  if (!frozen && (kept ? !rides || (!byScroll && now - page.at > SETTLE.after) : carried && aged && !again)) {
                     whenSettled(
                       (timer) => (page.timer = timer),
                       () => {
@@ -1269,6 +1312,20 @@ export function GlassLayer({
       engine.wake()
     }
     if (clear) addEventListener('scroll', onScroll, { passive: true, capture: true })
+    // Frozen invalidation, controlled only: viewport resize/orientation and theme switch
+    // retake the picture once. Nothing else (ISS, polling, tier flips) may.
+    const invalidate = () => {
+      if (!frozen || !page.taken) return
+      page.invalidated = true
+      page.aroundCache = null
+      view.repaint = true
+      engine.wake()
+    }
+    const themeWatch = frozen
+      ? new MutationObserver(invalidate)
+      : null
+    themeWatch?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+    if (frozen) addEventListener('resize', invalidate)
     engine.add(view)
 
     return () => {
@@ -1280,6 +1337,8 @@ export function GlassLayer({
       host.removeEventListener('glass-measure', dirty)
       mo.disconnect()
       removeEventListener('scroll', onScroll, { capture: true })
+      themeWatch?.disconnect()
+      if (frozen) removeEventListener('resize', invalidate)
       target.removeEventListener('pointerdown', onDown)
       target.removeEventListener('pointerup', onUp)
       target.removeEventListener('pointercancel', onUp)
@@ -1295,7 +1354,7 @@ export function GlassLayer({
       nodRef.current = null
       unlit()
     }
-  }, [material, backdrop, live, roomX, roomY, fixedWidth, except, trigger, disabled, swell, pull])
+  }, [material, backdrop, live, frozen, roomX, roomY, fixedWidth, except, trigger, disabled, swell, pull])
 
   return (
     <>
