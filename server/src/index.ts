@@ -5,6 +5,7 @@ import { ArticleError, contentStatusForCategory, fetchArticle } from "./article"
 import { CHANNELS, CHANNEL_MAP } from "./channels";
 import { db } from "./db";
 import { getHotTopics, recordView } from "./hot";
+import { explainEnabled, judgeEligibility, selectFocusEvents } from "./explain";
 import { resolveArticleUrl } from "./resolveUrl";
 import { getGlobeData, loadSeedSnapshot, markChannelRead, refreshNews, hasAnySnapshot } from "./news";
 import { describeProxy, resolveProxyConfig } from "./rss";
@@ -239,6 +240,41 @@ const server = Bun.serve({
       if (pathname === "/api/hot-topics" && req.method === "GET") {
         const topics = await getHotTopics(db, Date.now());
         return json({ topics, generatedAt: new Date().toISOString() });
+      }
+      // 阶段2.1a 解释资格判定（无 LLM）：开关 EXPLAIN_ENABLED 默认关，
+      // 关时只回 enabled:false，新闻主链与阶段1一致；开时对重点事件
+      // （热点前8+全球前5，先 eventId 去重）逐个判定资格与冲突预标记，
+      // 不合格明示信息不足，绝不生成。2.1b 生成未授权。
+      if (pathname === "/api/explain-focus" && req.method === "GET") {
+        if (!explainEnabled()) return json({ enabled: false, events: [] });
+        const globe = await getGlobeData();
+        if (globe.unchanged) return json({ enabled: true, events: [] });
+        const allItems = globe.channels.flatMap((c) => c.items);
+        const byUrl = new Map(allItems.map((i) => [i.url, i]));
+        const topics = await getHotTopics(db, Date.now());
+        const hotItems = topics
+          .map((t) => byUrl.get(t.representativeUrl))
+          .filter((i): i is NonNullable<typeof i> => Boolean(i));
+        const globalItems = globe.channels.find((c) => c.id === "global")?.items ?? [];
+        const focus = selectFocusEvents(hotItems, globalItems);
+        const events = focus.map((f) => {
+          const members = f.eventId
+            ? allItems.filter((i) => i.eventId === f.eventId)
+            : f.items;
+          const e = judgeEligibility(members);
+          return {
+            eventId: f.eventId,
+            from: f.from,
+            title: members[0]?.title ?? "",
+            state: e.state,
+            reason: e.reason,
+            verifiedFullCount: e.verifiedFullCount,
+            independentSources: e.independentSources,
+            memberCount: members.length,
+            conflicts: e.conflicts,
+          };
+        });
+        return json({ enabled: true, events, generatedAt: new Date().toISOString() });
       }
       // 浏览上报（热点发现 B 路）：点开单篇新闻时记一次。
       // 只收 channelId/url/title，不收 IP、不登录、不存用户标识；
