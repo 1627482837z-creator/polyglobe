@@ -279,7 +279,20 @@ export function mergeSupplements(
   const usedUrls = new Set<string>();
   const out: NewsItem[] = items.map((it) => {
     const m = matchDirectLink(it, candidates);
-    if (!m) return it;
+    if (!m) {
+      // P0.1：已解析条目（如 La Jornada 原文 403）与直连候选同题同源时
+      // 只继承 RSS 摘要供 summary-only 降级，不改 URL/状态；标题须严格
+      // 归一相等且来源一致，防错配。摘要不阻止后续全文抓取。
+      if (!it.summary) {
+        const n = normalizeTitleForMatch(it.title);
+        const c = n ? candidates.find((x) =>
+          normalizeTitleForMatch(x.item.title) === n &&
+          x.item.source.trim().toLowerCase() === it.source.trim().toLowerCase() &&
+          x.item.summary) : undefined;
+        if (c) return { ...it, summary: c.item.summary, summaryKind: c.item.summaryKind };
+      }
+      return it;
+    }
     usedUrls.add(normalizeUrl(m.candidate.url));
     let sourceDomain: string | undefined;
     try {
@@ -300,6 +313,11 @@ export function mergeSupplements(
       readable: true,
       readerStatus: "readable" as const,
       articleReadable: true,
+      // P0.1：标题补链同源候选的 RSS 摘要可继承（同题同源），供全文
+      // 失败时 summary-only 降级；条目已有摘要时不覆盖。
+      ...(!it.summary && m.candidate.summary
+        ? { summary: m.candidate.summary, summaryKind: m.candidate.summaryKind }
+        : {}),
     };
   });
   // 直连优先判定：先数可用直连（未被匹配占用、与现有条目不重复的候选）

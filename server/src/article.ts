@@ -78,6 +78,9 @@ export type ArticleResult = {
   fetchedAt: string;
   /** V2：原文页超 6MB 被截断读取，正文为已读部分提取（已过质量校验） */
   truncated?: boolean;
+  /** P0.1 获取策略留痕：逐级尝试记录（primary/alternate:<域名>/summary），
+   *  只记录真实尝试，不改判定。 */
+  fetchAttempts?: string[];
 };
 
 export class ArticleError extends Error {
@@ -768,6 +771,38 @@ export function extractAlternateUrls(html: string, baseUrl: string): string[] {
   return out;
 }
 
+
+/**
+ * P0.1 公开替代入口登记表（人工核查，2026-12-14 实测）：
+ * 只登记媒体公开提供的 AMP/print 入口模式，不猜 URL、不绕反爬/付费墙；
+ * 替代页同样 403 即停。未登记域名不尝试任何模式变换。
+ * - standardmedia.co.ke：原文 403，?output=1 公开版 200（样本实测）。
+ * - theguardian.com：官方 AMP 子域 amp.theguardian.com 公开可达（实测 200）。
+ * La Jornada/Reuters/Politico 等实测替代模式仍 403/robots 禁止，不登记。
+ */
+export const ALTERNATE_ENTRY_REGISTRY: Record<string, { note: string; build: (u: URL) => string | null }> = {
+  "standardmedia.co.ke": {
+    note: "?output=1 公开版（2026-12-14 实测原文403/替代200）",
+    build: (u) => { const v = new URL(u); v.searchParams.set("output", "1"); return v.toString(); },
+  },
+  "theguardian.com": {
+    note: "官方 AMP 子域 amp.theguardian.com（2026-12-14 实测 200）",
+    build: (u) => { const v = new URL(u); v.hostname = "amp.theguardian.com"; return v.toString(); },
+  },
+};
+
+/** 登记表替代入口（纯函数）：未登记域名返回空，绝不模式猜测。 */
+export function registeredAlternateUrls(rawUrl: string): string[] {
+  let u: URL;
+  try { u = new URL(rawUrl); } catch { return []; }
+  const host = u.hostname.toLowerCase().replace(/^www\./, "");
+  const entry = ALTERNATE_ENTRY_REGISTRY[host];
+  if (!entry) return [];
+  const alt = entry.build(u);
+  if (!alt || normalizeUrl(alt) === normalizeUrl(rawUrl)) return [];
+  return [alt];
+}
+
 /** 状态映射：B 十三类 → 专项十状态（统一口径）。 */
 export function contentStatusForCategory(
   category: ArticleFailureCategory | undefined,
@@ -947,7 +982,18 @@ export async function fetchArticle(
     });
   };
 
-  const resolved = await resolveArticleUrl(rawUrl, expected);
+  const fetchAttempts: string[] = ["primary"];
+  let resolved = await resolveArticleUrl(rawUrl, expected);
+  // P0.1：HTTP 层失败（403/超时/JS）此前直接终止、从不试替代入口。
+  // 现对登记表公开入口逐个尝试（同标题校验/质量门），全部失败才降级；
+  // 未登记域名不猜模式，403 媒体不硬撞。
+  if (resolved.status === "failed" && !resolved.googleNewsUrl) {
+    for (const alt of registeredAlternateUrls(rawUrl ?? "")) {
+      fetchAttempts.push(`alternate:${domainOf(alt) ?? "unknown"}`);
+      const altResolved = await resolveArticleUrl(alt, expected);
+      if (altResolved.status === "ok") { resolved = altResolved; break; }
+    }
+  }
   if (resolved.status === "failed") {
     // Google News 解析失败时 GN 缓存已记录失败原因，这里不再写
     // url_resolutions，避免覆盖 GN 缓存行；解析成功但正文失败时
@@ -1005,6 +1051,7 @@ export async function fetchArticle(
       // 阶段2：canonical 提取失败后试页面声明的 AMP/移动版与同站 canonical
       const alternates = [
         ...extractAlternateUrls(resolved.html, finalUrl),
+        ...registeredAlternateUrls(finalUrl),
         ...(resolved.canonicalUrl && normalizeUrl(resolved.canonicalUrl) !== normalizeUrl(resolved.finalUrl)
           ? [resolved.canonicalUrl] : []),
       ].slice(0, 2);
@@ -1105,6 +1152,7 @@ export async function fetchArticle(
     images: content.images,
     source: expected?.source,
     fetchedAt: new Date().toISOString(),
+    fetchAttempts,
     ...(resolved.truncated ? { truncated: true } : {}),
   };
   // publishedAt 优先用页面提取的，缺失时不编造

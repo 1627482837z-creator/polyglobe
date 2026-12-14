@@ -33,14 +33,14 @@ function spec(label: string, run: SupplementSpec["run"], priority = 1): Suppleme
 beforeEach(() => resetSourceHealthForTest());
 
 describe("配置化直连源（第一阶段第一、二批 + 部分健康第一批）", () => {
-  test("配置校验通过：22 频道各 1-3 源，id 唯一、https、优先级不重复", () => {
+  test("配置校验通过：23 频道（P0.1 加 mx）各 1-3 源，id 唯一、https、优先级不重复", () => {
     expect(validateDirectRssConfig()).toEqual([]);
     expect(Object.keys(DIRECT_RSS_SOURCES).sort()).toEqual(
-      ["au", "br", "de", "eg", "es", "fr", "id", "in", "ir", "it", "jp", "kr", "kz", "nz", "pk", "pl", "ru", "sa", "th", "tr", "us", "vn"],
+      ["au", "br", "de", "eg", "es", "fr", "id", "in", "ir", "it", "jp", "kr", "kz", "mx", "nz", "pk", "pl", "ru", "sa", "th", "tr", "us", "vn"],
     );
     for (const [channelId, sources] of Object.entries(DIRECT_RSS_SOURCES))
       expect(sources).toHaveLength(
-        ["au", "us", "ru", "it", "ir"].includes(channelId) ? 3 : channelId === "fr" ? 1 : 2,
+        ["au", "us", "ru", "it", "ir", "mx"].includes(channelId) ? 3 : channelId === "fr" ? 1 : 2,
       );
   });
 
@@ -67,9 +67,9 @@ describe("配置化直连源（第一阶段第一、二批 + 部分健康第一�
   });
 
   test("未接频道无配置（部分健康第二批/严重不足留下一批，mn/za 不碰）", () => {
-    for (const id of ["mn", "za", "ua", "ng", "ke", "ca", "mx", "ar", "cl"])
+    for (const id of ["mn", "za", "ua", "ng", "ke", "ca", "ar", "cl"])
       expect(hasDirectRssConfig(id)).toBe(false);
-    for (const id of ["kr", "pk", "id", "au", "tr", "de", "pl", "us", "fr", "br", "in", "th", "vn", "nz", "es", "kz", "ru", "jp", "ir", "sa", "eg", "it"])
+    for (const id of ["kr", "pk", "id", "au", "tr", "de", "pl", "us", "fr", "br", "in", "th", "vn", "nz", "es", "kz", "ru", "jp", "ir", "sa", "eg", "it", "mx"])
       expect(hasDirectRssConfig(id)).toBe(true);
   });
 });
@@ -207,5 +207,13 @@ describe("RSS 日期兼容", () => {
     expect(items[0].publishedAt).toBe("2026-12-11T01:00:00.000Z");
     expect(items[1].publishedAt).toBeNull();
     expect(items[1].publishedAtKind).toBe("unknown");
+  });
+});
+
+describe("P0.1 墨西哥直连源", () => {
+  test("mx 三源：全文源优先、La Jornada 摘要层最后", () => {
+    expect(DIRECT_RSS_SOURCES.mx.map((x) => x.id)).toEqual(
+      ["el-financiero-rss", "sinembargo-rss", "la-jornada-rss"]);
+    expect(DIRECT_RSS_SOURCES.mx[2].url).toContain("jornada.com.mx/rss/edicion.xml");
   });
 });

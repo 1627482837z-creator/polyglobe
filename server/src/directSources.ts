@@ -207,6 +207,14 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     // 信息图条目正文 403，过滤后只留 details 正文条目
     { id: "almasryalyoum-rss", name: "المصري اليوم", url: "https://www.almasryalyoum.com/rss/rssfeeds", language: "ar", priority: 2, excludeUrlContains: ["/news/infographics/"] },
   ],
+  // P0.1（2026-12-14 实测）：El Financiero/SinEmbargo 官方 RSS 200 且
+  // 正文抽样可读；La Jornada 官方 edicion RSS 200 但只有摘要（原文 403），
+  // 摘要严格 summary-only 不冒充全文，排序最后。robots 通用规则均未禁止。
+  mx: [
+    { id: "el-financiero-rss", name: "El Financiero", url: "https://www.elfinanciero.com.mx/arc/outboundfeeds/rss/?outputType=xml", language: "es", priority: 1 },
+    { id: "sinembargo-rss", name: "SinEmbargo", url: "https://www.sinembargo.mx/feed", language: "es", priority: 2 },
+    { id: "la-jornada-rss", name: "La Jornada", url: "https://www.jornada.com.mx/rss/edicion.xml", language: "es", priority: 3 },
+  ],
   it: [
     { id: "rainews-rss", name: "RaiNews", url: "https://www.rainews.it/rss/tutti", language: "it", priority: 1 },
     { id: "repubblica-rss", name: "la Repubblica", url: "https://www.repubblica.it/rss/homepage/rss2.0.xml", language: "it", priority: 2 },
@@ -407,6 +415,7 @@ function toDirectItem(
   source: string,
   time: ClassifiedTime,
   urlSource: DirectSourceId,
+  summary?: { summary: string; summaryKind: "rss-description" | "rss-content" },
 ): DirectItem | null {
   const t = cleanTitle(title);
   if (t.length < 6 || !url.startsWith("http")) return null;
@@ -434,6 +443,9 @@ function toDirectItem(
     id: abs,
     readerStatus: "readable",
     articleReadable: true,
+    // P0.1：RSS 摘要随直连条目透传落 feed_bodies，全文失败时诚实降级
+    // summary-only；摘要存在不阻止后续全文抓取（fetchArticle 先抓全文）。
+    ...(summary ? { summary: summary.summary, summaryKind: summary.summaryKind } : {}),
   };
 }
 
@@ -534,7 +546,7 @@ async function fetchRssSource(
       publishedAtPrecision: it.publishedAtPrecision ?? "unknown",
       publishedAtDowngradeReason: it.publishedAtDowngradeReason ?? null,
       publishedAtEvidenceSource: it.publishedAtEvidenceSource ?? urlSource,
-    }, urlSource);
+    }, urlSource, it.summary ? { summary: it.summary, summaryKind: it.summaryKind ?? "rss-description" } : undefined);
     if (d) out.push(d);
     if (out.length >= limit) break;
   }

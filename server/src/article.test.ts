@@ -151,7 +151,7 @@ expect(cleanTextParagraphs([P1, P2, "相关阅读", "无关标题段落内容足
 test("解析器版本已递增", () => { expect(ARTICLE_PARSER_VERSION).toBeGreaterThanOrEqual(2); });
 });
 
-import { contentStatusForCategory, extractAlternateUrls } from "./article";
+import { contentStatusForCategory, extractAlternateUrls, registeredAlternateUrls } from "./article";
 describe("阶段2 AMP替代入口与状态映射", () => {
 test("只取页面声明的同站 amphtml，不猜URL", () => {
 const html = `<link rel="amphtml" href="https://www.example.com/a/amp"><link rel="alternate" media="handheld" href="/a/mobile"><link rel="amphtml" href="https://evil.com/a/amp">`;
@@ -182,4 +182,128 @@ e2(shouldRetryFetch("rate-limited",1,100)).toBe(false);
 e2(shouldRetryFetch("network",2,100)).toBe(false);
 e2(retryBackoffMs(1)).toBe(600);
 });
+});
+
+describe("P0.1 公开替代入口登记表", () => {
+  test("登记域名生成公开入口，未登记不猜", () => {
+    expect(registeredAlternateUrls("https://www.standardmedia.co.ke/article/1/x"))
+      .toEqual(["https://www.standardmedia.co.ke/article/1/x?output=1"]);
+    expect(registeredAlternateUrls("https://www.theguardian.com/world/2026/dec/14/x"))
+      .toEqual(["https://amp.theguardian.com/world/2026/dec/14/x"]);
+    // La Jornada/Reuters 实测替代仍 403 或 robots 禁止，不登记不硬撞
+    expect(registeredAlternateUrls("https://www.jornada.com.mx/noticia/2026/12/13/x")).toEqual([]);
+    expect(registeredAlternateUrls("https://www.reuters.com/world/x")).toEqual([]);
+    expect(registeredAlternateUrls("not-a-url")).toEqual([]);
+  });
+});
+
+import { fetchArticle } from "./article";
+import { db, runMigrations } from "./db";
+import { feedBodies } from "./schema";
+import { normalizeUrl } from "./rss";
+
+// P0.1 关键路径（部署前补证据）：mock fetch + 隔离库，验证
+// 403 后替代入口、未登记不尝试、标题不匹配拒绝、摘要标记与全文优先。
+describe("P0.1 关键路径：替代入口与摘要降级", () => {
+  runMigrations();
+  const TITLE = "Kenya hospital patients flee after ward incident report";
+  const FULL_HTML = `<html><head><title>${TITLE}</title></head><body><article>
+<p>Four patients fled from the hospital ward on Monday morning, officials confirmed, prompting a search by police and hospital security staff across the surrounding neighbourhood.</p>
+<p>The hospital management said an internal review had begun and that families of the patients had been notified, while county health officials promised a full statement later in the day.</p>
+</article></body></html>`;
+  const SUMMARY = "Officials confirmed four patients left the ward on Monday and a search is under way, with families notified and a review announced by hospital management.";
+
+  function mockFetch(handler: (url: string) => Response) {
+    const calls: string[] = [];
+    const real = globalThis.fetch;
+    process.env.RSS_PROXY_URL = ""; // 禁用代理探测，走直连 mock
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      calls.push(url);
+      return handler(url);
+    }) as typeof fetch;
+    return { calls, restore: () => { globalThis.fetch = real; } };
+  }
+  const html200 = (html: string) =>
+    new Response(html, { status: 200, headers: { "content-type": "text/html" } });
+
+  test("原文 403 后确实尝试已登记替代入口并取回全文", async () => {
+    const url = "https://www.standardmedia.co.ke/article/2001/p01-ward";
+    const m = mockFetch((u) =>
+      u.includes("output=1") ? html200(FULL_HTML) : new Response("blocked", { status: 403 }));
+    try {
+      const r = await fetchArticle(url, { title: TITLE, source: "The Standard" }, { force: true });
+      expect(m.calls).toEqual([url, `${url}?output=1`]);
+      expect(r.contentStatus).toBe("SUCCESS_FULL");
+      expect(r.summaryOnly).toBeUndefined();
+      expect(r.fetchAttempts).toContain("alternate:standardmedia.co.ke");
+      expect(r.paragraphs.join(" ")).toContain("Four patients fled");
+    } finally { m.restore(); }
+  });
+
+  test("未登记域名 403 绝不尝试任何替代模式", async () => {
+    const url = "https://www.jornada.com.mx/noticia/2026/12/14/p01-test";
+    const m = mockFetch(() => new Response("blocked", { status: 403 }));
+    try {
+      await expect(
+        fetchArticle(url, { title: "Titulo de prueba jornada", source: "La Jornada" }, { force: true }),
+      ).rejects.toThrow();
+      expect(m.calls).toEqual([url]);
+    } finally { m.restore(); }
+  });
+
+  test("替代入口标题不匹配时拒绝正文，不张冠李戴", async () => {
+    const url = "https://www.standardmedia.co.ke/article/2002/p01-other";
+    const wrong = FULL_HTML.replaceAll(TITLE, "Completely different story about football results");
+    const m = mockFetch((u) =>
+      u.includes("output=1") ? html200(wrong) : new Response("blocked", { status: 403 }));
+    try {
+      await expect(
+        fetchArticle(url, { title: TITLE, source: "The Standard" }, { force: true }),
+      ).rejects.toThrow();
+      expect(m.calls).toEqual([url, `${url}?output=1`]);
+    } finally { m.restore(); }
+  });
+
+  test("RSS 只有摘要且全文 403 时标记 summary-only，不冒充全文", async () => {
+    const url = "https://www.jornada.com.mx/noticia/2026/12/14/p01-summary";
+    const title = "Canciller pide cooperacion contra reclutamiento de mexicanos";
+    await db.insert(feedBodies).values({
+      urlKey: normalizeUrl(url), title, source: "La Jornada",
+      paragraphsJson: JSON.stringify([SUMMARY]), imagesJson: "[]",
+      fetchedAt: Date.now(), summaryKind: "rss-description",
+    }).onConflictDoUpdate({
+      target: feedBodies.urlKey,
+      set: { title, source: "La Jornada", paragraphsJson: JSON.stringify([SUMMARY]) },
+    });
+    const m = mockFetch(() => new Response("blocked", { status: 403 }));
+    try {
+      const r = await fetchArticle(url, { title, source: "La Jornada" }, { force: true });
+      expect(r.contentStatus).toBe("SUCCESS_SUMMARY");
+      expect(r.summaryOnly).toBe(true);
+      expect(r.summaryKind).toBe("rss-description");
+      expect(r.paragraphs).toEqual([SUMMARY]);
+      expect(r.fullTextFailure).toBeTruthy();
+    } finally { m.restore(); }
+  });
+
+  test("已有摘要时仍优先尝试真实全文，成功不降级摘要", async () => {
+    const url = "https://www.standardmedia.co.ke/article/2003/p01-full-first";
+    await db.insert(feedBodies).values({
+      urlKey: normalizeUrl(url), title: TITLE, source: "The Standard",
+      paragraphsJson: JSON.stringify([SUMMARY]), imagesJson: "[]",
+      fetchedAt: Date.now(), summaryKind: "rss-description",
+    }).onConflictDoUpdate({
+      target: feedBodies.urlKey,
+      set: { title: TITLE, source: "The Standard", paragraphsJson: JSON.stringify([SUMMARY]) },
+    });
+    const m = mockFetch(() => html200(FULL_HTML));
+    try {
+      const r = await fetchArticle(url, { title: TITLE, source: "The Standard" }, { force: true });
+      expect(m.calls).toEqual([url]); // 先抓原文，未因摘要跳过
+      expect(r.contentStatus).toBe("SUCCESS_FULL");
+      expect(r.summaryOnly).toBeUndefined();
+      expect(r.paragraphs.join(" ")).not.toContain(SUMMARY);
+    } finally { m.restore(); }
+  });
 });
