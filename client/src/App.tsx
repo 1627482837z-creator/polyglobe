@@ -164,6 +164,30 @@ function failureLabel(code: string): string {
   return map[code] ?? code;
 }
 
+
+/** 阶段3.4：五态徽章唯一渲染（详情卡/全球头条流/阅读弹窗共用），
+ * 口径与计数同源 getReaderState；待验证拆已解析/直连，失败写原因，
+ * 摘要永不冒充全文。 */
+function ReaderStateBadge({ item }: { item: NewsItem }) {
+  const st = getReaderState(item);
+  if (st === "verified-failed")
+    return (
+      <span className="badge-failed">
+        {item.articleFailureLabel ?? "抓取失败"}
+        {item.articleHttpStatus ? ` ${item.articleHttpStatus}` : ""}
+      </span>
+    );
+  if (st === "verified-full") return <span className="badge-readable">已验证全文</span>;
+  if (st === "summary-only") return <span className="badge-external">仅摘要</span>;
+  if (st === "unverified")
+    return (
+      <span className="badge-readable">
+        {item.urlStatus === "direct" ? "直连" : "已解析"}
+      </span>
+    );
+  return <span className="badge-external">外链</span>;
+}
+
 export default function App() {
   const queryClient = useQueryClient();
   const [theme, setTheme] = useState<"dark" | "light">(loadTheme);
@@ -584,7 +608,7 @@ export default function App() {
   const [detailSort, setDetailSort] = useState<"readable" | "rank">("readable");
   // 详情卡排序（紧急修复）：已解析/直连文章默认排在前面——Google News 条目占
   // 绝大多数且读不了正文，按原 rank 排用户点到的前 10 条全是失败态；
-  // 已解析优先让拿到真实地址的文章先被看到（正文能否抓到取决于原站，未验证不承诺可读），rank 顺序可用切换恢复。
+  // 已验证优先（已验证全文→待验证→其余）让能读的文章先被看到（正文能否抓到取决于原站，未验证不承诺可读），rank 顺序可用切换恢复。
   const detailItems = useMemo(() => {
     const items = renderDetailChannel?.items ?? [];
     if (detailSort === "rank") return [...items].sort((a, b) => a.rank - b.rank);
@@ -1418,7 +1442,8 @@ export default function App() {
                   <span className="stream-body">
                     <span className="stream-title">{renderTitle(it)}</span>
                     <span className="stream-meta">
-                      {it.source} · {fmtItemTime(it)}
+                      {it.source} · {fmtItemTime(it)}{" "}
+                      <ReaderStateBadge item={it} />
                     </span>
                   </span>
                 </button>
@@ -1517,7 +1542,7 @@ export default function App() {
             <div className="detail-head">
               <div>
                 <h2>
-                  {renderDetailChannel.name} 头条 <span className="detail-sub">TOP 10</span>
+                  {renderDetailChannel.name} 头条 <span className="detail-sub">共 {renderDetailChannel.items.length} 篇</span>
                   {renderDetailChannel.source === "gdelt" && (
                     <span className="detail-sub"> · 备用源 · GDELT</span>
                   )}
@@ -1538,8 +1563,9 @@ export default function App() {
                     className={`chip ${detailSort === "readable" ? "active" : ""}`}
                     onClick={() => setDetailSort("readable")}
                     aria-pressed={detailSort === "readable"}
+                    title="已验证全文在前，其次待验证（已解析/直连），其余在后"
                   >
-                    已解析优先
+                    已验证优先
                   </button>
                   <button
                     type="button"
@@ -1581,27 +1607,7 @@ export default function App() {
                     {detailNewUrls.has(normalizeUrl(it.url)) && (
                       <span className="badge-item-new">新</span>
                     )}
-                    {(() => {
-                      const st = getReaderState(it);
-                      if (st === "verified-failed")
-                        return (
-                          <span className="badge-failed">
-                            {it.articleFailureLabel ?? "抓取失败"}
-                            {it.articleHttpStatus ? ` ${it.articleHttpStatus}` : ""}
-                          </span>
-                        );
-                      if (st === "verified-full")
-                        return <span className="badge-readable">已验证全文</span>;
-                      if (st === "summary-only")
-                        return <span className="badge-external">仅摘要</span>;
-                      if (st === "unverified")
-                        return (
-                          <span className="badge-readable">
-                            {it.urlStatus === "direct" ? "直连" : "已解析"}
-                          </span>
-                        );
-                      return <span className="badge-external">外链</span>;
-                    })()}
+                    <ReaderStateBadge item={it} />
                     <span className="detail-title">{renderTitle(it)}</span>
                     <span className="detail-source">
                       {it.source} · {fmtItemTime(it)}
@@ -1668,7 +1674,18 @@ export default function App() {
                   )}
                 </h2>
                 <div className="detail-meta">
-                  {renderReader.item.source} · {fmtItemTime(renderReader.item)}
+                  {renderReader.item.source} · {fmtItemTime(renderReader.item)}{" "}
+                  {renderReader.status === "ready" && renderReader.article ? (
+                    renderReader.article.summaryOnly ? (
+                      <span className="badge-external">仅摘要</span>
+                    ) : (
+                      <span className="badge-readable">已验证全文</span>
+                    )
+                  ) : renderReader.status === "error" ? (
+                    <span className="badge-failed">已验证失败</span>
+                  ) : (
+                    <ReaderStateBadge item={renderReader.item} />
+                  )}
                   {renderReader.article?.publishedAt
                     ? ` · 原文发表于 ${fmtTime(renderReader.article.publishedAt)}`
                     : ""}

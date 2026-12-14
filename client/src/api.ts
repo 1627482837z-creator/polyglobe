@@ -57,7 +57,7 @@ export type Channel = {
   lang: string;
   fetchedAt: string;
   hasNew: boolean;
-  /** 未读新内容键（归一化 URL），按当前 Top 10 顺序排列。 */
+  /** 未读新内容键（归一化 URL），按当前列表顺序排列。 */
   newUrls: string[];
   /** 未读新内容条数。 */
   newCount: number;
