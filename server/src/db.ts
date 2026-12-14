@@ -14,6 +14,8 @@ sqlite.exec("PRAGMA journal_mode = WAL;");
 sqlite.exec("PRAGMA foreign_keys = ON;");
 
 export const db = drizzle(sqlite, { schema });
+/** 原生 sqlite 句柄：解释层落库等加法表写入用（2.1b）。 */
+export const sqliteDb = sqlite;
 
 /**
  * 按顺序执行 drizzle/*.sql 迁移（幂等：用 __drizzle_migrations 记录已应用的迁移）。

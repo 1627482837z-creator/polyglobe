@@ -3,9 +3,10 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { ArticleError, contentStatusForCategory, fetchArticle } from "./article";
 import { CHANNELS, CHANNEL_MAP } from "./channels";
-import { db } from "./db";
+import { db, sqliteDb } from "./db";
 import { getHotTopics, recordView } from "./hot";
 import { explainEnabled, judgeEligibility, selectFocusEvents } from "./explain";
+import { generateExplanation, saveExplanation } from "./explainGenerate";
 import { resolveArticleUrl } from "./resolveUrl";
 import { getGlobeData, loadSeedSnapshot, markChannelRead, refreshNews, hasAnySnapshot } from "./news";
 import { describeProxy, resolveProxyConfig } from "./rss";
@@ -244,7 +245,8 @@ const server = Bun.serve({
       // 阶段2.1a 解释资格判定（无 LLM）：开关 EXPLAIN_ENABLED 默认关，
       // 关时只回 enabled:false，新闻主链与阶段1一致；开时对重点事件
       // （热点前8+全球前5，先 eventId 去重）逐个判定资格与冲突预标记，
-      // 不合格明示信息不足，绝不生成。2.1b 生成未授权。
+      // 不合格明示信息不足，绝不生成。2.1b：合格事件走逐句生成+校验门；
+      // 无 LLM key（老大决定先不配）时零生成，explanation 恒 null。
       if (pathname === "/api/explain-focus" && req.method === "GET") {
         if (!explainEnabled()) return json({ enabled: false, events: [] });
         const globe = await getGlobeData();
@@ -257,12 +259,18 @@ const server = Bun.serve({
           .filter((i): i is NonNullable<typeof i> => Boolean(i));
         const globalItems = globe.channels.find((c) => c.id === "global")?.items ?? [];
         const focus = selectFocusEvents(hotItems, globalItems);
-        const events = focus.map((f) => {
+        const events = [];
+        for (const f of focus) {
           const members = f.eventId
             ? allItems.filter((i) => i.eventId === f.eventId)
             : f.items;
           const e = judgeEligibility(members);
-          return {
+          // 2.1b 生成：资格门前置，insufficient 零调用；无 key 零生成。
+          const gen = await generateExplanation(f.eventId ?? members[0]?.url ?? "unknown", e);
+          if (gen.status === "ok" || gen.status === "rejected-all") {
+            try { saveExplanation(sqliteDb, f.eventId ?? members[0]?.url ?? "unknown", e, gen); } catch { /* 落库失败不阻塞下发 */ }
+          }
+          events.push({
             eventId: f.eventId,
             from: f.from,
             title: members[0]?.title ?? "",
@@ -272,8 +280,10 @@ const server = Bun.serve({
             independentSources: e.independentSources,
             memberCount: members.length,
             conflicts: e.conflicts,
-          };
-        });
+            explanation: gen.explanation,
+            explainStatus: gen.status,
+          });
+        }
         return json({ enabled: true, events, generatedAt: new Date().toISOString() });
       }
       // 浏览上报（热点发现 B 路）：点开单篇新闻时记一次。
