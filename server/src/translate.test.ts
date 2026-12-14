@@ -6,8 +6,9 @@
  *
  * 例外（2026-12-11 正文走标题链）：translateArticle 的链路 fallback
  * 用桩 fetch 测，不走真实外网——桩只认 translate.googleapis.com
- * 和 api.mymemory.translated.net 两个域名，其余一律抛错；跑测试须
- * 显式设隔离库 DATABASE_PATH，绝不碰 data/app.db。
+ * 和 api.mymemory.translated.net 两个域名，其余一律抛错；隔离库由
+ * test-preload 自动指向临时目录（bunfig.toml / test 脚本），
+ * 绝不碰 data/app.db，无须手动设 DATABASE_PATH。
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { db, runMigrations } from "./db";
