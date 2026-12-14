@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { decodeLandMask, isLandCell, LAND_MASK_W, LAND_MASK_H } from "./landMask";
+import { clusterThresholds, collisionPadding, fitDistance, labelVisibility } from "./labelVisibility";
 
 export type GlobeChannel = {
   id: string;
@@ -69,16 +70,15 @@ const ZOOM_SNAP = 0.002;
 //   High：DPR ladder 首档（min(DPR,2)）、弧线、星空 900 点、全部标签、玻璃 live 每帧；
 //   Balanced：DPR 1.5、弧线保留、星空 900 点、标签全量（碰撞淡出保持）、玻璃 live
 //     （引擎无“隔帧重绘”参数，Balanced 的玻璃与 High 同为 live，见 §3.8 注）；
-//   Low：DPR 1、弧线隐藏、星空降为 300 点、标签只显示选中与 NEW、玻璃 live 降为
+//   Low：DPR 1、弧线隐藏、星空降为 300 点、标签不裁剪（手机端标签专项：33 个精灵开销可忽略，裁剪只会让国家名成片消失）、玻璃 live 降为
 //     非 live（120ms 节奏——引擎只有布尔 live，没有“暂停”参数，见 applyTier 注）。
 // 判定：最近 60 帧平均帧率 fps60（见 perf 块注释）；阈值是初值，未经真机验证，
 // 待真机基线再定。帧率目标（60Hz→60、90Hz→90、120Hz→120、144Hz→144）是任务书
 // 目标值；档位阈值是绝对 FPS，未按屏幕刷新率缩放——120Hz 屏上 55 FPS 仍算 High
 // 档，不代表达成 120 FPS 目标；刷新率自适应缩放留待真机基线后评估。
 // 降级顺序说明：档位内容严格按审计 §5.4 的表（Balanced 先降 DPR、弧线/星空/标签
-// 保留；Low 再降弧线/星空/标签 + DPR 到 1）。“先降非核心视觉、再降 DPR、最后动
-// 标签”的原则体现在：标记与点选逻辑永不降级；标签是最后才动的视觉项（只在 Low
-// 档做渲染层过滤）；DPR 在 Balanced 档先降是因为它是单项收益最大、可逆成本
+// 保留；Low 再降弧线/星空 + DPR 到 1，标签不裁剪）。“先降非核心视觉、再降 DPR”
+// 的原则体现在：标记、标签与点选逻辑永不降级；DPR 在 Balanced 档先降是因为它是单项收益最大、可逆成本
 // 最低的杠杆，且审计表明确写在 Balanced 行。
 export type QualityTier = "high" | "balanced" | "low";
 const TIER_FPS_HIGH = 55; // ≥55 FPS → High 档位区间
@@ -87,12 +87,8 @@ const TIER_DOWN_STREAK = 3; // 降档：连续 3 秒处在更低档位区间（�
 const TIER_UP_STREAK = 10; // 升档：连续 10 秒处在更高档位区间（升档比降档慢，防反复横跳）
 const LOW_STAR_COUNT = 300; // Low 档星空点数（暗星层 setDrawRange 截到 300，亮星层隐藏）
 
-// 窄屏时拉远相机，保证球面圆盘在宽度上放得下：
-// 可见宽度 = 2·tan(21°)·z·aspect ≥ 4.3（圆盘直径 4 + 余量），宽屏时保持 6 不变
-function fitDistance(aspect: number): number {
-  if (aspect >= 1) return 6;
-  return Math.max(6, Math.min(MAX_DIST, 5.6 / aspect));
-}
+// 窄屏 fit 距离与标签可见性纯逻辑见 labelVisibility.ts（手机端标签专项：
+// 聚合阈值随 fit 缩放、球边误杀修复、碰撞间距随屏宽收紧）。
 
 // 缩放下限（2.0 第四阶段，I2）：窄屏时是 fitDistance（保证圆盘宽度放得下），
 // 宽屏时初始距离 6 不是下限，允许拉近到 MIN_DIST 3.4（旧行为，
@@ -536,7 +532,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     lastLabelKey: {
       rotX: number; rotY: number; camZ: number; sel: string | null;
       ver: number; labVis: boolean; issVis: boolean; w: number; h: number;
-      /** 2.0 第五阶段：档位进快照——Low 档的标签裁剪是渲染层过滤，
+      /** 2.0 第五阶段：档位进快照——档位进快照保留（历史兼容），
           档位变了必须重算一次（applyTier 也会把 lastLabelKey 置 null，
           此处是双保险；缓存 key 本身不含档位，点选逻辑也不含档位）。 */
       tier: QualityTier;
@@ -1426,8 +1422,10 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
 
     // ---- 动画循环 ----
     const timer = new THREE.Timer();
-    // 标签去拥挤：每帧按朝向、球边距离、屏幕碰撞三重淡出。
-    // 朝向越正越清晰；锚点越靠近圆盘边缘越淡；与已保留标签重叠的变淡（选中除外）。
+    // 标签去拥挤：每帧按朝向、画布边界、屏幕碰撞三重淡出（纯逻辑见
+    // labelVisibility.ts）。朝向负责只正面显示，画布边距负责不裁切名称，
+    // 与已保留标签重叠的变淡（选中除外）。旧球边淡出以圆盘半径为基准，
+    // 会误杀锚点在 1.12R、投影已超圆盘半径的正面标签，手机端尤甚。
     const updateLabelFacing = () => {
       // 脏检查（2.0 第二阶段）：先读一次 rect（浏览器有缓存、无 DOM 写时不强制同步布局），
       // 与旋转角/相机距离/选中态/标签集版本/两组可见性/画布尺寸组成输入快照；
@@ -1457,14 +1455,10 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       st.lastLabelKey = key;
       const pxPerUnit =
         rect.height / 2 / (Math.tan(THREE.MathUtils.degToRad(21)) * st.camera.position.z);
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      const discR = RADIUS * pxPerUnit;
       type Entry = {
         s: THREE.Sprite;
         channelId?: string;
-        /** 2.0 第五阶段：Low 档标签裁剪用（只显示选中与 NEW）；
-            ISS 条目没有 channelId/hasNew，不参与裁剪。 */
+        /** hasNew 保留在 userData 供签名/未来优先级用；Low 档不再裁剪标签。 */
         hasNew?: boolean;
         facing: number;
         sx: number;
@@ -1506,36 +1500,29 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         return bSel - aSel || b.facing - a.facing;
       });
       const kept: { x: number; y: number; w: number; h: number }[] = [];
+      const pad = collisionPadding(rect.width);
       for (const e of entries) {
-        // 朝向：0.1 以下不可见，0.7 以上全清晰
-        const t = THREE.MathUtils.clamp((e.facing - 0.1) / 0.6, 0, 1);
-        const smooth = t * t * (3 - 2 * t);
-        // 球边：锚点距圆盘边缘 70px 内渐淡，到边缘完全消失（避免标签半截在球边外）
-        const distC = Math.hypot(e.sx - cx, e.sy - cy);
-        const edge = THREE.MathUtils.clamp((discR - distC) / 70, 0, 1);
-        const edgeE = edge * edge * (3 - 2 * edge);
-        let opacity = smooth * edgeE;
-        // 碰撞：与已保留标签的屏幕矩形重叠则大幅变淡（选中除外）
         const w = e.baseW * pxPerUnit;
         const h = e.baseH * pxPerUnit;
         const isSel = e.channelId !== undefined && e.channelId === selectedId;
-        // 2.0 第五阶段：Low 档标签裁剪——只显示选中与 NEW，其余国家标签隐藏。
-        // 这是渲染层过滤：不改标签缓存 key（key 不含档位）、不改点选逻辑
-        // （pickChannelAt 不看标签可见性，藏起来的国家标记仍可点）；
-        // ISS 条目没有 channelId，不参与裁剪；隐藏的标签不占碰撞保留位。
-        // 档位恢复时脏检查（key 含 tier）会重算一次，标签重新出现。
-        if (st.quality.tier === "low" && e.channelId !== undefined && !isSel && !e.hasNew) {
-          (e.s.material as THREE.SpriteMaterial).opacity = 0;
-          e.s.visible = false;
-          continue;
-        }
         const collides = kept.some(
-          (k) => Math.abs(e.sx - k.x) < (w + k.w) / 2 + 12 && Math.abs(e.sy - k.y) < (h + k.h) / 2 + 8,
+          (k) => Math.abs(e.sx - k.x) < (w + k.w) / 2 + pad.x && Math.abs(e.sy - k.y) < (h + k.h) / 2 + pad.y,
         );
-        if (collides && !isSel) opacity *= 0.08;
-        else kept.push({ x: e.sx, y: e.sy, w, h });
+        if (!collides || isSel) kept.push({ x: e.sx, y: e.sy, w, h });
+        const marginPx = Math.min(
+          e.sx - w / 2 - rect.left,
+          rect.right - (e.sx + w / 2),
+          e.sy - h / 2 - rect.top,
+          rect.bottom - (e.sy + h / 2),
+        );
+        const { opacity, visible } = labelVisibility({
+          facing: e.facing,
+          marginPx,
+          collides,
+          isSelected: isSel,
+        });
         (e.s.material as THREE.SpriteMaterial).opacity = opacity;
-        e.s.visible = opacity > 0.02;
+        e.s.visible = visible;
         const k = 0.72 + 0.28 * Math.min(1, opacity);
         e.s.scale.set(e.baseW * k, e.baseH * k, 1);
       }
@@ -1625,10 +1612,12 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
         }
       }
       lodUpdate(now); // 阶段3 LOD：节流检查，运动中不加载
-      // 欧洲聚合迟滞：拉远聚合、拉近展开
+      // 欧洲聚合迟滞：拉远聚合、拉近展开。阈值随窄屏 fit 距离缩放，
+      // 否则手机端初始距离（约 10）恒超写死的 7.8，聚合恒开无法展开。
       {
         const z = st.camera.position.z;
-        const want = clusterRef.current ? z > 7.2 : z > 7.8;
+        const th = clusterThresholds(mount.clientWidth / Math.max(1, mount.clientHeight));
+        const want = clusterRef.current ? z > th.off : z > th.on;
         if (want !== clusterRef.current) {
           clusterRef.current = want;
           setClusterMode(want);
@@ -1753,9 +1742,8 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
     //     恢复时只改回可见性，几何体/材质原样复用。
     //   星空：Low 档暗星层 setDrawRange(0, 300)（无重建）、亮星层隐藏；
     //     恢复时 drawRange 回满格（860）、亮星层重新显示。
-    //   标签：Low 档只显示选中与 NEW——渲染层过滤在 updateLabelFacing 里，
-    //     这里只让脏检查失效（lastLabelKey 置 null，key 本身也含 tier），
-    //     不改标签缓存 key、不改点选逻辑。
+    //   标签：Low 档不裁剪（手机端标签专项）——33 个精灵开销可忽略，
+    //     裁剪只会让国家名成片消失；这里只让脏检查失效重算一次。
     //   玻璃 live：引擎只暴露布尔 live，没有“暂停”/“隔帧”参数（见第二阶段
     //     报告 §3.8 与 glass-layer.tsx：live 每帧约 12ms 读一次，非 live 至多
     //     每 120ms 读一次）。所以本阶段能做到的 ladder 只有两档：
@@ -1792,7 +1780,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       dimGeo.setDrawRange(0, tier === "low" ? Math.min(LOW_STAR_COUNT, totalStars) : totalStars);
       st.brightStars.visible = tier !== "low";
       st.cloud.visible = tier !== "low" && mount.clientWidth >= 640;
-      st.lastLabelKey = null; // 档位变了，标签必须重算一次（Low 裁剪 / 恢复）
+      st.lastLabelKey = null; // 档位变了，标签必须重算一次
       st.dirty = true; // 档位切换后立即渲染一帧，降级效果不拖到下一轮
       propsRef.current.onQualityTier?.(tier);
     };
@@ -2041,8 +2029,7 @@ export default function Globe({ channels, selectedId, focus, layers, iss, rotati
       const baseW = labelH * aspect;
       const baseH = labelH;
       label.scale.set(baseW, baseH, 1);
-      // 逐帧朝向淡出用的数据（2.0 第五阶段：hasNew 供 Low 档标签裁剪用，
-      // 只显示选中与 NEW；不进纹理缓存 key，缓存 key 仍是 id|name|选中态）。
+      // 逐帧朝向淡出用的数据（2.0 第五阶段：hasNew 供签名用；不进纹理缓存 key，缓存 key 仍是 id|name|选中态）。
       label.userData = { channelId: ch.id, hasNew: ch.hasNew, lat: ch.lat, lon: ch.lon, baseW, baseH };
       st.labelGroup.add(label);
     }
