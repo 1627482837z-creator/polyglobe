@@ -6,6 +6,8 @@ import { emptyMask, loadMask, solarShading } from "./earthLayers";
 import nightUrl from "./viirs-2016.webp?url";
 import cloudsUrl from "./clouds-2002.webp?url";
 import blueMarbleUrl from "./bmng-july-2004-2k.webp?url";
+import compactSurfaceUrl from "./bmng-july-2004-1k.webp?url";
+import compactCloudsUrl from "./clouds-2002-768.webp?url";
 import { decodeLandMask, isLandCell, LAND_MASK_W, LAND_MASK_H } from "./landMask";
 import { clusterThresholds, collisionPadding, fitDistance, labelVisibility } from "./labelVisibility";
 
@@ -368,7 +370,7 @@ function drawGraticule(ctx: CanvasRenderingContext2D, W: number, H: number) {
   ctx.stroke();
 }
 
-// Local A/B only. Blue Marble: Next Generation, July 2004, NASA Earth Observatory.
+// Blue Marble: Next Generation, July 2004, NASA Earth Observatory.
 // Tag only the loaded color image. The procedural fallback retains its original encoding.
 function tryBlueMarble(map: THREE.CanvasTexture, wake: () => void) {
   const image = new Image();
@@ -386,7 +388,7 @@ function tryBlueMarble(map: THREE.CanvasTexture, wake: () => void) {
     map.needsUpdate = true;
     wake();
   };
-  image.src = blueMarbleUrl;
+  image.src = canvas.width === 1024 ? compactSurfaceUrl : blueMarbleUrl;
   return () => { image.onload = null; };
 }
 
@@ -666,7 +668,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     group.add(halo);
 
     // 云层：独立球面低透明缓慢漂移，只做氛围不挡标记（depthWrite 关）；
-    // 窄屏/低档隐藏保帧率（applyTier 与初始化宽度共同决定）。
+    // 窄屏使用半分辨率云图，低档或指针按下时隐藏。
     const cloud = new THREE.Mesh(
       new THREE.SphereGeometry(RADIUS * 1.005, 72, 48),
       new THREE.MeshLambertMaterial({
@@ -690,7 +692,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         `);
     };
     cloud.renderOrder = -2;
-    cloud.visible=!mobile;
+    cloud.visible = false;
+    let cloudReady = false;
     group.add(cloud);
     const textureMs=performance.now()-texStart;
     const heat=heatPoints();
@@ -1559,7 +1562,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         }
 
         if(st.brightStarMat) st.brightStarMat.opacity=.55;
-        cloud.visible=!mobile && !st.pointers.size && st.quality.tier!=="low";
+        cloud.visible = cloudReady && !st.pointers.size && st.quality.tier !== "low";
         if(cloud.visible && !st.reducedMotion) cloud.material.map!.offset.x=now*.0000006;
         daylight.value=+p.layers.daylight;
         if(daylight.value && Date.now()-lastSun>=60000){sunUniform.value.copy(sunLocal());lastSun=Date.now();}
@@ -1669,7 +1672,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       const totalStars = (dimGeo.getAttribute("position") as THREE.BufferAttribute).count;
       dimGeo.setDrawRange(0, tier === "low" ? Math.min(LOW_STAR_COUNT, totalStars) : totalStars);
       st.brightStars.visible = tier !== "low";
-      st.cloud.visible = tier !== "low" && mount.clientWidth >= 640;
+      st.cloud.visible = cloudReady && !st.pointers.size && tier !== "low";
       st.lastLabelKey = null; // 档位变了，标签必须重算一次
       st.dirty = true; // 档位切换后立即渲染一帧，降级效果不拖到下一轮
       propsRef.current.onQualityTier?.(tier);
@@ -1753,14 +1756,15 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       nightUniform.value = mask;
       invalidate.current();
     });
-    const cancelCloud = mobile ? undefined : loadMask(cloudsUrl, 1536, mask => {
+    const cancelCloud = loadMask(mobile ? compactCloudsUrl : cloudsUrl, mobile ? 768 : 1536, mask => {
       cloud.material.map?.dispose();
       cloud.material.map = mask;
+      cloudReady = true;
       invalidate.current();
     });
-    const cancelMap = !mobile && globeMat.map instanceof THREE.CanvasTexture
+    const cancelMap = globeMat.map instanceof THREE.CanvasTexture
       ? tryBlueMarble(globeMat.map, () => {
-          // Local light trial only after the sRGB map replaces the procedural fallback.
+          // Only raise ambient light after the sRGB image replaces the fallback.
           ambient.intensity = 3.6;
           invalidate.current();
         })
