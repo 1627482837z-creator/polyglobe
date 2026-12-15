@@ -1,9 +1,9 @@
 /**
- * Experimental, network-free single-layer approximation.
- * See docs/E1-SOLAR-ATMOSPHERE.md. Default remains legacy until visual acceptance.
+ * Network-free, approximate thin atmosphere.
+ * See docs/E1-SOLAR-ATMOSPHERE.md; ?atmosphere=legacy is the reference.
  */
 export function atmosphereMode(query: string): "legacy" | "thin" {
-  return new URLSearchParams(query).get("atmosphere") === "thin" ? "thin" : "legacy";
+  return new URLSearchParams(query).get("atmosphere") === "legacy" ? "legacy" : "thin";
 }
 
 export const atmosphereShellRatio = 1.023;
