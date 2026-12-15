@@ -13,7 +13,20 @@ export function normalizeReaderText(text: string): string {
 }
 
 export function stripTemplateMarkers(text: string): string {
-  return text.replace(/(?:<|&(?:amp;)?lt;)!--\s*\/?\s*(?:comp|for|it|if)\s*--(?:>|&(?:amp;)?gt;)/gi, "");
+  // Match only known framework delimiters. Never decode the surrounding text.
+  return text.replace(/(?:<|&(?:amp;){0,3}(?:lt|#0*60|#x0*3c);)!--(?:\s*(?:\/\s*)?(?:comp|for|it|if)|\s*HTML_TAG_(?:START|END))?\s*--(?:>|&(?:amp;){0,3}(?:gt|#0*62|#x0*3e);)/gi, "");
+}
+
+function cleanYahooLead(lead: string, url: string): string {
+  if (!/^https?:\/\/finance\.yahoo\.com\//i.test(url)) return lead;
+  // Only remove a flattened header when the headline matches the article slug
+  // and author, timestamp and reading time are all present.
+  const header = /^(.{12,220}?)\s+·\s+[^·]{1,90}?\s+(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\w*,?\s+.{1,100}?\b20\d\d\b.{0,50}?\s+\d{1,3}\s+min read\s+/iu.exec(lead);
+  if (!header) return lead;
+  const prefix = header[1].toLowerCase().replace(/[^a-z0-9]+/g, "-");
+  const slug = url.split(/[?#]/)[0].split("/").pop()!.replace(/-\d+\.html$/, "");
+  return slug.length >= 15 && prefix.startsWith(slug + "-") && lead.length > header[0].length
+    ? lead.slice(header[0].length) : lead;
 }
 
 export function isMasryArticle(url: string): boolean {
@@ -39,6 +52,7 @@ export function cleanReaderParagraphs(input: string[], url: string): string[] {
     if (rest.trim() && !numberedList && !rest.includes("(تفاصيل)") && !rest.includes("..")) return p;
     return p.slice(0, marker.index + marker[0].indexOf("أخبار")).trimEnd();
   }).filter(p => p.trim().length > 0);
+  if (paragraphs.length) paragraphs[0] = cleanYahooLead(paragraphs[0], url);
   // Some cached leads end partway through the next paragraph. Only remove
   // a verbatim duplicate after a sentence boundary; keep the complete paragraph.
   if (masry && paragraphs.length > 1 && paragraphs[0].endsWith("…")) {

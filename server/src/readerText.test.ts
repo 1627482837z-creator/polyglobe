@@ -1,4 +1,20 @@
 import { expect, test } from "bun:test";
+
+test("Yahoo delimiters, encoded versions and empty placeholders preserve prose", () => {
+  const raw = ["<!-- HTML_TAG_START -->正文<!-- HTML_TAG_END -->", "&amp;lt;!-- HTML_TAG_START --&amp;gt;中文&#60;!-- HTML_TAG_END --&#62;", "<!-- -->", "a <!-- note --> b"];
+  const clean = cleanReaderParagraphs(raw, "https://example.org/");
+  expect(clean).toEqual(["正文", "中文", "a <!-- note --> b"]);
+  expect(cleanReaderParagraphs(clean, "")).toEqual(clean);
+});
+
+test("Yahoo flattened byline requires a matching slug and complete metadata", () => {
+  const url = "https://finance.yahoo.com/markets/article/markets-open-on-monday-123456.html";
+  const lead = "Markets open on Monday Jane Doe · Reporter Mon, December 14, 2026 at 1:28 PM EST 3 min read Stocks rose.";
+  expect(cleanReaderParagraphs([lead], url)).toEqual(["Stocks rose."]);
+  for (const other of [url.replace("yahoo", "example"), url.replace("markets-open", "markets-close")])
+    expect(cleanReaderParagraphs([lead], other)).toEqual([lead]);
+  expect(cleanReaderParagraphs(["3 min read Stocks rose."], url)).toEqual(["3 min read Stocks rose."]);
+});
 import { cleanReaderParagraphs, normalizeReaderText } from "./readerText";
 import { fetchArticle, translateArticle } from "../../client/src/api";
 import { cleanTextParagraphs } from "./article";

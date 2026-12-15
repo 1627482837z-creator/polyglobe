@@ -675,9 +675,10 @@ describe("垃圾译文不缓存、毒缓存自愈（2026-12-11）", () => {
     const url = uniqUrl();
     await db.insert(articleTranslations).values({
       articleKey: articleContentKey(url, [faPara], "fa"), lang: "zh-Hans",
-      translatedJson: JSON.stringify(["<!--comp-->" + goodText]), createdAt: Date.now(),
+      translatedJson: JSON.stringify(["&lt;!-- HTML_TAG_START --&gt;" + goodText]), createdAt: Date.now(),
     });
-    stubTexts(goodText, goodText);
+    const marked = "<!-- HTML_TAG_START -->" + goodText + "<!-- HTML_TAG_END -->";
+    stubTexts(marked, marked);
     const result = await translateArticle(url, ["<!--it-->" + faPara, "<!--/it-->"], "zh-Hans", "fa");
     expect(result.ok).toBe(true);
     expect(result.fromCache).toBe(false);
