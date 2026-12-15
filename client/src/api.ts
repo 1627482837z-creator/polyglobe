@@ -1,4 +1,5 @@
 import type { EventExplanation } from "./explanation";
+import { normalizeReaderText } from "./readerText";
 
 export type ReaderState =
   | "verified-full"
@@ -381,7 +382,8 @@ export async function fetchArticle(
     ).cachedFailure;
     throw err;
   }
-  return data as Article;
+  const article = data as Article;
+  return { ...article, paragraphs: article.paragraphs.map(normalizeReaderText) };
 }
 
 /**

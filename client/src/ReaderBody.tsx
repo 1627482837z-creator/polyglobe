@@ -63,13 +63,13 @@ function renderNode(node: Node, key: string): ReactNode {
 }
 
 function renderParagraph(p: string, i: number): ReactNode {
-  if (!/<\/?[a-zA-Z][^>]*>|&lt;\/?[a-zA-Z]/.test(p)) return <p key={i}>{p}</p>;
+  if (!/<\/?[a-zA-Z][^>]*>|&lt;\/?[a-zA-Z]/.test(p)) return <p dir="auto" key={i}>{p}</p>;
   const html = /&lt;\/?[a-zA-Z]/.test(p) && !/<\/?[a-zA-Z][^>]*>/.test(p)
     ? p.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&")
     : p;
   const doc = new DOMParser().parseFromString(html, "text/html");
   const nodes = Array.from(doc.body.childNodes).map((c, j) => renderNode(c, `${i}-${j}`));
-  return <p key={i}>{nodes}</p>;
+  return <p dir="auto" key={i}>{nodes}</p>;
 }
 
 export function ReaderBody({ paragraphs }: { paragraphs: string[] }) {
