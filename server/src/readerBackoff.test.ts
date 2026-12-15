@@ -40,7 +40,7 @@ for (const status of [429, 503]) {
       globalThis.fetch = (async () => {
         calls++;
         return new Response("", { status, headers: { "Retry-After": "10800" } });
-      }) as typeof fetch;
+      }) as unknown as typeof fetch;
       const get = (u: string, force = false) => fetchArticle(u, {}, { force, origin: force ? "user" : "queue" });
       await expect(get(url)).rejects.toThrow("等待");
       const row = (await getFreshVerdict(url))!;

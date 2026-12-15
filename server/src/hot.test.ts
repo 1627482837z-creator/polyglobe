@@ -22,7 +22,8 @@ import {
   recordSnapshotHistory,
   recordView,
 } from "./hot";
-import { snapshotHistory, viewEvents, type NewsItem } from "./schema";
+import * as schema from "./schema";
+import type { NewsItem } from "./schema";
 
 function tempDb() {
   const dir = mkdtempSync(join(tmpdir(), "polyglobe-hot-test-"));
@@ -32,8 +33,13 @@ function tempDb() {
     "utf-8",
   );
   sqlite.exec(sql);
-  const dbLike = drizzle(sqlite, { schema: { snapshotHistory, viewEvents } });
-  return { dir, sqlite, dbLike };
+  const dbLike = drizzle(sqlite, { schema });
+  return { dbLike, dispose() {
+    sqlite.close();
+    // On Windows, release Bun SQLite statement handles before unlinking.
+    if (process.platform === "win32") Bun.gc(true);
+    rmSync(dir, { recursive: true, force: true });
+  } };
 }
 
 function item(url: string, title: string, channel = "cn"): NewsItem {
@@ -143,7 +149,7 @@ describe("buildReason（推荐理由，算出来的才写）", () => {
 
 describe("getHotTopics（端到端：构造 24 小时事件）", () => {
   test("近期突增的排前面，累计高但近期冷的、近期 <3 的都不上榜", async () => {
-    const { dir, sqlite, dbLike } = tempDb();
+    const { dispose, dbLike } = tempDb();
     try {
       const now = Date.now();
       const h = 3600_000;
@@ -178,13 +184,12 @@ describe("getHotTopics（端到端：构造 24 小时事件）", () => {
       expect(topics[0].reasonKind).toBe("warming");
       expect(topics[0].reason).toContain("12");
     } finally {
-      sqlite.close();
-      rmSync(dir, { recursive: true, force: true });
+      dispose();
     }
   });
 
   test("有真实浏览时理由变浏览驱动，N 与浏览计数一致", async () => {
-    const { dir, sqlite, dbLike } = tempDb();
+    const { dispose, dbLike } = tempDb();
     try {
       const now = Date.now();
       const h = 3600_000;
@@ -200,13 +205,12 @@ describe("getHotTopics（端到端：构造 24 小时事件）", () => {
       expect(topics[0].reasonKind).toBe("views");
       expect(topics[0].reason).toBe("你最近 3 小时内看了 2 条科技类新闻");
     } finally {
-      sqlite.close();
-      rmSync(dir, { recursive: true, force: true });
+      dispose();
     }
   });
 
   test("3.3-HF1 引号短语热点无主题类别时浏览计数按关键词聚合", async () => {
-    const { dir, sqlite, dbLike } = tempDb();
+    const { dispose, dbLike } = tempDb();
     try {
       const now = Date.now();
       const h = 3600_000;
@@ -224,25 +228,23 @@ describe("getHotTopics（端到端：构造 24 小时事件）", () => {
       expect(t?.topic).toBe("");
       expect(t?.viewCount).toBe(2);
     } finally {
-      sqlite.close();
-      rmSync(dir, { recursive: true, force: true });
+      dispose();
     }
   });
 
   test("空库返回 []", async () => {
-    const { dir, sqlite, dbLike } = tempDb();
+    const { dispose, dbLike } = tempDb();
     try {
       expect(await getHotTopics(dbLike, Date.now())).toEqual([]);
     } finally {
-      sqlite.close();
-      rmSync(dir, { recursive: true, force: true });
+      dispose();
     }
   });
 });
 
 describe("recordView（浏览上报去重）", () => {
   test("同一 URL 5 分钟内重复点只记一次，不同 URL 正常记", async () => {
-    const { dir, sqlite, dbLike } = tempDb();
+    const { dispose, dbLike } = tempDb();
     try {
       const now = Date.now();
       expect((await recordView(dbLike, "cn", "https://ex.com/a", "芯片新闻", now)).recorded).toBe(true);
@@ -250,15 +252,14 @@ describe("recordView（浏览上报去重）", () => {
       expect((await recordView(dbLike, "cn", "https://ex.com/b", "芯片新闻", now + 60_000)).recorded).toBe(true);
       expect(await countTopicViews(dbLike, "科技", now + 60_000)).toBe(2);
     } finally {
-      sqlite.close();
-      rmSync(dir, { recursive: true, force: true });
+      dispose();
     }
   });
 });
 
 describe("pruneHotData（48 小时剪枝）", () => {
   test("48 小时前的历史与浏览被删，近期的保留", async () => {
-    const { dir, sqlite, dbLike } = tempDb();
+    const { dispose, dbLike } = tempDb();
     try {
       const now = Date.now();
       const h = 3600_000;
@@ -267,12 +268,11 @@ describe("pruneHotData（48 小时剪枝）", () => {
       await recordView(dbLike, "cn", "https://ex.com/old", "芯片旧闻", now - 49 * h);
       await pruneHotData(dbLike, now);
       // 48 小时前的 1 条历史 + 1 条浏览被删，只剩 1 小时前的 1 条历史
-      const rows = await dbLike.select().from(snapshotHistory);
+      const rows = await dbLike.select().from(schema.snapshotHistory);
       expect(rows.map((r) => r.url)).toEqual(["https://ex.com/new"]);
       expect(await countTopicViews(dbLike, "科技", now)).toBe(0);
     } finally {
-      sqlite.close();
-      rmSync(dir, { recursive: true, force: true });
+      dispose();
     }
   });
 });

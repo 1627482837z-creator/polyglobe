@@ -48,7 +48,12 @@ function tempDb() {
   const dbLike = drizzle(sqlite, {
     schema: { currentsShadow, channelSnapshots },
   }) as unknown as CurrentsDB;
-  return { dir, sqlite, dbLike };
+  return { dbLike, dispose() {
+    sqlite.close();
+    // On Windows, release Bun SQLite statement handles before unlinking.
+    if (process.platform === "win32") Bun.gc(true);
+    rmSync(dir, { recursive: true, force: true });
+  } };
 }
 
 function article(over: Record<string, unknown> = {}) {
@@ -225,7 +230,7 @@ describe("fetchCurrentsChannel", () => {
 
 describe("runCurrentsShadow", () => {
   test("无 key 静默跳过，不记行不调 fetch", async () => {
-    const { dir, dbLike } = tempDb();
+    const { dispose, dbLike } = tempDb();
     try {
       const { fn, calls } = mockFetch({ status: "ok", news: [article()] });
       const r = await runCurrentsShadow(dbLike, {
@@ -238,12 +243,12 @@ describe("runCurrentsShadow", () => {
       const rows = await dbLike.select().from(currentsShadow);
       expect(rows).toHaveLength(0);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      dispose();
     }
   });
 
   test("有 key 三频道各记一行；单频道失败记 error 行且不抛", async () => {
-    const { dir, dbLike } = tempDb();
+    const { dispose, dbLike } = tempDb();
     try {
       let n = 0;
       const fn: CurrentsFetchFn = async () => {
@@ -273,12 +278,12 @@ describe("runCurrentsShadow", () => {
       expect(cn?.chineseTitleCount).toBe(2);
       expect(cn?.imageCount).toBe(2);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      dispose();
     }
   });
 
   test("当日达硬上限后不再拉", async () => {
-    const { dir, dbLike } = tempDb();
+    const { dispose, dbLike } = tempDb();
     try {
       // 预填 200 行当日记录，模拟已达上限
       const dayStart = new Date(NOW);
@@ -298,12 +303,12 @@ describe("runCurrentsShadow", () => {
       expect(r.skipped).toBe("daily-cap");
       expect(calls).toHaveLength(0);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      dispose();
     }
   });
 
   test("7 天前记录被剪枝", async () => {
-    const { dir, dbLike } = tempDb();
+    const { dispose, dbLike } = tempDb();
     try {
       await dbLike.insert(currentsShadow).values({
         channelId: "cn",
@@ -315,14 +320,14 @@ describe("runCurrentsShadow", () => {
       expect(rows).toHaveLength(3); // 旧行没了，只剩本轮三行
       expect(rows.every((row) => row.createdAt === NOW)).toBe(true);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      dispose();
     }
   });
 });
 
 describe("getCurrentsShadowComparison", () => {
   test("24 小时聚合 + RSS 侧对比，tech 的 rss 为 null", async () => {
-    const { dir, dbLike } = tempDb();
+    const { dispose, dbLike } = tempDb();
     try {
       const { fn } = mockFetch({
         status: "ok",
@@ -368,12 +373,12 @@ describe("getCurrentsShadowComparison", () => {
       const tech = cmp.channels.find((c) => c.channelId === "tech");
       expect(tech?.rss).toBeNull();
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      dispose();
     }
   });
 
   test("无数据时返回空聚合不崩（无 key 样例）", async () => {
-    const { dir, dbLike } = tempDb();
+    const { dispose, dbLike } = tempDb();
     try {
       const cmp = await getCurrentsShadowComparison(dbLike, NOW);
       expect(cmp.channels).toHaveLength(3);
@@ -382,7 +387,7 @@ describe("getCurrentsShadowComparison", () => {
       expect(cmp.channels[0].rss).toBeNull();
       expect(cmp.callsTodayUtc).toBe(0);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      dispose();
     }
   });
 });

@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, test } from "bun:test";
+import { CHANNELS } from "./channels";
 import {
   computeNewUrls,
   isNewMarkedChannel,
@@ -339,12 +340,27 @@ describe("refreshNews 互斥锁（R-02）", () => {
   test(
     "并发两次刷新只跑一次，第二次复用同一结果（shared:true）",
     async () => {
-      const [a, b] = await Promise.all([refreshNews(), refreshNews()]);
-      // 两个调用返回同一批数据；至少一个标记为复用（先到的为 false，后到的为 true）
-      expect(a.version).toBe(b.version);
-      expect(a.updated).toEqual(b.updated);
-      expect(a.shared || b.shared).toBe(true);
-      expect(a.shared && b.shared).toBe(false);
+      const real = globalThis.fetch, proxy = process.env.RSS_PROXY_URL;
+      const fixture = `<rss version="2.0"><channel><title>Fixture</title><item>
+        <title>Local regression sample for concurrent news refresh</title>
+        <link>https://example.org/fixture</link><pubDate>${new Date().toUTCString()}</pubDate>
+        </item></channel></rss>`;
+      try {
+        process.env.RSS_PROXY_URL = "";
+        globalThis.fetch = (async () => new Response(fixture, {
+          headers: { "content-type": "application/rss+xml" },
+        })) as unknown as typeof fetch;
+        const [a, b] = await Promise.all([refreshNews(), refreshNews()]);
+        expect(a.updated).toHaveLength(CHANNELS.length);
+        expect(a.version).toBe(b.version);
+        expect(a.updated).toEqual(b.updated);
+        expect(a.shared || b.shared).toBe(true);
+        expect(a.shared && b.shared).toBe(false);
+      } finally {
+        globalThis.fetch = real;
+        if (proxy === undefined) delete process.env.RSS_PROXY_URL;
+        else process.env.RSS_PROXY_URL = proxy;
+      }
     },
     120_000,
   );
