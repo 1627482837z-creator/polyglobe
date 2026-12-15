@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CHANNELS, CHANNEL_MAP, type ChannelDef } from "./channels";
 import { db, sqliteDb } from "./db";
-import { latestVerdictAt, overlayVerdicts } from "./articleVerdicts";
+import { verdictRevision, overlayVerdicts } from "./articleVerdicts";
 import {
   MAX_PER_SOURCE,
   MAX_SUPPLEMENT_PER_CHANNEL,
@@ -124,7 +124,9 @@ export async function getGlobeData(since?: string): Promise<GlobeData> {
   const byId = new Map(rows.map((r) => [r.channelId, r]));
   const maxFetched = rows.reduce((m, r) => Math.max(m, r.fetchedAt), 0);
   // 版本号含最新判定时间：正文抓取回写判定后，since 轮询也能拿到降级后的列表
-  const version = versionFrom(Math.max(maxFetched, await latestVerdictAt()) || Date.now());
+  const revision = await verdictRevision();
+  const asOf = versionFrom(Math.max(maxFetched, revision.latest) || Date.now());
+  const version = [maxFetched, revision.latest, revision.active, revision.full, revision.summaries].join(".");
   if (since && since === version) {
     return { unchanged: true, version };
   }
@@ -171,7 +173,7 @@ export async function getGlobeData(since?: string): Promise<GlobeData> {
   return {
     unchanged: false,
     version,
-    asOf: version,
+    asOf,
     hasData: rows.length > 0,
     refreshing: isRefreshing(),
     pending: rows.length === 0,

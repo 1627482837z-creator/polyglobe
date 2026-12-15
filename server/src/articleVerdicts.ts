@@ -19,7 +19,7 @@
  * - Google News 解析失败：2h。解析链偶发失败，2h 后值得再试。
  * - 已验证可读：24h。成功判定同样过期，避免把旧成功当永久承诺。
  */
-import { and, eq, gte, inArray, lt, max } from "drizzle-orm";
+import { and, eq, gte, inArray, lt, max, sql } from "drizzle-orm";
 import { db } from "./db";
 import { normalizeUrl } from "./rss";
 import { domainConsistency, hostOf, normalizeHost } from "./domainAliases";
@@ -354,6 +354,13 @@ export function applyVerdictToItem(item: NewsItem, v: ArticleVerdict | null): Ne
     readable: state === "verified-full" || state === "unverified",
     articleReadable: state === "verified-full" || state === "unverified",
   };
+  // Snapshot fields describe an older read. Only the current verdict may supply them.
+  delete base.articleVerdict;
+  delete base.articleFailureCategory;
+  delete base.articleFailureLabel;
+  delete base.articleHttpStatus;
+  delete base.articleCheckedAt;
+  delete base.articleVerdictExpiresAt;
   if (!v || !verdictIsFresh(v)) return base;
   if (v.verdict === "ok") {
     return {
@@ -375,15 +382,20 @@ export function applyVerdictToItem(item: NewsItem, v: ArticleVerdict | null): Ne
   };
 }
 
-/** 最新判定时间（列表版本号用：判定变更也要让前端拿到新数据）。 */
-export async function latestVerdictAt(): Promise<number> {
+/** Expiry and late RSS qualification change badges without changing checkedAt. */
+export async function verdictRevision(now = Date.now()) {
   try {
-    const rows = await db
-      .select({ m: max(articleVerdicts.checkedAt) })
+    const [row] = await db
+      .select({
+        latest: max(articleVerdicts.checkedAt),
+        active: sql<number>`count(*) filter (where ${articleVerdicts.expiresAt} > ${now})`,
+        full: sql<number>`count(*) filter (where ${articleVerdicts.expiresAt} > ${now} and ${articleVerdicts.verdict} = 'ok')`,
+        summaries: sql<number>`count(*) filter (where ${articleVerdicts.expiresAt} > ${now} and ${articleVerdicts.summaryQualified} = 1)`,
+      })
       .from(articleVerdicts);
-    return rows[0]?.m ?? 0;
+    return { latest: row.latest ?? 0, active: row.active, full: row.full, summaries: row.summaries };
   } catch {
-    return 0;
+    return { latest: 0, active: 0, full: 0, summaries: 0 };
   }
 }
 

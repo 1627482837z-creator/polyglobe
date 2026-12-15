@@ -6,8 +6,10 @@ import {
   mergeSupplements,
   normalizeTitleForMatch,
   refreshNews,
+  getGlobeData,
 } from "./news";
-import { runMigrations } from "./db";
+import { runMigrations, sqliteDb } from "./db";
+import { recordVerdict, updateVerdictSummary, overlayVerdicts } from "./articleVerdicts";
 import type { DirectCandidate } from "./directSources";
 import type { NewsItem } from "./schema";
 
@@ -22,6 +24,41 @@ function item(url: string, title = "t"): NewsItem {
 }
 
 const OLD = [item("https://a.example.com/1", "旧一"), item("https://a.example.com/2", "旧二")];
+
+test("增量列表跟随失败、补录摘要、恢复全文及自然过期", async () => {
+  const url = "https://example.org/reader-sync";
+  const entry = { ...item(url), originalUrl: url };
+  const row = async () => (await overlayVerdicts([entry]))[0];
+  try {
+    await recordVerdict([url], { verdict: "ok" });
+    const initial = await getGlobeData();
+    expect((await row()).readerState).toBe("verified-full");
+    await recordVerdict([url], { verdict: "failed", category: "blocked", httpStatus: 403 });
+    const failed = await getGlobeData(initial.version);
+    expect(failed.unchanged).toBe(false);
+    const bad = await row();
+    expect(bad.readerState).toBe("verified-failed");
+    await updateVerdictSummary([url], "rss-description");
+    const summary = await getGlobeData(failed.version);
+    expect(summary.unchanged).toBe(false);
+    expect((await row()).readerState).toBe("summary-only");
+    expect((await getGlobeData(summary.version)).unchanged).toBe(true);
+    await recordVerdict([url], { verdict: "ok" });
+    const recovered = await getGlobeData(summary.version);
+    expect(recovered.unchanged).toBe(false);
+    const [good] = await overlayVerdicts([bad]);
+    expect(good.readerState).toBe("verified-full");
+    expect(good.articleHttpStatus).toBeUndefined();
+    expect(good.articleFailureLabel).toBeUndefined();
+    sqliteDb.run("UPDATE article_verdicts SET expires_at=0 WHERE url_key=?", [url]);
+    expect((await getGlobeData(recovered.version)).unchanged).toBe(false);
+    const [expired] = await overlayVerdicts([good]);
+    expect(expired.readerState).toBe("unverified");
+    expect(expired.articleVerdict).toBeUndefined();
+  } finally {
+    sqliteDb.run("DELETE FROM article_verdicts WHERE url_key=?", [url]);
+  }
+});
 const CURRENT = [
   item("https://a.example.com/1", "旧一"),
   item("https://a.example.com/2", "旧二"),

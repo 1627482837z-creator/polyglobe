@@ -193,6 +193,11 @@ const LINK_KIND_LABEL: Record<string, string> = {
   unresolvable: "尚无真实原文地址",
 };
 
+function fullReadHint(item: NewsItem) {
+  const at = item.articleCheckedAt ? fmtTime(item.articleCheckedAt) : "";
+  return (at ? at + " 验证时可读全文" : "上次验证时可读全文") + "，当前结果以打开后为准";
+}
+
 function ReaderStateBadge({ item }: { item: NewsItem }) {
   const st = getReaderState(item);
   // 阶段1.5：徽章悬停带真实域名与链接证据等级，点击前知道去哪、是否已验证
@@ -206,7 +211,10 @@ function ReaderStateBadge({ item }: { item: NewsItem }) {
         {item.articleHttpStatus ? ` ${item.articleHttpStatus}` : ""}
       </span>
     );
-  if (st === "verified-full") return <span className="badge-readable" title={tip}>已验证全文</span>;
+  if (st === "verified-full") {
+    const older = item.articleCheckedAt && Date.now() - Date.parse(item.articleCheckedAt) >= 3600000;
+    return <span className="badge-readable" title={[tip, fullReadHint(item)].filter(Boolean).join(" · ")}>{older ? "曾验证全文" : "已验证全文"}</span>;
+  }
   if (st === "summary-only") return <span className="badge-external" title={tip}>仅摘要</span>;
   if (st === "unverified")
     return (
@@ -472,6 +480,7 @@ export default function App() {
   // 优先读 canonicalUrl，其次 originalUrl（见 api.ts readUrlForItem）；
   // Google News 条目解析成功后带 canonicalUrl；解析失败没有真实 URL，
   // fetchArticle 直接本地失败并说明原因、不发请求。
+  const articleRequest = useRef(0);
   const openArticle = useCallback(
     (item: NewsItem, opts?: { force?: boolean; channelId?: string; track?: boolean }) => {
       // 浏览上报粒度：点单篇标题/阅读时记一次（fire-and-forget，
@@ -487,15 +496,16 @@ export default function App() {
           if (recorded) void queryClient.invalidateQueries({ queryKey: ["hot-topics"] });
         });
       }
+      const request = ++articleRequest.current;
       setReader({ item, channelId, status: "loading" });
       fetchArticle(item, opts)
         .then((article) => {
-          setReader({ item, channelId, status: "ready", article });
+          if (request === articleRequest.current) setReader({ item, channelId, status: "ready", article });
           // 成功判定已回写，刷新列表徽章/计数
           void queryClient.invalidateQueries({ queryKey: ["globe"] });
         })
         .catch((err: Error & { code?: string }) => {
-          setReader({
+          if (request === articleRequest.current) setReader({
             item,
             channelId,
             status: "error",
@@ -509,7 +519,10 @@ export default function App() {
     [channels, queryClient],
   );
 
-  const closeReader = useCallback(() => setReader(null), []);
+  const closeReader = useCallback(() => {
+    articleRequest.current++;
+    setReader(null);
+  }, []);
   // 阶段3.3：详情打开后滚动定位并临时高亮原条目（全量渲染无虚拟滚动）。
   useEffect(() => {
     if (!highlight || detailId !== highlight.channelId) return;
@@ -1827,7 +1840,7 @@ export default function App() {
                       const st = getReaderState(it);
                       if (st === "verified-failed")
                         return `已验证抓取失败：${it.articleFailureLabel ?? "抓取失败"}${it.articleHttpStatus ? `（HTTP ${it.articleHttpStatus}）` : ""}，负缓存有效期内点开不重复请求原文站，阅读弹窗里点重试可强制重新抓取`;
-                      if (st === "verified-full") return "已验证可在站内读到全文";
+                      if (st === "verified-full") return fullReadHint(it);
                       if (st === "summary-only") return "全文抓取失败，仅有合格摘要（非全文）";
                       if (st === "unverified")
                         return "已拿到真实地址，正文尚未验证，点开在站内尝试阅读原文（原站可能反爬/付费墙）";
@@ -1914,7 +1927,7 @@ export default function App() {
                   ) : renderReader.status === "error" ? (
                     <span className="badge-failed">已验证失败</span>
                   ) : (
-                    <ReaderStateBadge item={renderReader.item} />
+                    <span className="badge-readable">正在核实</span>
                   )}
                   {renderReader.article?.publishedAt
                     ? ` · 原文发表于 ${fmtTime(renderReader.article.publishedAt)}`
