@@ -3,6 +3,7 @@ import { bands, type Controls, type View } from "./globeV3";
 import { heatPoints } from "./heatPoints";
 import * as THREE from "three";
 import { emptyMask, loadMask, solarShading } from "./earthLayers";
+import { subsolarPoint } from "./solar";
 import nightUrl from "./viirs-2016.webp?url";
 import cloudsUrl from "./clouds-2002.webp?url";
 import blueMarbleUrl from "./bmng-july-2004-2k.webp?url";
@@ -228,29 +229,6 @@ function makeLabelTexture(text: string, highlight: boolean): THREE.CanvasTexture
 
 
 // ---- 地球优化：真实太阳位置 / 夜面灯光 / 云层 / 海洋高光（程序化，无外部纹理）----
-/** 直射点：赤纬沿用年积日近似，经度用均时差将平太阳时转换为视太阳时。 */
-export function subsolarPoint(date: Date): { lat: number; lon: number } {
-  const start = Date.UTC(date.getUTCFullYear(), 0, 0);
-  const day = (Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()) - start) / 86400000;
-  const decl = -23.44 * Math.cos(((day + 10) / 365) * 2 * Math.PI);
-  const utcHours = date.getUTCHours() + date.getUTCMinutes() / 60 + date.getUTCSeconds() / 3600;
-  // Meeus, Astronomical Algorithms, Eq. 28.3. Time in Julian centuries from J2000.
-  const t = (date.getTime() - Date.UTC(2000, 0, 1, 12)) / (36525 * 86400000);
-  const rad = Math.PI / 180;
-  const meanLon = (280.46646 + t * (36000.76983 + 0.0003032 * t)) * rad;
-  const anomaly = (357.52911 + t * (35999.05029 - 0.0001537 * t)) * rad;
-  const eccentricity = 0.016708634 - t * (0.000042037 + 0.0000001267 * t);
-  const y = Math.tan((23.439291 - 0.0130042 * t) * rad / 2) ** 2;
-  const eSinM = eccentricity * Math.sin(anomaly);
-  const equation = y * Math.sin(2 * meanLon) - 2 * eSinM
-    + 4 * y * eSinM * Math.cos(2 * meanLon)
-    - 0.5 * y * y * Math.sin(4 * meanLon)
-    - 1.25 * eccentricity ** 2 * Math.sin(2 * anomaly);
-  // Positive equation of time moves the subsolar point west. Wrap to [-180, 180).
-  const lon = (180 - utcHours * 15 - equation / rad + 540) % 360 - 180;
-  return { lat: decl, lon };
-}
-
 /** 海洋高光图：海洋亮、陆地黑，Phong specularMap 用（海洋镜面、陆地哑光）。 */
 function makeSpecularTexture(): THREE.CanvasTexture {
   const W = 1024, H = 512;
