@@ -6,6 +6,7 @@ import {
   fetchHotTopics,
   fetchIssPosition,
   getReaderState,
+  readUrlForItem,
   markChannelRead,
   normalizeUrl,
   refreshNews,
@@ -237,6 +238,24 @@ function EventBadge({ item }: { item: NewsItem }) {
       同一事件 · {item.eventSize} 家媒体
     </span>
   );
+}
+
+function LocalReading() {
+  const [text, setText] = useState("");
+  return <details className="local-reading">
+    <summary>粘贴自己可访问的原文，在本页阅读</summary>
+    <p>仅在当前窗口显示，不上传。关闭、重试或切换报道后清除。</p>
+    {text ? <>
+      <button className="btn small" onClick={() => setText("")}>清除粘贴内容</button>
+      <p dir="auto" style={{whiteSpace:"pre-wrap"}}>{text}</p>
+    </> : <form onSubmit={e => {
+      e.preventDefault();
+      setText(String(new FormData(e.currentTarget).get("body") ?? "").trim());
+    }}>
+      <textarea name="body" aria-label="粘贴原文" rows={5} required spellCheck={false} autoComplete="off" dir="auto"/>
+      <button type="submit" className="btn small">本地阅读</button>
+    </form>}
+  </details>;
 }
 
 export default function App() {
@@ -700,6 +719,19 @@ export default function App() {
   }, [reader]);
   const renderDetailChannel = detailChannel ?? lastDetailChannelRef.current;
   const renderReader = reader ?? lastReaderRef.current;
+  const failedItem = renderReader?.status === "error" ? renderReader.item : undefined;
+  const alternatives = useMemo(() => {
+    if (!failedItem?.eventId) return [];
+    const seen = new Set([readUrlForItem(failedItem) ?? failedItem.url]);
+    return channels.flatMap(c => c.items).filter(i => {
+      if (i.eventId !== failedItem.eventId || i.source === failedItem.source ||
+          getReaderState(i) !== "verified-full") return false;
+      const url = readUrlForItem(i);
+      if (!url || seen.has(url)) return false;
+      seen.add(url);
+      return true;
+    }).slice(0, 3);
+  }, [channels, failedItem]);
   // 阶段3.1 筛选：纯前端展示过滤，偏好持久化；不改变翻译队列
   // （翻译仍按频道全量可见标题）、未读与浏览上报。
   const newsFilter = prefs.filter;
@@ -2034,17 +2066,12 @@ export default function App() {
               {renderReader.status === "error" && (
                 <div className="reader-error">
                   <p>
-                    没能抓到这篇的正文
-                    {renderReader.failureCode
-                      ? `（${failureLabel(renderReader.failureCode)}）`
-                      : ""}
-                    ：{renderReader.error}
+                    {renderReader.failureCode === "blocked"
+                      ? "原文站拒绝了服务器的请求。你可以直接在浏览器中打开原文。"
+                      : renderReader.failureCode ? failureLabel(renderReader.failureCode) + "：" + renderReader.error : renderReader.error}
                   </p>
-                  <p>
-                    {renderReader.failureCode === "google-news"
-                      ? "这篇来自 Google News 中转链接，真实地址解析失败。同一频道里带“已解析/直连”标记的文章已拿到真实地址，可点开尝试站内读，也可以点“打开原文”在浏览器里看。"
-                      : "这篇可能有付费墙、反爬或需要 JS 渲染，服务端提炼不到正文，不编造内容。"}
-                  </p>
+                  {renderReader.failureCode === "blocked" &&
+                    <details><summary>查看请求详情</summary><p>{renderReader.error}</p></details>}
                   <div className="reader-actions">
                     <button className="btn small" onClick={retryArticle}>
                       重试
@@ -2059,9 +2086,15 @@ export default function App() {
                       target="_blank"
                       rel="noreferrer"
                     >
-                      打开原文（需代理）
+                      打开原文
                     </a>
                   </div>
+                  {alternatives.length > 0 && <section className="reader-related">
+                    <strong>其他媒体的同题报道</strong>
+                    {alternatives.map(i => <button key={i.url} className="btn small"
+                      onClick={() => openArticle(i)}>{i.source} · {i.title}</button>)}
+                  </section>}
+                  <LocalReading key={renderReader.item.url}/>
                 </div>
               )}
             </div>

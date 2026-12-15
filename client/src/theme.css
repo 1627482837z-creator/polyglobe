@@ -468,6 +468,10 @@ html[data-theme="dark"] .badge-readable {
 .reader-error p { margin: 0 0 10px; }
 .reader-actions { display: flex; gap: 10px; margin-top: 12px; }
 .reader-actions .btn { text-decoration: none; }
+.local-reading, .reader-related { margin-top: 16px; }
+.reader-error summary { cursor: pointer; color: var(--accent); }
+.local-reading textarea { display: block; box-sizing: border-box; width: 100%; margin-bottom: 8px; font: inherit; }
+.reader-related .btn { display: block; white-space: normal; text-align: start; overflow-wrap: anywhere; margin-top: 6px; }
 
 .toast {
   position: fixed; left: 50%; bottom: 90px; transform: translateX(-50%); z-index: 100;
