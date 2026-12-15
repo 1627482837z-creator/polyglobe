@@ -668,7 +668,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     group.add(halo);
 
     // 云层：独立球面低透明缓慢漂移，只做氛围不挡标记（depthWrite 关）；
-    // 窄屏使用半分辨率云图，低档或指针按下时隐藏。
+    // 窄屏使用半分辨率云图。仅在贴图就绪时显示，交互和档位不切换云层。
     const cloud = new THREE.Mesh(
       new THREE.SphereGeometry(RADIUS * 1.005, 72, 48),
       new THREE.MeshLambertMaterial({
@@ -693,7 +693,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     };
     cloud.renderOrder = -2;
     cloud.visible = false;
-    let cloudReady = false;
+    let lastCloudFrame = 0;
     group.add(cloud);
     const textureMs=performance.now()-texStart;
     const heat=heatPoints();
@@ -1562,8 +1562,11 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         }
 
         if(st.brightStarMat) st.brightStarMat.opacity=.55;
-        cloud.visible = cloudReady && !st.pointers.size && st.quality.tier !== "low";
-        if(cloud.visible && !st.reducedMotion) cloud.material.map!.offset.x=now*.0000006;
+        if (cloud.visible && !st.reducedMotion) {
+          // Resume without jumping across time spent idle or in a background tab.
+          if (lastCloudFrame) cloud.material.map!.offset.x += Math.min(now - lastCloudFrame, 100) * .0000006;
+          lastCloudFrame = now;
+        }
         daylight.value=+p.layers.daylight;
         if(daylight.value && Date.now()-lastSun>=60000){sunUniform.value.copy(sunLocal());lastSun=Date.now();}
         dir.position.copy(sunUniform.value);
@@ -1672,7 +1675,6 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       const totalStars = (dimGeo.getAttribute("position") as THREE.BufferAttribute).count;
       dimGeo.setDrawRange(0, tier === "low" ? Math.min(LOW_STAR_COUNT, totalStars) : totalStars);
       st.brightStars.visible = tier !== "low";
-      st.cloud.visible = cloudReady && !st.pointers.size && tier !== "low";
       st.lastLabelKey = null; // 档位变了，标签必须重算一次
       st.dirty = true; // 档位切换后立即渲染一帧，降级效果不拖到下一轮
       propsRef.current.onQualityTier?.(tier);
@@ -1759,7 +1761,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const cancelCloud = loadMask(mobile ? compactCloudsUrl : cloudsUrl, mobile ? 768 : 1536, mask => {
       cloud.material.map?.dispose();
       cloud.material.map = mask;
-      cloudReady = true;
+      cloud.visible = true;
       invalidate.current();
     });
     const cancelMap = globeMat.map instanceof THREE.CanvasTexture
