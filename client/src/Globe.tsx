@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { bands, type Controls, type View } from "./globeV3";
 import { heatPoints } from "./heatPoints";
 import * as THREE from "three";
+import { emptyMask, loadMask, solarShading } from "./earthLayers";
+import nightUrl from "./viirs-2016.webp?url";
+import cloudsUrl from "./clouds-2002.webp?url";
+import blueMarbleUrl from "./bmng-july-2004-2k.webp?url";
 import { decodeLandMask, isLandCell, LAND_MASK_W, LAND_MASK_H } from "./landMask";
 import { clusterThresholds, collisionPadding, fitDistance, labelVisibility } from "./labelVisibility";
 
@@ -221,79 +225,27 @@ function makeLabelTexture(text: string, highlight: boolean): THREE.CanvasTexture
 
 
 // ---- 地球优化：真实太阳位置 / 夜面灯光 / 云层 / 海洋高光（程序化，无外部纹理）----
-/** 直射点（太阳直射的经纬度）：赤纬按年积日近似，时角按 UTC 近似，
- *  不含均时差修正（误差 <±4°经度，晨昏线视觉足够）。 */
+/** 直射点：赤纬沿用年积日近似，经度用均时差将平太阳时转换为视太阳时。 */
 export function subsolarPoint(date: Date): { lat: number; lon: number } {
   const start = Date.UTC(date.getUTCFullYear(), 0, 0);
   const day = (Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()) - start) / 86400000;
   const decl = -23.44 * Math.cos(((day + 10) / 365) * 2 * Math.PI);
   const utcHours = date.getUTCHours() + date.getUTCMinutes() / 60 + date.getUTCSeconds() / 3600;
-  let lon = 180 - utcHours * 15;
-  lon = ((lon + 540) % 360) - 180;
+  // Meeus, Astronomical Algorithms, Eq. 28.3. Time in Julian centuries from J2000.
+  const t = (date.getTime() - Date.UTC(2000, 0, 1, 12)) / (36525 * 86400000);
+  const rad = Math.PI / 180;
+  const meanLon = (280.46646 + t * (36000.76983 + 0.0003032 * t)) * rad;
+  const anomaly = (357.52911 + t * (35999.05029 - 0.0001537 * t)) * rad;
+  const eccentricity = 0.016708634 - t * (0.000042037 + 0.0000001267 * t);
+  const y = Math.tan((23.439291 - 0.0130042 * t) * rad / 2) ** 2;
+  const eSinM = eccentricity * Math.sin(anomaly);
+  const equation = y * Math.sin(2 * meanLon) - 2 * eSinM
+    + 4 * y * eSinM * Math.cos(2 * meanLon)
+    - 0.5 * y * y * Math.sin(4 * meanLon)
+    - 1.25 * eccentricity ** 2 * Math.sin(2 * anomaly);
+  // Positive equation of time moves the subsolar point west. Wrap to [-180, 180).
+  const lon = (180 - utcHours * 15 - equation / rad + 540) % 360 - 180;
   return { lat: decl, lon };
-}
-
-/** 确定性伪随机（种子固定，灯光/云层每次刷新不跳变） */
-function seededRand(seed: number) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-/** 夜面城市灯光纹理：只在陆地格上撒暖色光点，中纬密度高、极地无。
- *  UV 与 makeGlobeTexture 同偏移（画布 x = ((lon+90)/360)*W）。 */
-function makeNightLightsTexture(): THREE.CanvasTexture {
-  const W = 1024, H = 512;
-  const c = document.createElement("canvas"); c.width = W; c.height = H;
-  const ctx = c.getContext("2d")!;
-  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
-  const mask = decodeLandMask();
-  const rand = seededRand(20261212);
-  for (let i = 0; i < 26000; i++) {
-    const gx = Math.floor(rand() * LAND_MASK_W);
-    const gy = Math.floor(rand() * LAND_MASK_H);
-    if (!isLandCell(mask, gx, gy)) continue;
-    const lat = 90 - (gy + 0.5) * (180 / LAND_MASK_H);
-    if (Math.abs(lat) > 66) continue;
-    // 中纬（20–55°）人口密集带权重高，赤道/高纬低
-    const w = Math.exp(-Math.pow((Math.abs(lat) - 38) / 22, 2));
-    if (rand() > 0.15 + 0.85 * w) continue;
-    const lon = -180 + (gx + rand()) * (360 / LAND_MASK_W);
-    const x = (((lon + 90) / 360) * W + W) % W;
-    const y = ((90 - (lat + (rand() - 0.5))) / 180) * H;
-    const a = 0.25 + rand() * 0.75;
-    ctx.fillStyle = `rgba(255, ${190 + Math.floor(rand() * 40)}, 120, ${a})`;
-    ctx.fillRect(x, y, rand() < 0.12 ? 2 : 1, 1);
-  }
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-/** 云层纹理：柔和白团，alpha 低；左右接缝靠双画同一团（x 与 x±W）。 */
-function makeCloudTexture(): THREE.CanvasTexture {
-  const W = 1024, H = 512;
-  const c = document.createElement("canvas"); c.width = W; c.height = H;
-  const ctx = c.getContext("2d")!;
-  const rand = seededRand(987654);
-  for (let i = 0; i < 420; i++) {
-    const x = rand() * W;
-    const y = H * (0.08 + rand() * 0.84);
-    const r = 14 + rand() * 52;
-    const a = 0.05 + rand() * 0.13;
-    for (const ox of [x - W, x, x + W]) {
-      const g = ctx.createRadialGradient(ox, y, 0, ox, y, r);
-      g.addColorStop(0, `rgba(255,255,255,${a})`);
-      g.addColorStop(1, "rgba(255,255,255,0)");
-      ctx.fillStyle = g;
-      ctx.beginPath(); ctx.ellipse(ox, y, r * 1.7, r * 0.55, 0, 0, Math.PI * 2); ctx.fill();
-    }
-  }
-  return new THREE.CanvasTexture(c);
 }
 
 /** 海洋高光图：海洋亮、陆地黑，Phong specularMap 用（海洋镜面、陆地哑光）。 */
@@ -384,7 +336,13 @@ function makeGlobeTexture(anisotropy: number, mobile:boolean): THREE.CanvasTextu
   southIce.addColorStop(1, "rgba(222, 238, 248, 0.76)");
   ctx.fillStyle = southIce;
   ctx.fillRect(0, iceY(-64), W, H - iceY(-64));
-  // 经纬网格（贴图细节上来了，网格略降透明度，别抢陆地）
+  drawGraticule(ctx, W, H);
+  const tex = new THREE.CanvasTexture(c);
+  tex.anisotropy = Math.max(1, Math.min(8, anisotropy));
+  return tex;
+}
+
+function drawGraticule(ctx: CanvasRenderingContext2D, W: number, H: number) {
   ctx.strokeStyle = "rgba(125,211,252,0.22)";
   ctx.lineWidth = 1;
   for (let lon = -180; lon <= 180; lon += 15) {
@@ -408,11 +366,28 @@ function makeGlobeTexture(anisotropy: number, mobile:boolean): THREE.CanvasTextu
   ctx.moveTo(0, H / 2);
   ctx.lineTo(W, H / 2);
   ctx.stroke();
-  const tex = new THREE.CanvasTexture(c);
-  // 2.0 第三阶段：各向异性过滤，斜视角度下海岸线/网格不再糊
-  // （min(硬件最大值, 8)；调用方传 renderer.capabilities.getMaxAnisotropy()）
-  tex.anisotropy = Math.max(1, Math.min(8, anisotropy));
-  return tex;
+}
+
+// Local A/B only. Blue Marble: Next Generation, July 2004, NASA Earth Observatory.
+// Tag only the loaded color image. The procedural fallback retains its original encoding.
+function tryBlueMarble(map: THREE.CanvasTexture, wake: () => void) {
+  const image = new Image();
+  const canvas = map.image as HTMLCanvasElement;
+  image.onload = () => {
+    const { width, height } = canvas;
+    if (image.naturalWidth !== width || image.naturalHeight !== height) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    // Sphere UV zero is 90° W. The unshifted NASA image starts at 180° W.
+    ctx.drawImage(image, -width / 4, 0);
+    ctx.drawImage(image, 3 * width / 4, 0);
+    drawGraticule(ctx, width, height);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.needsUpdate = true;
+    wake();
+  };
+  image.src = blueMarbleUrl;
+  return () => { image.onload = null; };
 }
 
 export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, layers, iss, rotationSpeed = 1, detailOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
@@ -584,7 +559,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const group = new THREE.Group();
     scene.add(group);
 
-    scene.add(new THREE.AmbientLight(0xffffff, 2.45));
+    const ambient = new THREE.AmbientLight(0xffffff, 2.45);
+    scene.add(ambient);
     const dir = new THREE.DirectionalLight(0xfff5ea, .95);
     group.add(dir,dir.target);
     const texStart = performance.now();
@@ -610,7 +586,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     let lastSun=Date.now();
     const daylight = { value: +propsRef.current.layers.daylight };
     dir.position.copy(sunUniform.value);
-    const nightUniform = { value: makeNightLightsTexture() };
+    const nightUniform = { value: emptyMask() };
     const sunTimer = window.setInterval(() => {
       if (propsRef.current.layers.daylight && !document.hidden) invalidate.current();
     }, 60000);
@@ -628,17 +604,26 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       shader.fragmentShader = shader.fragmentShader
         .replace(
           "#include <common>",
-          "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec2 vGlobeUv;\nuniform vec3 uSunDir;\nuniform float uDaylight; uniform sampler2D uNight;",
+          "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec2 vGlobeUv;\nuniform vec3 uSunDir;\nuniform float uDaylight; uniform sampler2D uNight;\n" + solarShading,
         )
         .replace(
           "#include <opaque_fragment>",
           `
           float sunAmt = dot(normalize(vLocalNormal), uSunDir);
-          float dayF = mix(1.,smoothstep(-.13917,.13917,sunAmt),uDaylight);
-          outgoingLight *= mix(vec3(.55,.60,.72),vec3(1.),dayF);
-          outgoingLight += texture2D(uNight, vGlobeUv).rgb * (1.0 - dayF) * .58;
-          float rim = pow(1.-clamp(dot(normal,normalize(vViewPosition)),0.,1.),4.);
-          outgoingLight += vec3(.065,.20,.39)*rim*mix(.32,1.,dayF);
+          float dayF = daylightAt(sunAmt, uDaylight);
+          float dusk = duskAt(sunAmt, uDaylight);
+          float horizon = 1. - clamp(dot(normal,normalize(vViewPosition)), 0., 1.);
+          float rim = pow(horizon, 3.25);
+          // Linear light. Keep some terrain detail without washing out the night.
+          vec3 diffuseTint = mix(vec3(.19,.245,.36), vec3(1.,.995,.98), dayF);
+          outgoingLight *= diffuseTint * mix(vec3(1.), vec3(1.12,.93,.80), dusk);
+          // Low sky radiance keeps unlit coasts distinct from the space background.
+          outgoingLight += vec3(.0008,.0019,.0048) * (1. - dayF);
+          float lights = texture2D(uNight, vGlobeUv).r;
+          float dark = uDaylight * (1. - smoothstep(-.21,.025,sunAmt));
+          outgoingLight += vec3(1.,.63,.31) * (.61 * lights * smoothstep(.025,.115,lights) * dark);
+          vec3 haze = mix(vec3(.026,.125,.30),vec3(.19,.093,.069),.68*dusk);
+          outgoingLight = outgoingLight * (1.-.21*rim*dayF) + haze*rim*mix(.115,1.,dayF);
           #include <opaque_fragment>`,
         );
     };
@@ -646,24 +631,31 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     group.add(globe);
     // Inner haze shares the surface pass. Outer shell uses the same local sun.
     const halo = new THREE.Mesh(
-      new THREE.SphereGeometry(RADIUS * 1.034, 48, 32),
+      new THREE.SphereGeometry(RADIUS * 1.023, 72, 48),
       new THREE.ShaderMaterial({
         uniforms: { sun:sunUniform, enabled:daylight },
         vertexShader: `
+          varying vec3 localN, eyeN, eye;
+          void main(){
+            vec4 p = modelViewMatrix * vec4(position,1.);
+            localN = normal;
+            eyeN = normalMatrix * normal;
+            eye = -p.xyz;
+            gl_Position = projectionMatrix*p;
+          }`,
+        fragmentShader: solarShading + `
           uniform vec3 sun;
           uniform float enabled;
-          varying float strength;
+          varying vec3 localN, eyeN, eye;
           void main(){
-            vec4 p=modelViewMatrix*vec4(position,1.);
-            float facing=abs(dot(normalize(normalMatrix*normal),normalize(-p.xyz)));
-            float day=mix(1.,smoothstep(-.13917,.13917,dot(normal,sun)),enabled);
-            strength=pow(smoothstep(0.,.26,facing),1.6)*mix(.32,1.,day);
-            gl_Position=projectionMatrix*p;
+            float mu = dot(normalize(localN),sun);
+            float path = abs(dot(normalize(eyeN),normalize(eye)));
+            float day = daylightAt(mu,enabled);
+            float dusk = duskAt(mu,enabled);
+            vec3 sky = mix(vec3(.18,.50,.94),vec3(.86,.42,.25),.55*dusk);
+            float falloff = pow(clamp(path/.213,0.,1.),3.);
+            gl_FragColor = vec4(sky, falloff * (.065+.41*day+.095*dusk));
           }`,
-        fragmentShader: `
-          varying float strength;
-          void main(){ gl_FragColor=vec4(.21,.54,1.,strength*.55); }
-        `,
         transparent: true,
         blending: THREE.AdditiveBlending,
         side: THREE.BackSide,
@@ -676,21 +668,26 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     // 云层：独立球面低透明缓慢漂移，只做氛围不挡标记（depthWrite 关）；
     // 窄屏/低档隐藏保帧率（applyTier 与初始化宽度共同决定）。
     const cloud = new THREE.Mesh(
-      new THREE.SphereGeometry(RADIUS * 1.012, 48, 32),
+      new THREE.SphereGeometry(RADIUS * 1.005, 72, 48),
       new THREE.MeshLambertMaterial({
-        map: makeCloudTexture(),
-        transparent: true,
-        opacity: 0.55,
-        depthWrite: false,
+        map: emptyMask(), transparent: true, opacity: .64, depthWrite: false,
       }),
     );
-    cloud.material.opacity=.29;
-    cloud.material.onBeforeCompile = shader=>{
-      shader.uniforms.sun=sunUniform;
-      shader.uniforms.enabled=daylight;
-      shader.vertexShader="uniform vec3 sun; uniform float enabled; varying float lightF;\n"+shader.vertexShader.replace(
-        "#include <begin_vertex>", "#include <begin_vertex>\nlightF=mix(1.,.32+.68*smoothstep(-.13917,.13917,dot(normal,sun)),enabled);");
-      shader.fragmentShader="varying float lightF;\n"+shader.fragmentShader.replace("#include <opaque_fragment>","diffuseColor.a*=lightF;\n#include <opaque_fragment>");
+    cloud.material.onBeforeCompile = shader => {
+      shader.uniforms.sun = sunUniform;
+      shader.uniforms.enabled = daylight;
+      shader.vertexShader = "varying vec3 cloudNormal;\n" + shader.vertexShader.replace(
+        "#include <begin_vertex>", "#include <begin_vertex>\ncloudNormal = normal;");
+      shader.fragmentShader = solarShading +
+        "uniform vec3 sun; uniform float enabled; varying vec3 cloudNormal;\n" +
+        shader.fragmentShader.replace("#include <map_fragment>", `
+          float coverage = texture2D(map, vMapUv).r;
+          float mu = dot(normalize(cloudNormal), sun);
+          float day = daylightAt(mu+.04, enabled);
+          diffuseColor.a *= smoothstep(.055,.94,coverage) * mix(.18,1.,day);
+          diffuseColor.rgb *= mix(vec3(.055,.079,.13),vec3(.92,.96,1.),day);
+          diffuseColor.rgb *= mix(vec3(1.),vec3(1.,.73,.51),duskAt(mu,enabled));
+        `);
     };
     cloud.renderOrder = -2;
     cloud.visible=!mobile;
@@ -884,13 +881,13 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       const statsEl = panel.querySelector('[data-k="stats"]') as HTMLElement;
       const recEl = panel.querySelector('[data-k="records"]') as HTMLElement;
       const texMemMB = () => {
-        let bytes=1024*512*4*4/3; const seen = new Set<unknown>();
+        let bytes=nightUniform.value.image.width * nightUniform.value.image.height * 4/3; const seen = new Set<unknown>();
         st.scene.traverse((o) => {
           const m = (o as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
           const mats = Array.isArray(m) ? m : m ? [m] : [];
           for (const mat of mats) for (const v of Object.values(mat as unknown as Record<string, unknown>)) {
             const img = (v as THREE.Texture)?.image as { width?: number; height?: number } | undefined;
-            if (img?.width && img?.height && !seen.has(v)) { seen.add(v); bytes += img.width * img.height * 4 * 1.33; }
+            if (img?.width && img?.height && !seen.has(v)) { seen.add(v); bytes += img.width * img.height * ((v as THREE.Texture).format === THREE.RedFormat ? 1 : 4) * 1.33; }
           }
         });
         return Math.round((bytes / 1048576) * 10) / 10;
@@ -1751,8 +1748,28 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     io.observe(mount);
     invalidate.current=()=>{st.dirty=true;startLoop();};
     startLoop();
+    const cancelNight = loadMask(nightUrl, 2048, mask => {
+      nightUniform.value.dispose();
+      nightUniform.value = mask;
+      invalidate.current();
+    });
+    const cancelCloud = mobile ? undefined : loadMask(cloudsUrl, 1536, mask => {
+      cloud.material.map?.dispose();
+      cloud.material.map = mask;
+      invalidate.current();
+    });
+    const cancelMap = !mobile && globeMat.map instanceof THREE.CanvasTexture
+      ? tryBlueMarble(globeMat.map, () => {
+          // Local light trial only after the sRGB map replaces the procedural fallback.
+          ambient.intensity = 3.6;
+          invalidate.current();
+        })
+      : undefined;
 
     return () => {
+      cancelMap?.();
+      cancelNight();
+      cancelCloud?.();
       stopLoop();
       window.clearInterval(sunTimer);
       window.clearTimeout(recordTimer);

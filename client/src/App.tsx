@@ -1436,7 +1436,7 @@ export default function App() {
                       {Object.entries({all:"全部","1h":"1 小时","6h":"6 小时","24h":"24 小时","date-only":"仅日期",uncertain:"时间不确定"}).map(([key,name])=><option key={key} value={key}>{name}</option>)}
                     </select>
                   </label>
-                  {prefs.layers.daylight && <small>夜面灯光为示意，非实时。</small>}
+                  {prefs.layers.daylight && <small>夜灯来自 NASA 2016 年卫星合成图，云层为历史影像，均非实时。</small>}
                   {prefs.layers.particles && <small>粒子密度示意窗口内头条量，扩散方向无实际含义。减少动态效果时暂停。</small>}
                 </div>
               </details>
@@ -2060,7 +2060,7 @@ export default function App() {
       )}
 
       <div style={{ position: "fixed", right: 8, bottom: 6, fontSize: 10, opacity: 0.45, pointerEvents: "none", zIndex: 5 }}>
-        海岸线 · Natural Earth {prefs.layers.daylight && " · 夜灯示意，非实时"}
+        Natural Earth · NASA Earth Observatory {prefs.layers.daylight && " · 2016 夜灯"}
       </div>
       {toast && (
         <div
