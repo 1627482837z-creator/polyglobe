@@ -3,6 +3,7 @@ import { cleanReaderParagraphs } from "./readerText";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { ArticleError, contentStatusForCategory, fetchArticle } from "./article";
+import { getCurrentsShadowComparison } from "./currents";
 import { CHANNELS, CHANNEL_MAP } from "./channels";
 import { db, sqliteDb } from "./db";
 import { enrichHotTopics, getHotTopics, recordView } from "./hot";
@@ -373,6 +374,11 @@ const server = Bun.serve({
         verifyQueueStatusHits.set(ip, nowMs);
         if (verifyQueueStatusHits.size > 1000) verifyQueueStatusHits.clear();
         return json(await verifyQueue.status());
+      }
+      // Currents 影子源对比（只读诊断）：最近 24 小时三频道 Currents vs
+      // RSS 同频道条数/中文占比/图片率/最新时间。影子数据不参与页面展示。
+      if (pathname === "/api/currents-shadow" && req.method === "GET") {
+        return json(await getCurrentsShadowComparison(db));
       }
       if (pathname === "/api/health" && req.method === "GET") {
         return json({ ok: true, db: dbFileExists(), time: new Date().toISOString() });

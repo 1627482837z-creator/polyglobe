@@ -157,6 +157,30 @@ export type ReaderState =
   | "verified-failed"
   | "unverified"
   | "unresolvable";
+/**
+ * Currents API 影子源记录（2026-12-15 加）：每小时刷新后影子拉取
+ * cn/global/tech 三频道各记一行，只存对比统计与标题列表，
+ * 不参与页面新闻展示（主源仍是 Google News RSS）。只保留 7 天。
+ * 拉取失败也记一行（error 非空、计数为 0），失败本身就是对比数据。
+ */
+export const currentsShadow = sqliteTable("currents_shadow", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  /** 影子频道 id：cn / global / tech（tech 无 RSS 对应频道） */
+  channelId: text("channel_id").notNull(),
+  itemCount: integer("item_count").notNull().default(0),
+  chineseTitleCount: integer("chinese_title_count").notNull().default(0),
+  imageCount: integer("image_count").notNull().default(0),
+  /** 本批最新一条的发布时间（毫秒）；无有效时间时为 null。 */
+  latestPublishedAt: integer("latest_published_at"),
+  /** 本批平均发布时间差（分钟，观测时间 - 发布时间）；无有效时间时为 null。 */
+  avgAgeMinutes: real("avg_age_minutes"),
+  /** 标题列表 JSON（截断保存，见 currents.ts 的 TITLES_JSON_MAX_CHARS）。 */
+  titlesJson: text("titles_json").notNull().default("[]"),
+  /** 拉取失败原因；成功为 null。 */
+  error: text("error"),
+  /** 观测时间（毫秒）。 */
+  createdAt: integer("created_at").notNull(),
+});
 
 export type NewsItem = {
   /** 稳定 id：归一化后的原文/跳转 URL */

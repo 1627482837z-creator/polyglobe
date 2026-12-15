@@ -12,6 +12,7 @@ import {
   hasDirectRssConfig,
   type DirectCandidate,
 } from "./directSources";
+import { runCurrentsShadow } from "./currents";
 import { fetchGdeltTop10 } from "./gdelt";
 import {
   applyGoogleNewsResolution,
@@ -388,6 +389,11 @@ export async function refreshNews(): Promise<{
   refreshInFlight = run;
   try {
     const r = await run;
+    // Currents 影子源并行测试（2026-12-15）：主刷新完成后顺手影子拉取
+    // cn/global/tech 记对比数据。不 await、不参与展示；无 key 静默跳过，
+    // 失败只记 error 行（runCurrentsShadow 内部永不抛错），绝不拖慢或
+    // 影响主刷新结果。每日硬上限在 currents.ts 内防配额打爆。
+    void runCurrentsShadow(db).catch(() => undefined);
     return { ...r, shared: false };
   } finally {
     refreshInFlight = null;
