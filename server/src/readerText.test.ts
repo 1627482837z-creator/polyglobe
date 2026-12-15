@@ -61,6 +61,23 @@ test("publisher cards stop at paragraph boundaries, retain article text and numb
   expect(normalizeReaderText("<!--comp-->\\u0627\\u0644\\u0642\\u")).toBe("الق…");
 });
 
+test("Masry serialized lead keeps headings and numbered paragraphs once", () => {
+  const url = "https://www.almasryalyoum.com/news/details/4437756";
+  const tail = String.raw`\",\"article_custom_fields\":\"{\\\"seo_meta_keywords\\\":[\\\"\\\"],\\\"feat`;
+  const lead = "مقدمة <\\\\/h3> المادة 47. عنوان <\\\\/h3> 1-أ 2-ب <\\\\/ol> الخاتمة.";
+  const rest = ["المادة 47.", "1-أ", "2-ب", "الخاتمة."];
+  const input = [lead + tail, ...rest];
+  const result = cleanReaderParagraphs(input, url);
+  expect(result).toEqual(["مقدمة", rest[0], "عنوان", ...rest.slice(1)]);
+  expect(cleanReaderParagraphs(result, url)).toEqual(result);
+  expect(cleanReaderParagraphs(input, "https://example.org/")).toEqual(input);
+  expect(cleanReaderParagraphs([lead + tail, "فقرة أخرى", "خاتمة"], url))
+    .toEqual(["مقدمة", "المادة 47. عنوان", "1-أ 2-ب", "الخاتمة.", "فقرة أخرى", "خاتمة"]);
+  const prose = ['شرح "seo_meta_keywords": مثال', 'مثال ","article_custom_fields":{} نص'];
+  expect(cleanReaderParagraphs(prose, url)).toEqual(prose);
+  expect(cleanReaderParagraphs(['خبر.","article_custom_fields":{"seo_meta_title":[]}}'], url)).toEqual(["خبر."]);
+});
+
 const escaped = String.raw`\u0627\u0644\u0642\u0627\u0647\u0631\u0629 19.<\/p>`;
 test("Arabic reader text and nested encoding", () => {
   expect(normalizeReaderText(escaped)).toBe("القاهرة 19.");

@@ -36,6 +36,37 @@ export function isMasryArticle(url: string): boolean {
   } catch { return false; }
 }
 
+// Al Masry sometimes flattens a serialized article into the lead, followed
+// by the same text in separate paragraphs. The JSON tail can be truncated.
+function unpackMasryLead(paragraphs: string[]): string[] {
+  const first = paragraphs[0];
+  const boundary = /\\{0,3}",\s*\\{0,3}"article_custom_fields\\{0,3}"\s*:\s*\\{0,3}"?\{/.exec(first);
+  if (!boundary || !/"seo_meta_(?:keywords|description2|title)\\{0,8}"\s*:/.test(first.slice(boundary.index))) {
+    return paragraphs;
+  }
+  const blocks = first.slice(0, boundary.index).split(/<\\{1,3}\/(?:h[1-6]|ol|ul|p)>/i)
+    .map(s => s.trim()).filter(Boolean);
+  const rest = paragraphs.slice(1);
+  const body = blocks.join(" ");
+  if (rest.length < 2 || !body) return [...blocks, ...rest];
+
+  // Rebuild only on an exact ordered match. Retain all intervening prose
+  // and subheadings, even when they have no separate paragraph of their own.
+  const result: string[] = [];
+  let cursor = 0;
+  for (const paragraph of rest) {
+    const start = body.indexOf(paragraph, cursor);
+    if (start < 0) return [...blocks, ...rest];
+    const gap = body.slice(cursor, start).trim();
+    if (gap) result.push(gap);
+    result.push(paragraph);
+    cursor = start + paragraph.length;
+  }
+  const tail = body.slice(cursor).trim();
+  if (tail) result.push(tail);
+  return result;
+}
+
 export function cleanReaderParagraphs(input: string[], url: string): string[] {
   const masry = isMasryArticle(url);
   const paragraphs = input.map(raw => {
@@ -52,10 +83,13 @@ export function cleanReaderParagraphs(input: string[], url: string): string[] {
     if (rest.trim() && !numberedList && !rest.includes("(تفاصيل)") && !rest.includes("..")) return p;
     return p.slice(0, marker.index + marker[0].indexOf("أخبار")).trimEnd();
   }).filter(p => p.trim().length > 0);
-  if (paragraphs.length) paragraphs[0] = cleanYahooLead(paragraphs[0], url);
+  if (!masry || !paragraphs.length) {
+    if (paragraphs.length) paragraphs[0] = cleanYahooLead(paragraphs[0], url);
+    return paragraphs;
+  }
   // Some cached leads end partway through the next paragraph. Only remove
   // a verbatim duplicate after a sentence boundary; keep the complete paragraph.
-  if (masry && paragraphs.length > 1 && paragraphs[0].endsWith("…")) {
+  if (paragraphs.length > 1 && paragraphs[0].endsWith("…")) {
     const lead = paragraphs[0].slice(0, -1);
     const next = paragraphs[1];
     const start = lead.lastIndexOf(next.slice(0, 40));
@@ -64,5 +98,5 @@ export function cleanReaderParagraphs(input: string[], url: string): string[] {
       paragraphs[0] = lead.slice(0, start).trimEnd();
     }
   }
-  return paragraphs;
+  return unpackMasryLead(paragraphs);
 }
