@@ -1,4 +1,5 @@
 import cron from "node-cron";
+import { cleanReaderParagraphs } from "./readerText";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { ArticleError, contentStatusForCategory, fetchArticle } from "./article";
@@ -188,7 +189,7 @@ const server = Bun.serve({
             { force: url.searchParams.get("force") === "1" },
           );
           recordArticleOutcome(url.searchParams.get("source") ?? undefined, data.contentStatus === "SUCCESS_FULL");
-          return json(data);
+          return json({ ...data, paragraphs: cleanReaderParagraphs(data.paragraphs, data.finalUrl) });
         } catch (err) {
           recordArticleOutcome(url.searchParams.get("source") ?? undefined, false);
           if (err instanceof ArticleError) {

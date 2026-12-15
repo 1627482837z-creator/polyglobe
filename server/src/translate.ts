@@ -4,6 +4,7 @@ import { db } from "./db";
 import { normalizeUrl } from "./rss";
 import { decodeEntities } from "./decodeEntities";
 import { normalizeParagraphs } from "./htmlNormalize";
+import { cleanReaderParagraphs, isMasryArticle, stripTemplateMarkers } from "./readerText";
 import { ARTICLE_PARSER_VERSION, isCodeJunk } from "./article";
 import { articleTranslations, translations } from "./schema";
 
@@ -1030,7 +1031,8 @@ export async function translateArticle(
   }
   // 翻译输入与失败回退共用同一清洗：原始/实体编码 HTML 先规范化
   // 为纯净段落，标签不进翻译模型，回退展示的也是干净原文。
-  paragraphs = normalizeParagraphs(paragraphs.map((x) => decodeEntities(x)));
+  paragraphs = normalizeParagraphs(cleanReaderParagraphs(paragraphs.map(x => decodeEntities(x)), url));
+  if (!paragraphs.length) return { translated: [], fromCache: false, ok: false, provider: "none", warning: "未提取到可翻译正文" };
   if (sameLang(sourceLang, targetLang)) {
     return { translated: paragraphs, fromCache: false, ok: true, provider: "none" };
   }
@@ -1048,7 +1050,10 @@ export async function translateArticle(
     workIndex.set(i, workParas.length);
     workParas.push(p);
   });
-  const key = articleKey(url);
+  // Only this source had flattened related links. Bypass its legacy URL-only cache.
+  const key = isMasryArticle(url)
+    ? createHash("sha256").update(articleKey(url) + JSON.stringify(paragraphs)).digest("hex").slice(0, 24)
+    : articleKey(url);
   const now = Date.now();
   const rows = await db
     .select()
@@ -1066,7 +1071,7 @@ export async function translateArticle(
       if (
         Array.isArray(parsed) &&
         parsed.length === paragraphs.length &&
-        parsed.every((x) => typeof x === "string")
+        parsed.every((x) => typeof x === "string" && stripTemplateMarkers(x) === x)
       ) {
         cached = parsed as string[];
       }
@@ -1201,7 +1206,7 @@ export async function translateArticle(
           .filter((_, ci) => paraOfChunk[ci] === pi)
           .join(""),
       ),
-    ]).join(" "),
+    ]).map(stripTemplateMarkers).join(" "),
   );
   // 代码段原样透传回译文里，不参与整篇复检
   const translated = paragraphs.map((p, pi) =>
@@ -1210,6 +1215,7 @@ export async function translateArticle(
   // 整篇再校验一次：逐块都过但拼起来复读/串话的也不缓存不算成功；
   // 只检可翻译的段，代码段原样保留在两侧不影响比值/复读判断。
   if (
+    translatedWork.some(t => !t.trim()) ||
     !isPlausibleTranslation(workParas.join("\n"), translatedWork.join("\n"), targetLang)
   ) {
     recordStats(1, 0, now);

@@ -1,6 +1,19 @@
 import { expect, test } from "bun:test";
-import { normalizeReaderText } from "../../client/src/readerText";
+import { cleanReaderParagraphs, normalizeReaderText } from "./readerText";
 import { fetchArticle, translateArticle } from "../../client/src/api";
+
+test("publisher cards stop at paragraph boundaries, retain article text and numbering", () => {
+  const url = "https://www.almasryalyoum.com/news/details/4437756";
+  const text = "المادة 47. أخبار متعلقة عنوان (تفاصيل) عنوان آخر";
+  const raw = [text, "<!--comp--><!--for-->1- المادة<!--/for-->", "&lt;!--/it--&gt;", "Meta WhatsApp"];
+  const clean = cleanReaderParagraphs(raw, url);
+  expect(clean).toEqual(["المادة 47.", "1- المادة", "Meta WhatsApp"]);
+  expect(cleanReaderParagraphs(clean, url)).toEqual(clean);
+  expect(cleanReaderParagraphs([text], "https://example.org/")).toEqual([text]);
+  expect(cleanReaderParagraphs(["أخبار متعلقة بالاقتصاد", "中文<!--if-->正文<!--/if-->"], url))
+    .toEqual(["أخبار متعلقة بالاقتصاد", "中文正文"]);
+  expect(normalizeReaderText("<!--comp-->\\u0627\\u0644\\u0642\\u")).toBe("الق…");
+});
 
 const escaped = String.raw`\u0627\u0644\u0642\u0627\u0647\u0631\u0629 19.<\/p>`;
 test("Arabic reader text and nested encoding", () => {

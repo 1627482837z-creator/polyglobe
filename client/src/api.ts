@@ -1,5 +1,5 @@
 import type { EventExplanation } from "./explanation";
-import { normalizeReaderText } from "./readerText";
+import { cleanReaderParagraphs } from "../../server/src/readerText";
 
 export type ReaderState =
   | "verified-full"
@@ -383,7 +383,9 @@ export async function fetchArticle(
     throw err;
   }
   const article = data as Article;
-  return { ...article, paragraphs: article.paragraphs.map(normalizeReaderText) };
+  const paragraphs = cleanReaderParagraphs(article.paragraphs, article.finalUrl);
+  if (!paragraphs.length) throw new Error("未提取到可读正文，请查看原文。");
+  return { ...article, paragraphs };
 }
 
 /**

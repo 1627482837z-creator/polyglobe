@@ -627,6 +627,20 @@ describe("垃圾译文不缓存、毒缓存自愈（2026-12-11）", () => {
     expect(r2.fromCache).toBe(false);
   });
 
+  test("模板残留译文不命中，替换后可复用", async () => {
+    const url = uniqUrl();
+    await db.insert(articleTranslations).values({
+      articleKey: articleKey(url), lang: "zh-Hans",
+      translatedJson: JSON.stringify(["<!--comp-->" + goodText]), createdAt: Date.now(),
+    });
+    stubTexts(goodText, goodText);
+    const result = await translateArticle(url, ["<!--it-->" + faPara, "<!--/it-->"], "zh-Hans", "fa");
+    expect(result.ok).toBe(true);
+    expect(result.fromCache).toBe(false);
+    expect(result.translated.join("")).not.toContain("<!--");
+    expect((await translateArticle(url, [faPara], "zh-Hans", "fa")).fromCache).toBe(true);
+  });
+
   test("正文：已缓存的垃圾译文读取时被删并重翻，之后缓存好译文", async () => {
     const url = uniqUrl();
     await db.insert(articleTranslations).values({
