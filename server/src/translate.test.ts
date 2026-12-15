@@ -16,6 +16,9 @@ import { articleTranslations } from "./schema";
 import {
   UnsupportedLanguageError,
   articleKey,
+  articleContentKey,
+  translationSource,
+  itemKey,
   isPlausibleTranslation,
   isSupportedLang,
   isUntranslatableSegment,
@@ -29,6 +32,22 @@ import {
 } from "./translate";
 
 runMigrations();
+
+test("mixed feeds distinguish scripts without changing explicit Japanese or Arabic", () => {
+  expect(translationSource("全球新闻中文标题", "en", "global")).toBe("zh-Hans");
+  expect(translationSource("اخبار امروز ایران", "en", "ir")).toBe("fa");
+  expect(translationSource("日本経済新聞", "ja")).toBe("ja");
+  expect(translationSource("أخبار العالم", "ar")).toBe("ar");
+  expect(translationSource("AI 新品", "en")).toBe("en");
+});
+
+test("same URL cannot reuse translations for another revision or language", () => {
+  const url = "https://example.org/a";
+  expect(itemKey("global",url,"first")).not.toBe(itemKey("global",url,"next"));
+  expect(itemKey("global",url,"first","fr")).not.toBe(itemKey("global",url,"first","en"));
+  expect(articleContentKey(url,["A"],"en")).not.toBe(articleContentKey(url,["B"],"en"));
+  expect(articleContentKey(url,["A"],"en")).not.toBe(articleContentKey(url,["A"],"de"));
+});
 
 describe("splitIntoChunks", () => {
   test("短段落不切块", () => {
@@ -211,6 +230,31 @@ describe("正文翻译走标题链（2026-12-11）", () => {
   test("有 LLM key 时链路首位是 llm", () => {
     process.env.TRANSLATION_API_KEY = "test-key";
     expect(resolveChain()[0]).toBe("llm");
+  });
+
+  test("混合语言批次按来源拆分、保持顺序，同 URL 改标题后重新翻译", async () => {
+    process.env.TRANSLATION_API_KEY = "test-key";
+    const calls: string[] = [];
+    globalThis.fetch = (async (_, init) => {
+      const prompt = JSON.parse(String(init?.body)).messages[1].content as string;
+      calls.push(prompt);
+      const output = prompt.includes("Bonjour") ? "法语问候" : "英语问候";
+      return Response.json({ choices: [{ message: { content: JSON.stringify([output]) } }] });
+    }) as typeof fetch;
+    const items = [
+      {channelId:"global", url:uniqUrl(), sourceLang:"fr", title:"Bonjour"},
+      {channelId:"global", url:uniqUrl(), sourceLang:"en", title:"中文新闻标题"},
+      {channelId:"global", url:uniqUrl(), sourceLang:"en", title:"Hello"},
+    ];
+    const first = await translateTitles(items, "zh-Hans");
+    expect(first.results.map(r=>r.translated)).toEqual(["法语问候","中文新闻标题","英语问候"]);
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toContain("Source language: fr");
+    expect(calls[1]).toContain("Source language: en");
+    await translateTitles(items, "zh-Hans");
+    expect(calls).toHaveLength(2);
+    await translateTitles([{...items[2],title:"Hello again"}], "zh-Hans");
+    expect(calls).toHaveLength(3);
   });
 
   test("Google 成功即停，不调 MyMemory", async () => {
@@ -630,7 +674,7 @@ describe("垃圾译文不缓存、毒缓存自愈（2026-12-11）", () => {
   test("模板残留译文不命中，替换后可复用", async () => {
     const url = uniqUrl();
     await db.insert(articleTranslations).values({
-      articleKey: articleKey(url), lang: "zh-Hans",
+      articleKey: articleContentKey(url, [faPara], "fa"), lang: "zh-Hans",
       translatedJson: JSON.stringify(["<!--comp-->" + goodText]), createdAt: Date.now(),
     });
     stubTexts(goodText, goodText);
@@ -644,7 +688,7 @@ describe("垃圾译文不缓存、毒缓存自愈（2026-12-11）", () => {
   test("正文：已缓存的垃圾译文读取时被删并重翻，之后缓存好译文", async () => {
     const url = uniqUrl();
     await db.insert(articleTranslations).values({
-      articleKey: articleKey(url),
+      articleKey: articleContentKey(url, [faPara], "fa"),
       lang: "zh-Hans",
       translatedJson: JSON.stringify([garbageText]),
       createdAt: Date.now(),

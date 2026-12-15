@@ -617,7 +617,7 @@ async function refreshNewsInner(startedAt: number): Promise<{
     const liveKeys = new Set<string>();
     for (const row of rows) {
       const items = JSON.parse(row.itemsJson) as NewsItem[];
-      for (const it of items) liveKeys.add(itemKey(row.channelId, it.url));
+      for (const it of items) liveKeys.add(itemKey(row.channelId, it.url, it.title, CHANNEL_MAP[row.channelId]?.lang));
     }
     const cached = await db.select({ itemKey: translations.itemKey }).from(translations);
     const stale = [...new Set(cached.map((c) => c.itemKey))].filter(

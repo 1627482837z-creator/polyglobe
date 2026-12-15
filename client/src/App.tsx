@@ -549,12 +549,14 @@ export default function App() {
   // 正文翻译失败时存服务端返回的真实 warning（质量校验/额度/服务不可用
   // 服务端已区分），前端不再写死“免费额度不足”误导排查
   const [readerTranslateWarning, setReaderTranslateWarning] = useState<string | null>(null);
+  const readerRequest = useRef(0);
   useEffect(() => {
+    readerRequest.current++;
     setReaderTranslated(null);
     setReaderShowTranslated(false);
     setReaderTranslating(false);
     setReaderTranslateWarning(null);
-  }, [reader?.item.url]);
+  }, [reader?.item.url, targetLang]);
   const channelLangOf = useCallback(
     (item: NewsItem) =>
       channels.find((c) => c.items.some((i) => i.url === item.url))?.lang ?? "en",
@@ -568,6 +570,7 @@ export default function App() {
       setReaderShowTranslated((v) => !v);
       return;
     }
+    const request = ++readerRequest.current;
     setReaderTranslating(true);
     setReaderTranslateWarning(null);
     try {
@@ -577,6 +580,7 @@ export default function App() {
         targetLang,
         channelLangOf(r.item),
       );
+      if (request !== readerRequest.current) return;
       if (!res.ok) {
         // 诚实降级：失败留原文，显示服务端真实失败原因（不编译文）
         setReaderTranslateWarning(
@@ -587,6 +591,7 @@ export default function App() {
       setReaderTranslated(res.translated);
       setReaderShowTranslated(true);
     } catch (err) {
+      if (request !== readerRequest.current) return;
       // 服务端 400 等错误由 api.ts toJson 抛成 Error(message=服务端 error)，
       // 透传真实原因（如“正文过长”）；只有 fetch 本身失败（TypeError，
       // 断网/DNS）才显示网络异常，不再写死误导排查（2026-12-13）。
@@ -598,7 +603,7 @@ export default function App() {
         `正文翻译失败（${detail}），当前显示原文，未编造译文。`,
       );
     } finally {
-      setReaderTranslating(false);
+      if (request === readerRequest.current) setReaderTranslating(false);
     }
   }, [reader, targetLang, readerTranslated, channelLangOf]);
 

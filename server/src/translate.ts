@@ -4,7 +4,7 @@ import { db } from "./db";
 import { normalizeUrl } from "./rss";
 import { decodeEntities } from "./decodeEntities";
 import { normalizeParagraphs } from "./htmlNormalize";
-import { cleanReaderParagraphs, isMasryArticle, stripTemplateMarkers } from "./readerText";
+import { cleanReaderParagraphs, stripTemplateMarkers } from "./readerText";
 import { ARTICLE_PARSER_VERSION, isCodeJunk } from "./article";
 import { articleTranslations, translations } from "./schema";
 
@@ -113,8 +113,22 @@ export function isSupportedLang(lang: string): lang is SupportedLang {
 }
 
 /** 标题的稳定缓存键：取 URL 的 SHA-256 前 24 位。 */
-export function itemKey(channelId: string, url: string): string {
-  return `${channelId}:${createHash("sha256").update(url).digest("hex").slice(0, 24)}`;
+export function itemKey(channelId: string, url: string, title: string, lang = "en"): string {
+  const content = JSON.stringify([url, decodeEntities(title), translationSource(title, lang, channelId)]);
+  return channelId + ":" + createHash("sha256").update(content).digest("hex").slice(0, 24);
+}
+
+// Override English defaults only for high-confidence mixed-feed scripts.
+export function translationSource(text: string, declared: string, channelId?: string): string {
+  if (declared !== "en") return declared;
+  const sample = text.slice(0, 2048);
+  const letters = sample.match(/\p{L}/gu)?.length ?? 0;
+  const dominant = (re: RegExp) => (sample.match(re)?.length ?? 0) >= Math.max(5, letters * .65);
+  if (!/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(sample) && dominant(/\p{Script=Han}/gu)) return "zh-Hans";
+  if (dominant(/\p{Script=Arabic}/gu)) {
+    if (channelId === "ir" || /[پچژگ]/.test(sample)) return "fa";
+  }
+  return declared;
 }
 
 /** MyMemory / Google 用的语言代码映射。 */
@@ -725,11 +739,12 @@ export async function translateTitles(
   const now = Date.now();
   // 输入先清 HTML 实体：&ldquo; 原样送翻译会原样出现在译文里
   // （2026-12-11 实测），解成 “ 再翻；回原文时也回干净的原文。
-  items = items.map((it) => ({ ...it, title: decodeEntities(it.title) }));
+  items = items.map(it => ({ ...it, sourceLang: translationSource(it.title, it.sourceLang ?? "en", it.channelId) }));
   const results: TranslateResult[] = [];
   const missed: (TranslateItem & { key: string })[] = [];
   for (const item of items) {
-    const key = itemKey(item.channelId, item.url);
+    const key = itemKey(item.channelId, item.url, item.title, item.sourceLang);
+    item.title = decodeEntities(item.title);
     // 源语言与目标语言相同（如中文新闻译成中文）时不调接口：直接返回原文，
     // 既省额度，也避免 MyMemory 对同语言返回错误文案。
     if (sameLang(item.sourceLang ?? "en", targetLang)) {
@@ -848,14 +863,20 @@ export async function translateTitles(
     chunkSize = 50,
   ) {
     const succeeded = new Set<string>();
-    for (let i = 0; i < remaining.length; i += chunkSize) {
-      const chunk = remaining.slice(i, i + chunkSize);
+    const groups = new Map<string, typeof remaining>();
+    for (const item of remaining) {
+      const lang = item.sourceLang ?? "en";
+      if (!groups.has(lang)) groups.set(lang, []);
+      groups.get(lang)!.push(item);
+    }
+    for (const group of groups.values()) for (let i = 0; i < group.length; i += chunkSize) {
+      const chunk = group.slice(i, i + chunkSize);
       const batch = await fn(
         chunk.map((m) => m.title),
         chunk[0].sourceLang ?? "en",
         targetLang,
       ).catch(() => null);
-      if (batch) {
+      if (batch && batch.length === chunk.length) {
         for (let j = 0; j < chunk.length; j++) {
           if (!isPlausibleTranslation(chunk[j].title, batch[j], targetLang)) {
             if (typeof batch[j] === "string" && batch[j].trim()) validationRejected = true;
@@ -936,6 +957,11 @@ export function articleKey(url: string): string {
     .update(`parser-v${ARTICLE_PARSER_VERSION}:${normalizeUrl(url)}`)
     .digest("hex")
     .slice(0, 24);
+}
+
+export function articleContentKey(url: string, paragraphs: string[], sourceLang: string): string {
+  return createHash("sha256").update(JSON.stringify([articleKey(url), sourceLang, paragraphs]))
+    .digest("hex").slice(0, 24);
 }
 
 /**
@@ -1033,6 +1059,7 @@ export async function translateArticle(
   // 为纯净段落，标签不进翻译模型，回退展示的也是干净原文。
   paragraphs = normalizeParagraphs(cleanReaderParagraphs(paragraphs.map(x => decodeEntities(x)), url));
   if (!paragraphs.length) return { translated: [], fromCache: false, ok: false, provider: "none", warning: "未提取到可翻译正文" };
+  sourceLang = translationSource(paragraphs.slice(0, 3).join(" "), sourceLang);
   if (sameLang(sourceLang, targetLang)) {
     return { translated: paragraphs, fromCache: false, ok: true, provider: "none" };
   }
@@ -1050,10 +1077,7 @@ export async function translateArticle(
     workIndex.set(i, workParas.length);
     workParas.push(p);
   });
-  // Only this source had flattened related links. Bypass its legacy URL-only cache.
-  const key = isMasryArticle(url)
-    ? createHash("sha256").update(articleKey(url) + JSON.stringify(paragraphs)).digest("hex").slice(0, 24)
-    : articleKey(url);
+  const key = articleContentKey(url, paragraphs, sourceLang);
   const now = Date.now();
   const rows = await db
     .select()
