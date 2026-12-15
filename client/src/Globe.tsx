@@ -1328,12 +1328,13 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       };
       collect(st.labelGroup, st.labelGroup.visible);
       collect(st.issGroup, st.issGroup.visible);
-      // 优先级：选中的先，其余按朝向降序
+      // Keep the selected country first, then prioritize unread news at a similar angle.
       const selectedId = propsRef.current.selectedId;
+      const score = (entry: typeof entries[number]) => entry.facing + (entry.hasNew && entry.facing >= .6 ? .12 : 0);
       entries.sort((a, b) => {
         const aSel = a.channelId === selectedId ? 1 : 0;
         const bSel = b.channelId === selectedId ? 1 : 0;
-        return bSel - aSel || b.facing - a.facing;
+        return bSel - aSel || score(b) - score(a);
       });
       const kept: { x: number; y: number; w: number; h: number }[] = [];
       const pad = collisionPadding(rect.width);
@@ -1343,12 +1344,12 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         const h = e.baseH * pxPerUnit * perspective;
         const isSel = e.channelId !== undefined && e.channelId === selectedId;
         const major=isSel || e.hasNew || e.channelId==="__europe_cluster" || !e.channelId;
-        const weight=e.channelId==="__europe_cluster"?1-region:(e.s.userData.grouped?region:1)*(major?1:st.dragging?0:region*(.75+.25*detail));
+        const coverage = e.channelId === "__europe_cluster" ? 1 - region : e.s.userData.grouped ? region : 1;
+        const weight = coverage * (major ? 1 : .75 + .25 * detail);
         if(weight===0){e.s.visible=false;continue;}
         const collides = kept.some(
           (k) => Math.abs(e.sx - k.x) < (w + k.w) / 2 + pad.x && Math.abs(e.sy - k.y) < (h + k.h) / 2 + pad.y,
         );
-        if (!collides || isSel) kept.push({ x: e.sx, y: e.sy, w, h });
         const marginPx = Math.min(
           e.sx - w / 2 - rect.left,
           rect.right - (e.sx + w / 2),
@@ -1361,6 +1362,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           collides,
           isSelected: isSel,
         });
+        if (!collides && visible && opacity * weight > .12) kept.push({ x: e.sx, y: e.sy, w, h });
         (e.s.material as THREE.SpriteMaterial).opacity = opacity*weight;
         e.s.visible = visible && weight>.02;
         const k = 0.82 + 0.18 * Math.min(1, opacity);
@@ -1565,10 +1567,10 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         detail+=THREE.MathUtils.clamp(targetDetail-detail,-step,step);
         st.lastLabelKey=null;
       }
-      const particles=p.layers.particles && !st.reducedMotion && !st.pointers.size && particleRatio>0;
+      const showHeat = p.layers.particles && !st.reducedMotion && particleRatio > 0;
+      const particles = showHeat && !st.pointers.size;
       const tick=Math.floor(now/40);
       if (active || fading || st.dirty || (particles && lastTick!==tick)) {
-        if(st.pointers.size) st.lastLabelKey=null;
         updateLabelFacing();
         // 弧线微动：减速模式下固定 0.3 不脉动。
         // （2.0 第二阶段：弧线已合批为一条 LineSegments，单材质整体脉动；
@@ -1598,7 +1600,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           lastHeatKey=heatKey;
           if(heatKey) heat.rebuild(p.channels,mobile);
         }
-        heat.tick(now,particles?particleRatio:0,!!(st.focusAnim||st.hoverSlow||p.detailOpen||targetDetail),renderer.getPixelRatio());
+        heat.tick(now,showHeat?particleRatio:0,!!(st.focusAnim||st.hoverSlow||p.detailOpen||targetDetail),renderer.getPixelRatio());
         lastTick=tick;
         for(const child of markerGroup.children){
           const sprite=child as THREE.Sprite;
