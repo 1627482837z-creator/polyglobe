@@ -9,6 +9,7 @@ import {
   MAX_PER_SOURCE,
   MAX_SUPPLEMENT_PER_CHANNEL,
   fetchDirectCandidates,
+  supplementalFeed,
   hasDirectRssConfig,
   type DirectCandidate,
 } from "./directSources";
@@ -20,9 +21,10 @@ import {
 } from "./googleNews";
 import { pruneHotData, recordSnapshotHistory } from "./hot";
 import { fetchChannelTop10, normalizeUrl } from "./rss";
-import { channelSnapshots, feedBodies, translations, type NewsItem } from "./schema";
+import { channelSnapshots, translations, type NewsItem } from "./schema";
 import { itemKey } from "./translate";
-import { qualifySummary } from "./summaryGovernance";
+import { prunePublisherBodies, storePublisherFeeds } from "./publisherFeed";
+import { summarySourcesConsistent } from "./summaryGovernance";
 import { clusterChannels } from "./events";
 import { recordReaderObservation } from "./readerObservation";
 
@@ -127,7 +129,7 @@ export async function getGlobeData(since?: string, opts: { observe?: boolean } =
   // 版本号含最新判定时间：正文抓取回写判定后，since 轮询也能拿到降级后的列表
   const revision = await verdictRevision();
   const asOf = versionFrom(Math.max(maxFetched, revision.latest) || Date.now());
-  const version = [maxFetched, revision.latest, revision.active, revision.full, revision.summaries].join(".");
+  const version = [maxFetched, revision.latest, revision.active, revision.full, revision.summaries, revision.feedBodies].join(".");
   if (since && since === version) {
     return { unchanged: true, version };
   }
@@ -318,7 +320,7 @@ export function mergeSupplements(
       articleReadable: true,
       // P0.1：标题补链同源候选的 RSS 摘要可继承（同题同源），供全文
       // 失败时 summary-only 降级；条目已有摘要时不覆盖。
-      ...(!it.summary && m.candidate.summary
+      ...(!it.summary && m.candidate.summary && it.source && summarySourcesConsistent(it.source, m.candidate.source)
         ? { summary: m.candidate.summary, summaryKind: m.candidate.summaryKind }
         : {}),
     };
@@ -502,8 +504,9 @@ async function refreshNewsInner(startedAt: number): Promise<{
         // 匹配率实测（2026-12-10 23:30 线上数据）：完整池严格 3/30、前缀 1/30；
         // 只拿每源前 5 条时严格 0/30。单个源失败不影响频道；主源、备用源
         // 都走同一套补充逻辑。
+        let candidates: DirectCandidate[] = [];
         try {
-          const candidates = await fetchDirectCandidates(ch.id);
+          candidates = await fetchDirectCandidates(ch.id);
           items = mergeSupplements(items, candidates, { directFirst: hasDirectRssConfig(ch.id) });
         } catch (err) {
           console.warn(
@@ -563,36 +566,12 @@ async function refreshNewsInner(startedAt: number): Promise<{
               newUrlsJson: JSON.stringify(newUrls),
             },
           });
-        // RSS 摘要落 feed_bodies（阶段2）：全文失败时按 URL 降级展示摘要，
-        // 键含 canonical/original/url，Google News 条目解析出真实 URL 后也能命中。
+        // Official RSS supplements are kept outside the public channel snapshot.
         try {
-          for (const it of items) {
-            if (!it.summary) continue;
-            // 第三批入库双重核对：标题回声/标题来源不一致不落库
-            if (
-              !qualifySummary({
-                paragraphs: [it.summary],
-                storedTitle: it.title,
-                storedSource: it.source,
-                expectedTitle: it.title,
-                expectedSource: it.source,
-              }).qualified
-            )
-              continue;
-            for (const u of [it.canonicalUrl, it.originalUrl, it.url]) {
-              if (!u) continue;
-              const values = {
-                urlKey: normalizeUrl(u), title: it.title, source: it.source,
-                paragraphsJson: JSON.stringify([it.summary]),
-                imagesJson: "[]", fetchedAt,
-                summaryKind: it.summaryKind ?? null,
-              };
-              await db.insert(feedBodies).values(values)
-                .onConflictDoUpdate({ target: feedBodies.urlKey, set: values });
-            }
-          }
+          const extra = await supplementalFeed(items, deadline);
+          await storePublisherFeeds(items, [...candidates, ...extra], fetchedAt);
         } catch (err) {
-          console.warn(`[news] ${ch.id} RSS摘要落库失败（不影响快照）：${(err as Error).message}`);
+          console.warn(`[news] ${ch.id} RSS补充内容落库失败（不影响快照）：${(err as Error).message}`);
         }
         // 热点发现 A 路：写快照成功后，把该频道 items 逐条记入历史
         // （无关键词的不记；历史写入失败不影响本频道已更新，记日志即可）。
@@ -623,10 +602,16 @@ async function refreshNewsInner(startedAt: number): Promise<{
   try {
     const rows = await db.select().from(channelSnapshots);
     const liveKeys = new Set<string>();
+    const liveFeeds = new Set<string>();
     for (const row of rows) {
       const items = JSON.parse(row.itemsJson) as NewsItem[];
-      for (const it of items) liveKeys.add(itemKey(row.channelId, it.url, it.title, CHANNEL_MAP[row.channelId]?.lang));
+      for (const it of items) {
+        liveKeys.add(itemKey(row.channelId, it.url, it.title, CHANNEL_MAP[row.channelId]?.lang));
+        liveFeeds.add(normalizeUrl(it.canonicalUrl || it.originalUrl || it.url));
+      }
     }
+    await prunePublisherBodies(liveFeeds, Date.now()).catch(err =>
+      console.warn("[news] RSS 正文缓存清理失败", (err as Error).message));
     const cached = await db.select({ itemKey: translations.itemKey }).from(translations);
     const stale = [...new Set(cached.map((c) => c.itemKey))].filter(
       (k) => !liveKeys.has(k),

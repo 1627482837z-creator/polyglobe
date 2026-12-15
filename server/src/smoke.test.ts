@@ -78,6 +78,33 @@ test("来源诊断按线上去重口径聚合，不写观察记录、不改变�
   } finally { conn.close(); }
 });
 
+test("阅读接口在旧 403 后返回 RSS 正文，来源不匹配时保留原失败", async () => {
+  const conn = new Database(`${DB_DIR}/app.db`);
+  const url = "https://rss-fixture.example.org/railway", source = "Fixture Daily", title = "Station access changes";
+  const now = Date.now();
+  const paragraphs = [
+    "The station will add new ramps to the main entrance. ",
+    "Workers will renew the footbridge above the tracks. ",
+    "The council will publish this month's timetable online. ",
+  ].map(p => p.repeat(5).trim());
+  try {
+    conn.run(`INSERT INTO article_verdicts (url_key, verdict, category, http_status, checked_at, expires_at)
+      VALUES (?, 'failed', 'blocked', 403, ?, ?)`, [url, now, now + 3600_000]);
+    conn.run(`INSERT INTO feed_bodies (url_key, title, source, paragraphs_json, fetched_at, summary_kind)
+      VALUES (?, ?, ?, ?, ?, 'rss-body')`, [url, title, source, JSON.stringify(paragraphs), now]);
+  } finally { conn.close(); }
+  const params = new URLSearchParams({ url, title, source });
+  const read = () => fetch(`${BASE}/api/article?${params}`);
+  const ok = await read();
+  expect(ok.status).toBe(200);
+  expect(await ok.json()).toMatchObject({ contentStatus: "SUCCESS_SUMMARY", summaryKind: "rss-body",
+    summaryOnly: true, paragraphs, fetchAttempts: ["negative-cache", "rss-body"] });
+  params.set("source", "Unrelated media");
+  const mismatch = await read();
+  expect(mismatch.status).toBe(502);
+  expect(await mismatch.json()).toMatchObject({ cachedFailure: true, httpStatus: 403, fetchAttempts: ["negative-cache"] });
+});
+
 describe("GET /api/globe-data", () => {
   test("返回 34 个频道（内置种子快照已加载），带 refreshing/pending", async () => {
     const r = await fetch(`${BASE}/api/globe-data`);

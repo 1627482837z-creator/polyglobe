@@ -3,11 +3,11 @@ import type { NewsItem } from "./schema";
 // Use the same deduplicated, verdict-overlaid articles displayed by the client.
 // Counts are article states, never HTTP requests, clicks or cumulative totals.
 type Snapshot = { id: string; items: NewsItem[] };
-type Entry = Pick<NewsItem, "readerState" | "articleFailureCategory" | "articleHttpStatus" | "summaryKind">;
+type Entry = Pick<NewsItem, "readerState" | "articleFailureCategory" | "articleHttpStatus" | "summaryKind" | "articleFeedBody">;
 
 function stats(items: Entry[]) {
   let full = 0, summary = 0, failed = 0, pending = 0, unresolved = 0;
-  let rssContent = 0, rssDescription = 0;
+  let rssContent = 0, rssDescription = 0, feedBody = 0;
   const reasons = new Map<string, number>();
   const http = new Map<number, number>();
   for (const it of items) {
@@ -16,7 +16,7 @@ function stats(items: Entry[]) {
     switch (it.readerState) {
       case "verified-full": full++; continue;
       case "unresolvable": unresolved++; continue;
-      case "summary-only": summary++; break;
+      case "summary-only": if (it.articleFeedBody) feedBody++; else summary++; break;
       case "verified-failed": failed++; break;
       default: pending++; continue;
     }
@@ -27,11 +27,11 @@ function stats(items: Entry[]) {
     if (code) http.set(code, (http.get(code) ?? 0) + 1);
   }
   const total = items.length;
-  const checked = full + summary + failed;
+  const checked = full + feedBody + summary + failed;
   return {
-    total, checked, full, summary, failed, pending, unresolved,
+    total, checked, full, feedBody, summary, failed, pending, unresolved,
     fullCoverage: total ? full / total : null,
-    readableCoverage: total ? (full + summary) / total : null,
+    readableCoverage: total ? (full + feedBody + summary) / total : null,
     fullAmongChecked: checked ? full / checked : null,
     fullFailureReasons: Object.fromEntries(reasons),
     fullFailureHttp: Object.fromEntries(http),

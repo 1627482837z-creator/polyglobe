@@ -216,7 +216,7 @@ function ReaderStateBadge({ item }: { item: NewsItem }) {
     const older = item.articleCheckedAt && Date.now() - Date.parse(item.articleCheckedAt) >= 3600000;
     return <span className="badge-readable" title={[tip, fullReadHint(item)].filter(Boolean).join(" · ")}>{older ? "曾验证全文" : "已验证全文"}</span>;
   }
-  if (st === "summary-only") return <span className="badge-external" title={tip}>仅摘要</span>;
+  if (st === "summary-only") return <span className="badge-external" title={tip}>{item.articleFeedBody ? "RSS 正文" : "仅摘要"}</span>;
   if (st === "unverified")
     return (
       <span className="badge-readable" title={tip}>
@@ -588,7 +588,7 @@ export default function App() {
     setReaderShowTranslated(false);
     setReaderTranslating(false);
     setReaderTranslateWarning(null);
-  }, [reader?.item.url, targetLang]);
+  }, [reader?.item.url, reader?.article, targetLang]);
   const channelLangOf = useCallback(
     (item: NewsItem) =>
       channels.find((c) => c.items.some((i) => i.url === item.url))?.lang ?? "en",
@@ -767,7 +767,8 @@ export default function App() {
       else if (st === "unverified") counts.unverified++;
       else counts.unresolvable++;
     }
-    return counts;
+    const feedLabel = items.some(it => it.articleFeedBody) ? "RSS 补充" : "仅摘要";
+    return { ...counts, feedLabel };
   }, [renderDetailChannel]);
   const globalChannel = channels.find((c) => c.id === "global");
   // 全球流只同步时间筛选（简约不堆控件），来源/状态筛选仅详情卡。
@@ -1784,7 +1785,7 @@ export default function App() {
                 </h2>
                 <div className="detail-meta">
                   更新于 {fmtTime(renderDetailChannel.fetchedAt)} · {renderDetailChannel.en}
-                  {` · 已验证全文 ${detailCounts.verifiedFull} · 仅摘要 ${detailCounts.summaryOnly} · 待验证 ${detailCounts.unverified} · 已验证失败 ${detailCounts.verifiedFailed} · 无法解析 ${detailCounts.unresolvable} / 共 ${renderDetailChannel.items.length} 篇`}
+                  {` · 已验证全文 ${detailCounts.verifiedFull} · ${detailCounts.feedLabel} ${detailCounts.summaryOnly} · 待验证 ${detailCounts.unverified} · 已验证失败 ${detailCounts.verifiedFailed} · 无法解析 ${detailCounts.unresolvable} / 共 ${renderDetailChannel.items.length} 篇`}
                   {targetLang !== "orig" && <> · {translateRateText}</>}
                 </div>
                 {renderDetailChannel.supplyLimited && (
@@ -1822,7 +1823,7 @@ export default function App() {
                     )}
                   </div>
                   <div className="filter-row" role="group" aria-label="阅读状态筛选">
-                    {([["verified-full", `已验证全文 ${detailCounts.verifiedFull}`], ["summary-only", `仅摘要 ${detailCounts.summaryOnly}`], ["unverified", `待验证 ${detailCounts.unverified}`], ["verified-failed", `已验证失败 ${detailCounts.verifiedFailed}`], ["unresolvable", `无法解析 ${detailCounts.unresolvable}`]] as const).map(([v, label]) => (
+                    {([["verified-full", `已验证全文 ${detailCounts.verifiedFull}`], ["summary-only", `${detailCounts.feedLabel} ${detailCounts.summaryOnly}`], ["unverified", `待验证 ${detailCounts.unverified}`], ["verified-failed", `已验证失败 ${detailCounts.verifiedFailed}`], ["unresolvable", `无法解析 ${detailCounts.unresolvable}`]] as const).map(([v, label]) => (
                       <button key={v} type="button" className={`chip ${newsFilter.states.includes(v) ? "active" : ""}`}
                         aria-pressed={newsFilter.states.includes(v)}
                         onClick={() => updateFilter({ states: newsFilter.states.includes(v) ? newsFilter.states.filter((x) => x !== v) : [...newsFilter.states, v] })}>{label}</button>
@@ -1873,7 +1874,7 @@ export default function App() {
                       if (st === "verified-failed")
                         return `已验证抓取失败：${it.articleFailureLabel ?? "抓取失败"}${it.articleHttpStatus ? `（HTTP ${it.articleHttpStatus}）` : ""}，负缓存有效期内点开不重复请求原文站，阅读弹窗里点重试可强制重新抓取`;
                       if (st === "verified-full") return fullReadHint(it);
-                      if (st === "summary-only") return "全文抓取失败，仅有合格摘要（非全文）";
+                      if (st === "summary-only") return it.articleFeedBody ? "可读媒体 RSS 正文，未核实网页全文" : "全文抓取失败，仅有合格摘要（非全文）";
                       if (st === "unverified")
                         return "已拿到真实地址，正文尚未验证，点开在站内尝试阅读原文（原站可能反爬/付费墙）";
                       return "这篇的真实地址解析失败，站内读不了正文，点开会明确说明原因";
@@ -1952,7 +1953,7 @@ export default function App() {
                   {renderReader.item.source} · {fmtItemTime(renderReader.item)}{" "}
                   {renderReader.status === "ready" && renderReader.article ? (
                     renderReader.article.summaryOnly ? (
-                      <span className="badge-external">仅摘要</span>
+                      <span className="badge-external">{renderReader.article.summaryKind === "rss-body" ? "RSS 正文" : "仅摘要"}</span>
                     ) : (
                       <span className="badge-readable">已验证全文</span>
                     )
@@ -1965,7 +1966,7 @@ export default function App() {
                     ? ` · 原文发表于 ${fmtTime(renderReader.article.publishedAt)}`
                     : ""}
                   {renderReader.article
-                    ? ` · 正文抓取于 ${fmtTime(renderReader.article.fetchedAt)}`
+                    ? ` · ${renderReader.article.summaryOnly ? "RSS 更新于" : "正文抓取于"} ${fmtTime(renderReader.article.fetchedAt)}`
                     : ""}
                   {renderReader.channelId && (
                     <>
@@ -2006,12 +2007,6 @@ export default function App() {
                 </span>
               </div>
             )}
-            {renderReader.status === "ready" && renderReader.article?.summaryOnly && (
-              <div className="notice" role="status">
-                以下为 RSS 摘要（非全文，不计入全文成功率）。全文抓取失败：
-                {renderReader.article.fullTextFailure ?? "原因未知"}。可点原文链接看全文，或稍后重试。
-              </div>
-            )}
             {/* 阶段2.3：背景解释区挂阅读弹窗；开关关/无数据时不渲染，与阶段1一致 */}
             <ExplanationBlock
               explanation={renderReader.item.explanation}
@@ -2034,6 +2029,15 @@ export default function App() {
               )}
               {renderReader.status === "ready" && renderReader.article && (
                 <>
+                  {renderReader.article.summaryOnly && (
+                    <div className="reader-feed-note">
+                      <span role="status">{renderReader.article.summaryKind === "rss-body"
+                        ? "以下正文来自媒体 RSS，内容可能与网页全文有差异。"
+                        : "目前只能显示媒体 RSS 提供的摘要。"}</span>
+                      <button type="button" className="btn small" onClick={retryArticle}>重试网页全文</button>
+                      <details><summary>网页抓取详情</summary>{renderReader.article.fullTextFailure ?? "原因未知"}</details>
+                    </div>
+                  )}
                   {renderReader.article.images.length > 0 && (
                     <img
                       className="reader-img"
@@ -2059,7 +2063,8 @@ export default function App() {
                     {renderReader.article.canonicalUrl &&
                       renderReader.article.canonicalUrl !== renderReader.article.finalUrl &&
                       `（规范地址：${new URL(renderReader.article.canonicalUrl).hostname}）`}
-                    {renderReader.article.summaryOnly ? "（以上为 RSS 摘要，非全文）" : "（站内为服务端提炼的正文，可能略有删减）"}
+                    {renderReader.article.summaryKind === "rss-body" ? "（来源为媒体 RSS）"
+                      : renderReader.article.summaryOnly ? "（以上为 RSS 摘要，非全文）" : "（站内为服务端提炼的正文，可能略有删减）"}
                   </div>
                 </>
               )}

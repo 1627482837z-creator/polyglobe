@@ -22,6 +22,7 @@ import { db } from "./db";
 import { decodeEntities } from "./decodeEntities";
 import { htmlToTextParagraphs, normalizeHtmlText } from "./htmlNormalize";
 import { normalizeUrl } from "./rss";
+import { cleanReaderParagraphs } from "./readerText";
 import {
   resolveArticleUrl,
   extractPageTitle,
@@ -60,7 +61,7 @@ export type ArticleResult = {
   parserVersion: number;
   contentStatus: ArticleContentStatus;
   extraction?: { strategy: string; pollutionRate: number };
-  /** SUCCESS_SUMMARY 时为 true：只是 RSS 摘要，不是全文 */
+  /** SUCCESS_SUMMARY 包含媒体 RSS 正文和摘要，都不计入已验证网页全文。 */
   summaryOnly?: boolean;
   /** 摘要来源类型（第三批）：SUCCESS_SUMMARY 时返回，永不计全文 */
   summaryKind?: SummaryKind;
@@ -840,7 +841,37 @@ export function contentStatusForCategory(
 export type QualifiedSummary = {
   paragraphs: string[];
   summaryKind: SummaryKind;
+  fetchedAt: number;
 };
+
+const FEED_TEASER_END = /(?:\.{3}|…|\[\.{3}\]|read (?:more|the full story)|continue reading|seguir leyendo|leer m[aá]s)\s*[.>›»]*$/i;
+
+/** An intact publisher RSS body is useful even when HTML retrieval fails.
+ * Never promote a description, truncated preview or news-aggregator list. */
+export function validFeedBody(paragraphs: string[]): boolean {
+  if (paragraphs.length > 60 || paragraphs.some(p => !p.trim() || p.length > 2000)) return false;
+  const text = paragraphs.join("\n");
+  return text.length <= 60_000 && truncatedContentIsReadable(paragraphs)
+    && !PAYWALL_HINT_RE.test(text) && !assessPollution(paragraphs)
+    && !FEED_TEASER_END.test(text)
+    && !/(?:<!--|<\\+\/|article_custom_fields|seo_meta_keywords|HTML_TAG_(?:START|END))/i.test(text);
+}
+
+export function extractFeedBody(raw: string, title: string, url: string): string[] | null {
+  if (!raw || raw.length > 120_000 || PAYWALL_HINT_RE.test(raw)) return null;
+  const blocks = htmlToTextParagraphs(raw).filter(t =>
+    !/^The post .+ appeared first on .+\.$/i.test(t)
+    && !/^The Astana Times provides news and information from Kazakhstan/i.test(t));
+  if (blocks.length > 60 || blocks.some(p => p.length > 2000) || FEED_TEASER_END.test(blocks.at(-1) ?? "")) return null;
+  const anchors = raw.match(/<a\b/gi)?.length ?? 0;
+  if (anchors > Math.max(3, blocks.length * 2)) return null;
+  if (anchors) {
+    const prose = normalizeHtmlText(raw.replace(/<a\b[^>]*>[\s\S]*?<\/a\s*>/gi, ""));
+    if (prose.length < blocks.join("").length / 2) return null;
+  }
+  const paragraphs = cleanReaderParagraphs(cleanTextParagraphs(blocks, title, { preserveShort: true }), url);
+  return validFeedBody(paragraphs) ? paragraphs : null;
+}
 
 /**
  * 查合格摘要（第三批）：按 URL 命中后必须核对库中标题/来源与期望
@@ -856,11 +887,15 @@ async function lookupSummary(
   try {
     const rows = await db.select().from(feedBodies)
       .where(inArray(feedBodies.urlKey, [...new Set(keys)]));
+    const priority = (kind: string | null) => kind === "rss-body" ? 2 : kind === "rss-content" ? 1 : 0;
+    rows.sort((a, b) => priority(b.summaryKind) - priority(a.summaryKind) || b.fetchedAt - a.fetchedAt);
     for (const row of rows) {
-      const paras = JSON.parse(row.paragraphsJson) as unknown;
+      let paras: unknown;
+      try { paras = JSON.parse(row.paragraphsJson); } catch { continue; }
       if (!Array.isArray(paras) || !paras.length || !paras.every((x) => typeof x === "string")) {
         continue;
       }
+      if (row.summaryKind === "rss-body" && !validFeedBody(paras)) continue;
       const q = qualifySummary({
         paragraphs: paras as string[],
         storedTitle: row.title,
@@ -871,8 +906,9 @@ async function lookupSummary(
       if (!q.qualified) continue;
       return {
         paragraphs: paras as string[],
-        summaryKind:
-          row.summaryKind === "rss-content" ? "rss-content" : "rss-description",
+        fetchedAt: row.fetchedAt,
+        summaryKind: row.summaryKind === "rss-body" ? "rss-body"
+          : row.summaryKind === "rss-content" ? "rss-content" : "rss-description",
       };
     }
   } catch (err) {
@@ -896,8 +932,8 @@ function summaryResult(
     fullTextFailure: failure,
     url: base.url, finalUrl: base.finalUrl, canonicalUrl: base.canonicalUrl,
     title: base.title, paragraphs: summary.paragraphs, images: [], source: base.source,
-    fetchedAt: new Date().toISOString(),
-    fetchAttempts: [...fetchAttempts, "summary"],
+    fetchedAt: new Date(summary.fetchedAt).toISOString(),
+    fetchAttempts: [...fetchAttempts, summary.summaryKind === "rss-body" ? "rss-body" : "summary"],
     fetchOrigin,
   };
 }
@@ -1135,7 +1171,7 @@ async function writeFailedVerdict(
   }
   outcome.baseWritten = true;
   const attempts = input.summary
-    ? [...outcome.fetchAttempts, "summary"]
+    ? [...outcome.fetchAttempts, input.summary.summaryKind === "rss-body" ? "rss-body" : "summary"]
     : [...outcome.fetchAttempts];
   const resolution = input.resolution && !outcome.resolutionWritten
     ? (outcome.resolutionWritten = true, input.resolution)
@@ -1181,13 +1217,14 @@ async function finalizeOutcome(
     const summary = await lookupSummary([key], expected);
     if (summary) {
       // 第三批：合格摘要回写 summary-only（不刷新判定 TTL、不覆盖原始路径）
-      if (!verdict.summaryQualified) {
+      if (!verdict.summaryQualified || verdict.summaryKind !== summary.summaryKind) {
         await enqueueWrite(() => updateVerdictSummary([key], summary.summaryKind));
       }
       return summaryResult(
         { url: key, finalUrl: verdict.canonicalUrl ?? key, canonicalUrl: verdict.canonicalUrl ?? undefined, title: expected?.title ?? "（无标题）", source: expected?.source },
         summary,
-        `${verdict.reason ?? FAILURE_CATEGORY_LABELS[category]}（负缓存有效期内未再请求原文站）`,
+        verdict.retryAfterUntil && verdict.retryAfterUntil > Date.now() ? waitMessage(verdict.retryAfterUntil)
+          : `${verdict.reason ?? FAILURE_CATEGORY_LABELS[category]}（负缓存有效期内未再请求原文站）`,
         outcome.fetchAttempts,
         outcome.origin,
       );
@@ -1250,15 +1287,18 @@ async function finalizeOutcome(
         resolution,
       },
     );
+    // A publisher's wait and our negative-cache expiry can differ.
+    const saved = resolved.retryAfterMs ? await getFreshVerdict(key) : null;
+    const until = saved?.retryAfterUntil ?? (resolved.retryAfterMs ? Date.now() + resolved.retryAfterMs : undefined);
+    const reason = until ? waitMessage(until) : resolved.failureReason;
     if (summary) {
       return summaryResult(
         { url: key, finalUrl: resolved.canonicalUrl ?? key, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? "（无标题）", source: expected?.source },
-        summary, resolved.failureReason, outcome.fetchAttempts, outcome.origin,
+        summary, reason, outcome.fetchAttempts, outcome.origin,
       );
     }
-    const until = resolved.retryAfterMs ? Date.now() + resolved.retryAfterMs : undefined;
-    throw new ArticleError(502, until ? waitMessage(until) : resolved.failureReason, resolved.failureCode, {
-      verdictExpiresAt: until ? new Date(until).toISOString() : undefined,
+    throw new ArticleError(502, reason, resolved.failureCode, {
+      verdictExpiresAt: saved ? new Date(saved.expiresAt).toISOString() : undefined,
       httpStatus: resolved.httpStatus,
       fetchAttempts: [...outcome.fetchAttempts],
       fetchOrigin: outcome.origin,

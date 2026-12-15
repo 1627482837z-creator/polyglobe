@@ -234,6 +234,8 @@ export type NewsItem = {
   /** 正文抓取判定叠加（2026-12-13 修复 B）：已验证可读/已验证失败；无此字段=待验证 */
   articleVerdict?: "verified-readable" | "verified-failed";
   articleFailureCategory?: string;
+  /** Feed fallback is distinct from a verified web page. */
+  articleFeedBody?: boolean;
   articleFailureLabel?: string;
   articleHttpStatus?: number;
   articleCheckedAt?: string;

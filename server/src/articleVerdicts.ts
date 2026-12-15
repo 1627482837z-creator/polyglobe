@@ -385,6 +385,7 @@ export function applyVerdictToItem(item: NewsItem, v: ArticleVerdict | null): Ne
   // Snapshot fields describe an older read. Only the current verdict may supply them.
   delete base.articleVerdict;
   delete base.articleFailureCategory;
+  delete base.articleFeedBody;
   delete base.articleFailureLabel;
   delete base.articleHttpStatus;
   delete base.articleCheckedAt;
@@ -402,6 +403,7 @@ export function applyVerdictToItem(item: NewsItem, v: ArticleVerdict | null): Ne
   return {
     ...base,
     articleVerdict: "verified-failed",
+    ...(state === "summary-only" && v.summaryKind === "rss-body" ? {articleFeedBody: true} : {}),
     articleFailureCategory: category,
     articleFailureLabel: FAILURE_CATEGORY_LABELS[category],
     ...(v.httpStatus ? { articleHttpStatus: v.httpStatus } : {}),
@@ -419,11 +421,12 @@ export async function verdictRevision(now = Date.now()) {
         active: sql<number>`count(*) filter (where ${articleVerdicts.expiresAt} > ${now})`,
         full: sql<number>`count(*) filter (where ${articleVerdicts.expiresAt} > ${now} and ${articleVerdicts.verdict} = 'ok')`,
         summaries: sql<number>`count(*) filter (where ${articleVerdicts.expiresAt} > ${now} and ${articleVerdicts.summaryQualified} = 1)`,
+        feedBodies: sql<number>`count(*) filter (where ${articleVerdicts.expiresAt} > ${now} and ${articleVerdicts.summaryKind} = 'rss-body')`,
       })
       .from(articleVerdicts);
-    return { latest: row.latest ?? 0, active: row.active, full: row.full, summaries: row.summaries };
+    return { ...row, latest: row.latest ?? 0 };
   } catch {
-    return { latest: 0, active: 0, full: 0, summaries: 0 };
+    return { latest: 0, active: 0, full: 0, summaries: 0, feedBodies: 0 };
   }
 }
 

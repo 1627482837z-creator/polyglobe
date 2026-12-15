@@ -14,6 +14,15 @@ test("空快照或未验证没有虚构的成功率", () => {
   expect(report.overall.fullCoverage).toBe(0);
 });
 
+test("RSS 正文独立计数，不提高网页全文率", () => {
+  const report = readerHealth([{ id: "mn", items: [
+    item("summary-only", { articleFeedBody: true, articleFailureCategory: "blocked" }),
+    item("summary-only", { articleFailureCategory: "network" }),
+  ] }]);
+  expect(report.overall).toMatchObject({ full: 0, feedBody: 1, summary: 1, checked: 2,
+    fullCoverage: 0, readableCoverage: 1, fullAmongChecked: 0 });
+});
+
 test("五态守恒，摘要与全文分开，按来源、频道与失败原因统计", () => {
   const report = readerHealth([
     { id: "mn", items: [

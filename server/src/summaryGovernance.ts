@@ -6,7 +6,7 @@
  * 样板尾巴），无信息增量，却被记 SUCCESS_SUMMARY，虚高摘要成功率。
  */
 
-export type SummaryKind = "rss-description" | "rss-content";
+export type SummaryKind = "rss-description" | "rss-content" | "rss-body";
 
 export type SummaryQualification =
   | { qualified: true; reason: "ok" }

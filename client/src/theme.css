@@ -439,6 +439,21 @@ button { font-family: var(--font); }
    深色文字在实底上对比度才稳定，不随地球转动忽明忽暗。 */
 .reader-body { padding: 14px 20px 18px; overflow-y: auto; font-size: 15px; line-height: 1.8; background: var(--solid-1); }
 .reader-body p { margin: 0 0 14px; overflow-wrap: anywhere; }
+.reader-feed-note {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+  margin-bottom: 16px; padding: 10px 12px; background: var(--solid-2);
+  border-left: 3px solid var(--accent); border-radius: var(--radius-sm);
+  font-size: 13px; line-height: 1.6; overflow-wrap: anywhere;
+}
+.reader-feed-note > span { flex: 1 1 260px; min-width: 0; }
+.reader-feed-note details { flex-basis: 100%; color: var(--muted); }
+.reader-feed-note summary { cursor: pointer; color: var(--accent-text); width: fit-content; }
+@media (max-width: 540px) {
+  .reader-feed-note > span { flex-basis: 100%; }
+  .reader-feed-note .btn, .reader-feed-note summary { min-height: 36px; }
+  .reader-feed-note summary { line-height: 36px; }
+  .reader-feed-note details:not([open]) { flex-basis: auto; }
+}
 .reader-list { margin: 0 0 14px; padding-left: 22px; }
 .reader-quote { margin: 0 0 14px; padding-left: 12px; border-left: 3px solid var(--glass-border); color: var(--muted); }
 /* 阅读弹窗正文翻译条（2026-12-10 翻译收窄新增）：只翻当前这一篇，点开默认原文 */

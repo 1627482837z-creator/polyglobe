@@ -88,10 +88,12 @@ function pickTag(block: string, tag: string): string | null {
   return m ? decodeEntities(m[1]).trim() : null;
 }
 
+type RssOptions = { sourceId?: string; fetchedAtMs?: number; captureContent?: boolean };
+type RssItem = NewsItem & { encodedContent?: string };
 export function parseRssItems(
   xml: string,
-  opts: { sourceId?: string; fetchedAtMs?: number } = {},
-): NewsItem[] {
+  opts: RssOptions = {},
+): RssItem[] {
   return parseRss(xml, opts);
 }
 
@@ -165,8 +167,8 @@ export function cleanFeedSummary(
   return text.slice(0, 2000);
 }
 
-function parseRss(xml: string, opts: { sourceId?: string; fetchedAtMs?: number } = {}): NewsItem[] {
-  const items: NewsItem[] = [];
+function parseRss(xml: string, opts: RssOptions = {}): RssItem[] {
+  const items: RssItem[] = [];
   const blocks = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) ?? [];
   for (const block of blocks) {
     const titleRaw = pickTag(block, "title");
@@ -196,6 +198,8 @@ function parseRss(xml: string, opts: { sourceId?: string; fetchedAtMs?: number }
     const summary = summaryFromContent ?? cleanFeedSummary(pickTag(block, "description"), title, source);
     items.push({
       rank: 0, title, url: link, source, ...time,
+      // Keep the publisher's body out of the short description and public snapshot.
+      ...(opts.captureContent && encoded && encoded.length <= 120_000 ? { encodedContent: encoded } : {}),
       ...(summary
         ? { summary, summaryKind: summaryFromContent ? "rss-content" as const : "rss-description" as const }
         : {}),

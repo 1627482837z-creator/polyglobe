@@ -39,6 +39,7 @@
  * 追加条数与旧行为一致。
  */
 import { decodeEntities } from "./decodeEntities";
+import { hostOf } from "./domainAliases";
 import { fetchText, parseRssItems } from "./rss";
 import type { NewsItem } from "./schema";
 import { classifyPublishedTime, FUTURE_TOLERANCE_MS, type ClassifiedTime } from "./publishedTime";
@@ -47,6 +48,7 @@ import { classifyPublishedTime, FUTURE_TOLERANCE_MS, type ClassifiedTime } from 
 export type DirectSourceId = string;
 
 export type DirectItem = NewsItem & {
+  encodedContent?: string;
   /** 真实原文 URL（与 url 相同，url 不再是 Google News 跳转链接） */
   originalUrl: string;
   canonicalUrl: string;
@@ -533,7 +535,7 @@ async function fetchRssSource(
   excludeUrlContains: string[] = [],
 ): Promise<DirectItem[]> {
   const xml = await fetchText(feedUrl);
-  const items = parseRssItems(xml, { sourceId: urlSource });
+  const items = parseRssItems(xml, { sourceId: urlSource, captureContent: true });
   const out: DirectItem[] = [];
   for (const it of items) {
     // 广告/信息图等非正文条目（ANSA /native/、Al-Masry infographics）
@@ -547,7 +549,10 @@ async function fetchRssSource(
       publishedAtDowngradeReason: it.publishedAtDowngradeReason ?? null,
       publishedAtEvidenceSource: it.publishedAtEvidenceSource ?? urlSource,
     }, urlSource, it.summary ? { summary: it.summary, summaryKind: it.summaryKind ?? "rss-description" } : undefined);
-    if (d) out.push(d);
+    if (d) {
+      if (it.encodedContent && hostOf(it.url) === hostOf(feedUrl)) d.encodedContent = it.encodedContent;
+      out.push(d);
+    }
     if (out.length >= limit) break;
   }
   return out;
@@ -671,9 +676,42 @@ const SUPPLEMENTS: Record<string, SupplementSpec[]> = {
 
 export type DirectCandidate = {
   item: DirectItem;
+  /** Refresh-only. Never spread into a NewsItem or channel snapshot. */
+  encodedContent?: string;
   /** 候选来自哪个补充源（追加时按源封顶用，与旧行为一致） */
   sourceLabel: string;
 };
+
+// Publisher directories: https://www.scmp.com/rss and https://news.sky.com/info/rss.
+// These feeds only supplement existing stories, never add or reorder headlines.
+const READER_FEEDS = [
+  { label: "scmp-diplomacy-rss", source: "South China Morning Post", url: "https://www.scmp.com/rss/318199/feed",
+    article: /^https:\/\/(?:www\.)?scmp\.com\/news\/china\/diplomacy\/article\/\d+\//i },
+  { label: "sky-uk-rss", source: "Sky News", url: "https://feeds.skynews.com/feeds/rss/uk.xml",
+    article: /^https:\/\/news\.sky\.com\/story\//i },
+];
+const readerFeedCache = new Map<string, { expires: number; request: Promise<DirectCandidate[]> }>();
+export async function supplementalFeed(items: NewsItem[], deadline: number): Promise<DirectCandidate[]> {
+  const now = Date.now();
+  if (deadline - now < 4000) return [];
+  const needed = READER_FEEDS.filter(f => items.some(it => !it.summary && it.source === f.source
+    && f.article.test(it.canonicalUrl || it.originalUrl || it.url)));
+  const groups = await Promise.all(needed.map(({ label, source, url, article }) => {
+    const cached = readerFeedCache.get(label);
+    if (cached && now < cached.expires) return cached.request;
+    const pull = withDirectSlot(async () => Date.now() >= now + 4000 ? [] : fetchRssSource(url, source, label, 50));
+    const request = withTimeout(pull, 4000, label)
+      .then(rows => rows.filter(row => article.test(row.url))
+        .map(({ encodedContent, ...item }) => ({ item, encodedContent, sourceLabel: label })))
+      .catch(err => {
+        console.warn("[rss] 补充源暂不可用", label, (err as Error).message);
+        return [];
+      });
+    readerFeedCache.set(label, { expires: now + 3600_000, request });
+    return request;
+  }));
+  return groups.flat();
+}
 
 /**
  * 各源拉取的公共实现：单源失败/超时/熔断只跳过该源，频道靠其余直连源
@@ -762,8 +800,11 @@ export async function fetchCandidatesFromSpecs(
       (a.spec.priority ?? 99) - (b.spec.priority ?? 99),
   );
   const out: DirectCandidate[] = [];
-  for (const g of groups)
-    for (const item of g.items) out.push({ item, sourceLabel: g.spec.label });
+  for (const g of groups) {
+    for (const { encodedContent, ...item } of g.items) {
+      out.push({ item, sourceLabel: g.spec.label, ...(encodedContent ? { encodedContent } : {}) });
+    }
+  }
   const seen = new Set<string>();
   return out.filter((c) => {
     const k = c.item.url.toLowerCase();
@@ -848,7 +889,7 @@ export async function probePendingSources(nowMs: number = Date.now()): Promise<P
         const xml = await withDirectSlot(() =>
           withTimeout(fetchText(src.url), DIRECT_SOURCE_TIMEOUT_MS, src.name),
         );
-        const items = parseRssItems(xml, { sourceId: urlSource });
+        const items = parseRssItems(xml, { sourceId: src.name, fetchedAtMs: nowMs });
         const latestMs = items.reduce(
           (m, it) => Math.max(m, Date.parse(it.publishedAt ?? "") || 0), 0,
         );

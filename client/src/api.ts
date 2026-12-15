@@ -42,6 +42,7 @@ export type NewsItem = {
   /** 正文抓取判定（修复 B）：已验证可读/已验证失败；无此字段=待验证 */
   articleVerdict?: "verified-readable" | "verified-failed";
   articleFailureCategory?: string;
+  articleFeedBody?: boolean;
   articleFailureLabel?: string;
   articleHttpStatus?: number;
   articleCheckedAt?: string;
