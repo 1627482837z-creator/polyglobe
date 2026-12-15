@@ -2,6 +2,15 @@ import { expect, test } from "bun:test";
 import { cleanReaderParagraphs, normalizeReaderText } from "./readerText";
 import { fetchArticle, translateArticle } from "../../client/src/api";
 
+test("Egyptian numbered related headlines without punctuation preserve subsequent paragraphs", () => {
+  const url = "https://www.almasryalyoum.com/news/details/11";
+  const card = "خبر المسرح. أخبار متعلقة 17 فيلما تتنافس على جوائز المهرجان الدولي لأفلام الطلبة نجمة تتألق في أحدث حفلاتها بالقاهرة مطرب يواصل تألقه في حفلات لبنان بحضور كامل العدد";
+  const sentence = "خبر المسرح. أخبار متعلقة بالمهرجان.";
+  expect(cleanReaderParagraphs([card, sentence, "أخبار متعلقة 12 يوما فقط"], url))
+    .toEqual(["خبر المسرح.", sentence, "أخبار متعلقة 12 يوما فقط"]);
+  expect(cleanReaderParagraphs([card], "https://example.org/")).toEqual([card]);
+});
+
 test("publisher cards stop at paragraph boundaries, retain article text and numbering", () => {
   const url = "https://www.almasryalyoum.com/news/details/4437756";
   const text = "المادة 47. أخبار متعلقة عنوان (تفاصيل) عنوان آخر";

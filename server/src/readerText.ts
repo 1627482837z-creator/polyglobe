@@ -33,7 +33,10 @@ export function cleanReaderParagraphs(input: string[], url: string): string[] {
     const marker = /(?:^|[.!؟…]\s+)أخبار\s+متعلقة(?:\s|:|$)/u.exec(p);
     if (!marker) return p;
     const rest = p.slice(marker.index + marker[0].length);
-    if (rest.trim() && !rest.includes("(تفاصيل)") && !rest.includes("..")) return p;
+    // A flattened list may start with a numbered headline and have no separators.
+    const numberedList = marker.index > 0 && /^\s*\p{Nd}+\s+/u.test(rest)
+      && rest.trim().split(/\s+/).length >= 20 && !/[.!؟…]/u.test(rest);
+    if (rest.trim() && !numberedList && !rest.includes("(تفاصيل)") && !rest.includes("..")) return p;
     return p.slice(0, marker.index + marker[0].indexOf("أخبار")).trimEnd();
   }).filter(p => p.trim().length > 0);
 }
