@@ -8,11 +8,14 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { readerHealth } from "./readerHealth";
 
 const PORT = 3199;
 const BASE = `http://127.0.0.1:${PORT}`;
-const DB_DIR = "/tmp/polyglobe-smoke-test";
+const DB_DIR = mkdtempSync(join(tmpdir(), "polyglobe-smoke-"));
 
 let proc: ReturnType<typeof Bun.spawn> | null = null;
 
@@ -37,7 +40,6 @@ async function waitReady(): Promise<void> {
 }
 
 beforeAll(async () => {
-  rmSync(DB_DIR, { recursive: true, force: true });
   proc = Bun.spawn(["bun", "server/src/index.ts"], {
     cwd: process.cwd(),
     env: {
@@ -52,9 +54,28 @@ beforeAll(async () => {
   await waitReady();
 });
 
-afterAll(() => {
+afterAll(async () => {
   proc?.kill();
+  await proc?.exited;
   proc = null;
+  rmSync(DB_DIR, { recursive: true, force: true, maxRetries: 3 });
+});
+
+test("来源诊断按线上去重口径聚合，不写观察记录、不改变原接口", async () => {
+  const ordinary = await (await fetch(`${BASE}/api/source-health`)).json();
+  expect(ordinary).not.toHaveProperty("reader");
+  const snapshot = await (await fetch(`${BASE}/api/globe-data`)).json() as {channels: {items: unknown[]}[]};
+  const conn = new Database(`${DB_DIR}/app.db`);
+  try {
+    conn.run("DELETE FROM reader_observation_snapshots");
+    const r = await fetch(`${BASE}/api/source-health?reader=1`);
+    expect(r.status).toBe(200);
+    const { reader } = await r.json() as {reader: ReturnType<typeof readerHealth>};
+    expect(reader.channels.length).toBe(34);
+    expect(reader.overall.total).toBe(snapshot.channels.flatMap(c => c.items).length);
+    expect(reader.sources.reduce((n, s) => n + s.total, 0)).toBe(reader.overall.total);
+    expect(conn.query("SELECT count(*) n FROM reader_observation_snapshots").get()).toEqual({ n: 0 });
+  } finally { conn.close(); }
 });
 
 describe("GET /api/globe-data", () => {

@@ -8,6 +8,7 @@ import { CHANNELS, CHANNEL_MAP } from "./channels";
 import { db, sqliteDb } from "./db";
 import { enrichHotTopics, getHotTopics, recordView } from "./hot";
 import { getReaderObservationSummary } from "./readerObservation";
+import { readerHealth } from "./readerHealth";
 import { explainEnabled, judgeEligibility, selectFocusEvents } from "./explain";
 import { generateExplanation, persistExplanation } from "./explainGenerate";
 import { computeObjectiveSignals } from "./explainSignals";
@@ -28,6 +29,22 @@ const CLIENT_DIST = join(process.cwd(), "client", "dist");
 const CLIENT_DEV_URL = process.env.CLIENT_DEV_URL; // 开发模式：代理到 Vite
 
 runMigrations();
+
+// Diagnostics must not cause a refresh, add observation rows or trigger probes.
+async function readHealthSnapshot() {
+  const snapshot = await getGlobeData(undefined, { observe: false });
+  if (snapshot.unchanged) throw new Error("缺少新闻快照");
+  return { asOf: snapshot.asOf, generatedAt: new Date().toISOString(), ...readerHealth(snapshot.channels) };
+}
+let readerReport: { expires: number; result: ReturnType<typeof readHealthSnapshot> } | undefined;
+function currentReaderHealth() {
+  if (!readerReport || Date.now() >= readerReport.expires) {
+    const result = readHealthSnapshot();
+    readerReport = { expires: Date.now() + 15_000, result };
+    result.catch(() => { if (readerReport?.result === result) readerReport = undefined; });
+  }
+  return readerReport.result;
+}
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -354,6 +371,9 @@ const server = Bun.serve({
         const supplyLimitedChannels = CHANNELS.filter((c) => c.supplyLimited).map(
           (c) => ({ channelId: c.id, supplyLimited: c.supplyLimited }),
         );
+        if (url.searchParams.get("reader") === "1") {
+          return json({ sources, supplyLimitedChannels, reader: await currentReaderHealth() });
+        }
         if (url.searchParams.get("probe") === "pending") {
           return json({ sources, supplyLimitedChannels, pendingProbe: await probePendingSources() });
         }

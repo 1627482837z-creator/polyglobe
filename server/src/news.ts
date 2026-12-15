@@ -120,7 +120,7 @@ export function deriveChannelSource(items: NewsItem[]): ChannelSource {
 }
 
 /** 读库拼装当前快照。hasNew 以未读新内容集合为准（单点事实来源）。 */
-export async function getGlobeData(since?: string): Promise<GlobeData> {
+export async function getGlobeData(since?: string, opts: { observe?: boolean } = {}): Promise<GlobeData> {
   const rows = await db.select().from(channelSnapshots);
   const byId = new Map(rows.map((r) => [r.channelId, r]));
   const maxFetched = rows.reduce((m, r) => Math.max(m, r.fetchedAt), 0);
@@ -170,7 +170,7 @@ export async function getGlobeData(since?: string): Promise<GlobeData> {
   });
   // 阶段3.3 只读观察：按 version 去重记录五态与 verified-full 进出，
   // 失败不影响下发，不改判定/TTL/质量门。
-  recordReaderObservation(sqliteDb, version, channels);
+  if (opts.observe !== false) recordReaderObservation(sqliteDb, version, channels);
   return {
     unchanged: false,
     version,
