@@ -52,10 +52,12 @@ export const thinAtmosphere = /* glsl */ `
     vec3 warm = vec3(.94, .35, .11) * twilight
               * (rayleighColumn * .17 + mieColumn * .063 * phaseM);
     vec3 night = vec3(.11, .22, .46) * rayleighColumn * .050 * (1. - sunlit);
-    // Fade sub-pixel polygon overlap and the outer cutoff. Opaque Earth still
-    // depth-occludes the backside shader. All radiance is premultiplied into RGB
-    // for the existing additive blend with constant alpha below.
+    // Opaque Earth depth-occludes the backside shader. The canvas itself is
+    // transparent over the page: zero radiance must also write zero coverage.
+    // Keep premultiplied RGB bounded by alpha, including in the cutoff band.
     float outerFade = 1. - smoothstep(.012, .022, height);
-    return vec4((day + warm + night) * outerFade * enabled, 1.);
+    vec3 radiance = (day + warm + night) * outerFade * enabled;
+    float coverage = clamp(max(radiance.r, max(radiance.g, radiance.b)), 0., 1.);
+    return vec4(min(radiance, vec3(coverage)), coverage);
   }
 `;
