@@ -948,7 +948,7 @@ type SharedOutcome = {
   okResolutionWritten?: boolean;
 } & (
   | { kind: "negative"; verdict: NonNullable<Awaited<ReturnType<typeof getFreshVerdict>>>; category: ArticleFailureCategory }
-  | { kind: "circuit"; reason: string }
+  | { kind: "circuit"; reason: string; retryAfterUntil?: number }
   | { kind: "resolved-failed"; resolved: ResolvedFailed }
   | {
       kind: "extract-failed";
@@ -1020,28 +1020,28 @@ async function executeFetch(
   const base = { seq, key, cacheKey, origin };
   // 负缓存（修复 B）：失败判定有效期内直接返回缓存原因，不再请求
   // 原文站；force=true（用户点重试）才绕过负缓存强制重新抓取。
-  if (!force) {
-    const verdict = await getFreshVerdict(key);
-    if (verdict?.verdict === "failed") {
-      return {
-        ...base,
-        fetchAttempts: ["negative-cache"],
-        kind: "negative",
-        verdict,
-        category: verdict.category ?? "http-error",
-      };
-    }
+  const verdict = await getFreshVerdict(key);
+  if (verdict?.verdict === "failed" && (!force || (verdict.retryAfterUntil ?? 0) > Date.now())) {
+    return {
+      ...base,
+      fetchAttempts: ["negative-cache"],
+      kind: "negative",
+      verdict,
+      category: verdict.category ?? "http-error",
+    };
   }
   // 域名熔断（阶段3）：同域名近期多次失败时新 URL 不再打原文站；
-  // 有 RSS 摘要则降级摘要，force 重试绕过熔断。
-  if (!force) {
+  // 用户可重试普通熔断，但仍遵守原站明确指定的 Retry-After。
+  {
     const circuit = await domainCircuitOpen(u.hostname.toLowerCase());
-    if (circuit.open) {
+    if (circuit.open && (!force || circuit.retryAfterUntil)) {
       return {
         ...base,
         fetchAttempts: ["circuit-open"],
         kind: "circuit",
-        reason: `原文站 ${u.hostname} 近期多次抓取失败（${circuit.failures} 次），已熔断至 ${new Date(circuit.until!).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}，期间不再请求原文站；点“重试”可强制抓取`,
+        retryAfterUntil: circuit.retryAfterUntil,
+        reason: circuit.retryAfterUntil ? waitMessage(circuit.retryAfterUntil)
+          : `原文站 ${u.hostname} 近期多次抓取失败（${circuit.failures} 次），已熔断至 ${new Date(circuit.until!).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}，期间不再请求原文站；点“重试”可强制抓取`,
       };
     }
   }
@@ -1051,7 +1051,7 @@ async function executeFetch(
   // P0.1：HTTP 层失败（403/超时/JS）此前直接终止、从不试替代入口。
   // 现对登记表公开入口逐个尝试（同质量门，标题逐请求校验），
   // 全部失败才降级；未登记域名不猜模式，403 媒体不硬撞。
-  if (resolved.status === "failed" && !resolved.googleNewsUrl) {
+  if (resolved.status === "failed" && !resolved.googleNewsUrl && !resolved.retryAfterMs && resolved.httpStatus !== 429) {
     for (const alt of registeredAlternateUrls(rawUrl ?? "")) {
       fetchAttempts.push(`alternate:${domainOf(alt) ?? "unknown"}`);
       const altResolved = await resolveArticleUrl(alt);
@@ -1150,6 +1150,7 @@ async function writeFailedVerdict(
     await recordVerdict(keys, {
       verdict: "failed",
       category: classifyArticleFailure(input.code, input.httpStatus),
+      retryAfterMs: outcome.kind === "resolved-failed" ? outcome.resolved.retryAfterMs : undefined,
       httpStatus: input.httpStatus,
       reason: input.reason,
       canonicalUrl: input.canonicalUrl,
@@ -1163,6 +1164,10 @@ async function writeFailedVerdict(
       origin: outcome.origin,
     });
   });
+}
+
+function waitMessage(until: number) {
+  return `原文站要求等待，请在北京时间 ${new Date(until).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })} 后重试。`;
 }
 
 /** 逐请求 finalize：标题/来源/摘要独立校验，共享的只是抓取结果。 */
@@ -1189,7 +1194,8 @@ async function finalizeOutcome(
     }
     throw new ArticleError(
       502,
-      `${verdict.reason ?? FAILURE_CATEGORY_LABELS[category]}（负缓存：${new Date(verdict.checkedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })} 已验证失败，有效期内未再请求原文站；点“重试”可强制重新抓取）`,
+      verdict.retryAfterUntil && verdict.retryAfterUntil > Date.now() ? waitMessage(verdict.retryAfterUntil)
+        : `${verdict.reason ?? FAILURE_CATEGORY_LABELS[category]}（上次验证失败，${new Date(verdict.expiresAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })} 前使用负缓存；可点“重试”重新抓取）`,
       category as UrlFailureCode,
       {
         httpStatus: verdict.httpStatus ?? undefined,
@@ -1208,7 +1214,8 @@ async function finalizeOutcome(
         summary, outcome.reason, outcome.fetchAttempts, outcome.origin,
       );
     }
-    throw new ArticleError(502, outcome.reason, "blocked", {
+    throw new ArticleError(502, outcome.reason, outcome.retryAfterUntil ? "rate-limited" : "blocked", {
+      verdictExpiresAt: outcome.retryAfterUntil ? new Date(outcome.retryAfterUntil).toISOString() : undefined,
       cachedFailure: true,
       fetchAttempts: [...outcome.fetchAttempts],
       fetchOrigin: outcome.origin,
@@ -1249,7 +1256,9 @@ async function finalizeOutcome(
         summary, resolved.failureReason, outcome.fetchAttempts, outcome.origin,
       );
     }
-    throw new ArticleError(502, resolved.failureReason, resolved.failureCode, {
+    const until = resolved.retryAfterMs ? Date.now() + resolved.retryAfterMs : undefined;
+    throw new ArticleError(502, until ? waitMessage(until) : resolved.failureReason, resolved.failureCode, {
+      verdictExpiresAt: until ? new Date(until).toISOString() : undefined,
       httpStatus: resolved.httpStatus,
       fetchAttempts: [...outcome.fetchAttempts],
       fetchOrigin: outcome.origin,

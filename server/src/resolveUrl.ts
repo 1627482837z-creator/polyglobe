@@ -27,6 +27,8 @@
 import net from "node:net";
 import {
 ProxyTunnelError,
+ProxyHttpError,
+parseRetryAfterMs,
 fetchTextViaProxyDetailed,
 invalidateProxyCache,
 resolveProxyConfig,
@@ -91,6 +93,7 @@ failureCode: UrlFailureCode;
 failureReason: string;
 /** 原文站 HTTP 状态（403/404/5xx 等，分类与 TTL 分级用） */
 httpStatus?: number;
+retryAfterMs?: number;
 /** 原始 Google News 中转链接（经签名解析进入时才有） */
 googleNewsUrl?: string;
 /** 解析出的真实 URL（解析成功但正文抓取/校验失败时才有） */
@@ -104,7 +107,7 @@ export class UrlResolveError extends Error {
 code: UrlFailureCode;
 status: number;
 httpStatus?: number;
-constructor(code: UrlFailureCode, status: number, message: string, httpStatus?: number) {
+constructor(code: UrlFailureCode, status: number, message: string, httpStatus?: number, readonly retryAfterMs?: number) {
 super(message);
 this.code = code;
 this.status = status;
@@ -392,6 +395,7 @@ throw new UrlResolveError(
 502,
 "原文站限流（HTTP 429），稍后重试",
 429,
+parseRetryAfterMs(res.headers.get("retry-after")) ?? undefined,
 );
 }
 if (res.status === 404 || res.status === 410) {
@@ -408,6 +412,7 @@ throw new UrlResolveError(
 502,
 `原文站服务器错误（HTTP ${res.status}），稍后重试`,
 res.status,
+parseRetryAfterMs(res.headers.get("retry-after")) ?? undefined,
 );
 }
 if (!res.ok) {
@@ -494,6 +499,7 @@ try {
 return await fetchDirect(startUrl);
 } catch (err) {
 const code = err instanceof UrlResolveError ? err.code : "network";
+if (err instanceof UrlResolveError && err.retryAfterMs) throw err;
 if (!shouldRetryFetch(code, attempt, Date.now() - started)) throw err;
 await new Promise((r) => setTimeout(r, retryBackoffMs(attempt)));
 }
@@ -611,6 +617,7 @@ status: "failed",
 url: target,
 failureCode,
 httpStatus,
+retryAfterMs: err instanceof ProxyHttpError ? err.retryAfterMs ?? undefined : undefined,
 failureReason:
 failureCode === "blocked"
 ? `原文站拒绝访问（${msg}，可能需 JS 验证或有反爬）`
@@ -623,7 +630,7 @@ failureCode === "blocked"
 }
 } catch (err) {
 if (err instanceof UrlResolveError) {
-return { status: "failed", url: target, failureCode: err.code, failureReason: err.message, httpStatus: err.httpStatus};
+return { status: "failed", url: target, failureCode: err.code, failureReason: err.message, httpStatus: err.httpStatus, retryAfterMs: err.retryAfterMs };
 }
 return { status: "failed", url: target, failureCode: "network", failureReason: `抓取原文失败（网络错误：${(err as Error).message}）`};
 } finally {

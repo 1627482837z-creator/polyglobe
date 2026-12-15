@@ -9,7 +9,7 @@ import { db, runMigrations } from "./db";
 import { normalizeUrl } from "./rss";
 import { articleVerdicts, feedBodies, type NewsItem } from "./schema";
 import {
-  buildCandidates, VerifyQueue, verifyQueueEnabled,
+  buildCandidates, dispatchBudget, VerifyQueue, verifyQueueEnabled,
   type QueueCandidate, type VerifyQueueDeps,
 } from "./verifyQueue";
 
@@ -61,6 +61,26 @@ const verdict = (key: string, over: Partial<ArticleVerdict> = {}): ArticleVerdic
 });
 
 describe("P0.2-2 验证队列", () => {
+  test("持续积压两天，滚动上限不突破且每小时都有派发", () => {
+    const hour = 3600_000;
+    const counts = Array(48).fill(0);
+    let stamps: number[] = [];
+    let now = 0;
+    let maxHour = 0, maxDay = 0;
+    while (now < 48 * hour) {
+      stamps = stamps.filter(t => t > now - 24 * hour);
+      const b = dispatchBudget(stamps, now);
+      if (b.next > now) { now = b.next; continue; }
+      stamps.push(now);
+      counts[Math.floor(now / hour)]++;
+      maxHour = Math.max(maxHour, b.hour + 1);
+      maxDay = Math.max(maxDay, b.day + 1);
+    }
+    expect(maxHour).toBeLessThanOrEqual(150);
+    expect(maxDay).toBeLessThanOrEqual(1500);
+    expect(counts.every(n => n > 0)).toBe(true);
+    expect(counts.reduce((n, c) => n + c, 0)).toBeGreaterThan(2600);
+  });
   test("开关：默认关，1/true 开；关时扫描零入队零派发", async () => {
     expect(verifyQueueEnabled({})).toBe(false);
     expect(verifyQueueEnabled({ VERIFY_QUEUE_ENABLED: "1" })).toBe(true);

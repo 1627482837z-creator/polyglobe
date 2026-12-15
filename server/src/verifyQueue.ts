@@ -89,6 +89,29 @@ const SHORT_TTL_CATEGORIES = new Set([
   "timeout", "network", "rate-limited", "server-error", "http-error",
 ]);
 
+const HOUR = 3600_000;
+const DAY = 24 * HOUR;
+// Allow one hour's initial burst, then spread the remaining daily allowance
+// across 24h. Reconstruct from actual dispatch times, including after restart.
+// For each suffix of n dispatches: n+1 <= burst + elapsed/refillInterval.
+export function dispatchBudget(stamps: number[], now: number) {
+  const { hourBudget: burst, dayBudget: cap } = VERIFY_QUEUE_PARAMS;
+  // Leave one refill interval before the oldest dispatch rolls out.
+  const interval = Math.ceil(DAY / (cap - burst + 1));
+  const day = stamps.length; // sorted oldest first, expired entries already removed
+  let hour = 0;
+  let next = now;
+  for (let i = day - 1; i >= 0; i--) {
+    const at = stamps[i];
+    if (at > now - HOUR) hour++;
+    const n = day - i;
+    if (n >= burst) next = Math.max(next, Math.min(at + DAY, at + (n + 1 - burst) * interval));
+  }
+  if (hour >= burst) next = Math.max(next, stamps[day - burst] + HOUR);
+  if (day >= cap) next = Math.max(next, stamps[day - cap] + DAY);
+  return { hour, day, next, reason: day >= cap ? "day" : hour >= burst ? "hour" : next > now ? "pacing" : null };
+}
+
 function hostOf(url: string): string {
   try {
     return new URL(url).hostname.toLowerCase();
@@ -225,18 +248,16 @@ export class VerifyQueue {
   }
   private budgetUsed(now: number) {
     this.pruneStamps(now);
-    const hour = this.dispatchStamps.filter((t) => t > now - 60 * 60_000).length;
-    return { hour, day: this.dispatchStamps.length };
+    return dispatchBudget(this.dispatchStamps, now);
   }
   private budgetAvailable(now: number) {
     const u = this.budgetUsed(now);
-    return u.hour < VERIFY_QUEUE_PARAMS.hourBudget &&
-      u.day < VERIFY_QUEUE_PARAMS.dayBudget;
+    return !u.reason;
   }
 
   /** 启动/重启：以持久化派发事件重建滚动预算。 */
   async restoreBudget(): Promise<void> {
-    this.dispatchStamps = await this.deps.loadDispatch();
+    this.dispatchStamps = (await this.deps.loadDispatch()).sort((a, b) => a - b);
     this.budgetLoaded = true;
   }
 
@@ -343,7 +364,7 @@ export class VerifyQueue {
   private async pick(now: number): Promise<QueueCandidate | null> {
     for (const c of this.sorted(now)) {
       // stale：已离开快照剔除，不占预算（离开不算已验证）
-      if (this.snapshotKeys.size > 0 && !this.snapshotKeys.has(c.key)) {
+      if (this.lastSnapshot && !this.snapshotKeys.has(c.key)) {
         this.queue.delete(c.key);
         this.counters.droppedStale++;
         continue;
@@ -361,7 +382,8 @@ export class VerifyQueue {
         continue;
       }
       const v = (await this.deps.verdictsForKeys([c.key])).get(c.key);
-      if (v && verdictIsFresh(v, now)) {
+      if (v && (verdictIsFresh(v, now) || (SHORT_TTL_CATEGORIES.has(v.category ?? "") &&
+          now - v.checkedAt < VERIFY_QUEUE_PARAMS.shortTtlMinReverifyMs))) {
         this.queue.delete(c.key);
         this.counters.skippedAlreadyVerified++;
         continue;
@@ -482,6 +504,8 @@ export class VerifyQueue {
       budget: {
         hourUsed: used.hour, hourCap: VERIFY_QUEUE_PARAMS.hourBudget,
         dayUsed: used.day, dayCap: VERIFY_QUEUE_PARAMS.dayBudget,
+        waitingFor: used.reason,
+        nextBudgetAt: used.next > now ? new Date(used.next).toISOString() : null,
       },
       counters: this.counters,
       lastScanAt: this.lastScanAt ? new Date(this.lastScanAt).toISOString() : null,

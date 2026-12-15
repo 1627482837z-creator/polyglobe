@@ -269,10 +269,7 @@ function parseHeaders(head: string): {
     if (key === "location") location = v;
     if (key === "content-type") contentType = v;
     if (key === "content-encoding") contentEncoding = v.toLowerCase();
-    if (key === "retry-after") {
-      const secs = Number(v);
-      if (Number.isFinite(secs) && secs >= 0) retryAfterMs = secs * 1000;
-    }
+    if (key === "retry-after") retryAfterMs = parseRetryAfterMs(v);
   }
   return { status, chunked, contentLength, location, contentType, contentEncoding, retryAfterMs };
 }
@@ -288,6 +285,15 @@ export class ProxyHttpError extends Error {
     this.status = status;
     this.retryAfterMs = retryAfterMs;
   }
+}
+
+/** Retry-After: seconds or HTTP date. Ignore malformed values, bound storage. */
+export function parseRetryAfterMs(raw: string | null, now = Date.now()): number | null {
+  const s = raw?.trim();
+  if (!s) return null;
+  const ms = /^\d+$/.test(s) ? Number(s) * 1000
+    : /^[a-z]{3}, \d{2} [a-z]{3} \d{4} \d\d:\d\d:\d\d GMT$/i.test(s) ? Date.parse(s) - now : NaN;
+  return Number.isFinite(ms) && ms >= 0 ? Math.min(ms, 30 * 86400_000) : null;
 }
 
 /** chunked 传输编码解码，返回原始字节（charset 解码在 decodeBuffer 做）。 */

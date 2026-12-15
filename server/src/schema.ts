@@ -112,6 +112,8 @@ export const articleVerdicts = sqliteTable("article_verdicts", {
   // P0.2-2 判定来源（0017 加法迁移）：user/queue，旧判定 null 不回填；
   // Singleflight 以真正发起底层请求的一方为来源，后加入者不覆盖。
   verdictOrigin: text("verdict_origin"),
+  failureStreak: integer("failure_streak").notNull().default(0),
+  retryAfterUntil: integer("retry_after_until"),
   });
 
 /** P0.2-2 队列持久化派发事件（0017 建表）：真实派发且命中

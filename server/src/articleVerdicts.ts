@@ -7,7 +7,8 @@
  * 叠加到条目上（刷新快照覆盖条目也不丢判定），失败有效期内正文请求
  * 直接返回缓存判定，不再请求原文站。
  *
- * TTL 按错误类型分级（过期后恢复待验证，下次点击重新抓取）：
+ * 以下为首次 TTL。连续超时、网络错误、5xx、限流按次翻倍至 8h；
+ * 原站 Retry-After 指定更长等待时优先遵守（最长 30 天）。
  * - 策略类（401/403 blocked、付费墙、JS 验证、404 不存在）：24h。
  *   这类是站点策略/资源状态，短时间内不会变，反复请求只会加重对方
  *   负担并可能触发更严限流；24h 后新闻也基本过时，恢复后新条目自会验证。
@@ -19,7 +20,7 @@
  * - Google News 解析失败：2h。解析链偶发失败，2h 后值得再试。
  * - 已验证可读：24h。成功判定同样过期，避免把旧成功当永久承诺。
  */
-import { and, eq, gte, inArray, lt, max, sql } from "drizzle-orm";
+import { and, eq, gt, gte, inArray, lt, max, or, sql } from "drizzle-orm";
 import { db } from "./db";
 import { normalizeUrl } from "./rss";
 import { domainConsistency, hostOf, normalizeHost } from "./domainAliases";
@@ -134,6 +135,8 @@ export type ArticleVerdict = {
   fetchAttemptsJson?: string | null;
   /** P0.2-2 判定来源：user/queue，旧判定 null 不回填不猜测。 */
   verdictOrigin?: VerdictOrigin | null;
+  failureStreak?: number;
+  retryAfterUntil?: number | null;
   };
 
 /** P0.2-2 判定来源：真正发起底层抓取的一方（singleflight 后加入者不覆盖）。 */
@@ -162,7 +165,9 @@ async function pruneExpired(now = Date.now()): Promise<void> {
   if (now - lastPruneAt < HOUR) return;
   lastPruneAt = now;
   try {
-    await db.delete(articleVerdicts).where(lt(articleVerdicts.expiresAt, now));
+    // Keep expired rows for backoff & the queue's 2h minimum after restarts.
+    // All public reads still require a fresh verdict.
+    await db.delete(articleVerdicts).where(lt(articleVerdicts.expiresAt, now - 24 * HOUR));
   } catch (err) {
     console.warn("[verdict] 过期判定清理失败（不阻塞）:", (err as Error).message);
   }
@@ -195,6 +200,24 @@ export async function getFreshVerdict(urlKey: string): Promise<ArticleVerdict | 
   }
 }
 
+const transient = new Set<ArticleFailureCategory>(["timeout", "network", "server-error", "rate-limited"]);
+
+export function retryPolicy(
+  category: ArticleFailureCategory | "ok",
+  previous: Pick<ArticleVerdict, "verdict" | "category" | "checkedAt" | "failureStreak"> | undefined,
+  now: number, retryAfterMs = 0,
+) {
+  const adaptive = category !== "ok" && transient.has(category);
+  const repeat = adaptive && previous?.verdict === "failed" && previous.category === category
+    && now - previous.checkedAt < 24 * HOUR;
+  const failureStreak = !adaptive ? 0 : repeat ? Math.min(5, (previous.failureStreak || 1) + 1) : 1;
+  const base = VERDICT_TTL_MS[category];
+  const delay = adaptive ? Math.min(8 * HOUR, base * 2 ** (failureStreak - 1)) : base;
+  const retryAfterUntil = adaptive && retryAfterMs > 0 && Number.isFinite(retryAfterMs)
+    ? now + Math.min(30 * 24 * HOUR, retryAfterMs) : null;
+  return { failureStreak, retryAfterUntil, expiresAt: Math.max(now + delay, retryAfterUntil ?? 0) };
+}
+
 /**
  * 记录判定。keys 可多个（请求 URL 与 canonical 都记，列表条目用哪个
  * 字段都能叠加上）。成功覆盖旧失败、失败覆盖旧成功，以最新实测为准。
@@ -213,12 +236,17 @@ export async function recordVerdict(
     summaryKind?: string | null;
     /** P0.2-2 判定来源；未提供落 null，不猜测。 */
     origin?: VerdictOrigin;
+    retryAfterMs?: number;
   },
 ): Promise<void> {
   const now = Date.now();
-  const ttl = VERDICT_TTL_MS[input.verdict === "ok" ? "ok" : (input.category ?? "http-error")];
+  const category = input.verdict === "ok" ? "ok" : (input.category ?? "http-error");
   const unique = [...new Set(keys.filter(Boolean))];
   try {
+    const prior = category !== "ok" && transient.has(category)
+      ? [...(await getVerdictsByKeys(unique)).values()].sort((a, b) => b.checkedAt - a.checkedAt)[0]
+      : undefined;
+    const timing = retryPolicy(category, prior, now, input.retryAfterMs);
     for (const urlKey of unique) {
       const values = {
         urlKey,
@@ -228,7 +256,7 @@ export async function recordVerdict(
         httpStatus: input.httpStatus ?? null,
         reason: input.reason ?? null,
         checkedAt: now,
-        expiresAt: now + ttl,
+        ...timing,
         parserVersion: input.trace?.parserVersion ?? null,
         extractionStrategy: input.trace?.extractionStrategy ?? null,
         paragraphs: input.trace?.paragraphs ?? null,
@@ -450,11 +478,31 @@ export function domainCircuitDecision(
   return { open: now < until, failures: recent.length, until };
 }
 
-export async function domainCircuitOpen(host: string): Promise<{ open: boolean; failures: number; until?: number }> {
+export async function domainCircuitOpen(host: string): Promise<{
+  open: boolean; failures: number; until?: number; retryAfterUntil?: number;
+}> {
   try {
-    const rows = await db.select().from(articleVerdicts)
-      .where(lt(articleVerdicts.expiresAt, Date.now() + 24 * HOUR));
-    return domainCircuitDecision(rows as ArticleVerdict[], host);
+    const now = Date.now();
+    const rows = await db.select({
+      urlKey: articleVerdicts.urlKey, canonicalUrl: articleVerdicts.canonicalUrl,
+      checkedAt: articleVerdicts.checkedAt, category: articleVerdicts.category,
+      verdict: articleVerdicts.verdict, retryAfterUntil: articleVerdicts.retryAfterUntil,
+    }).from(articleVerdicts).where(and(eq(articleVerdicts.verdict, "failed"), or(
+      gte(articleVerdicts.checkedAt, now - 30 * 60_000), gt(articleVerdicts.retryAfterUntil, now),
+    )));
+    // HTTP failures often have no canonical URL. Count a redirect and its
+    // canonical alias only once, and never attach an origin's wait to Google.
+    const distinct = new Map<string, ArticleVerdict>();
+    let retryAfterUntil = 0;
+    const target = normalizeHost(host);
+    for (const row of rows as ArticleVerdict[]) {
+      const real = row.canonicalUrl || row.urlKey;
+      if (!target || hostOf(real) !== target) continue;
+      distinct.set(normalizeUrl(real), { ...row, canonicalUrl: real });
+      retryAfterUntil = Math.max(retryAfterUntil, row.retryAfterUntil ?? 0);
+    }
+    const decision = domainCircuitDecision([...distinct.values()], host, now);
+    return retryAfterUntil > now ? { ...decision, open: true, retryAfterUntil, until: retryAfterUntil } : decision;
   } catch {
     return { open: false, failures: 0 };
   }
