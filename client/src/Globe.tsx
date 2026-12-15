@@ -45,6 +45,7 @@ export type GlobeProps = {
   /** 变化时地球转到该国家（{id, nonce}，nonce 用于重复定位同一国家） */
   focus: { id: string; nonce: number } | null;
   layers: GlobeLayers;
+  spaceView?: boolean;
   iss: { lat: number; lon: number } | null;
   /** 自动旋转速度倍率，默认 1 */
   rotationSpeed?: number;
@@ -251,7 +252,7 @@ export function isEuropeCluster(lat: number, lon: number): boolean {
   return lat >= 35 && lat <= 62 && lon >= -12 && lon <= 32;
 }
 
-function makeGlobeTexture(anisotropy: number, mobile:boolean): THREE.CanvasTexture {
+function makeGlobeTexture(anisotropy: number, mobile:boolean, grid: boolean): THREE.CanvasTexture {
   const W = mobile ? 1024 : 2048;
   const H = W/2;
   const c = document.createElement("canvas");
@@ -318,7 +319,7 @@ function makeGlobeTexture(anisotropy: number, mobile:boolean): THREE.CanvasTextu
   southIce.addColorStop(1, "rgba(222, 238, 248, 0.76)");
   ctx.fillStyle = southIce;
   ctx.fillRect(0, iceY(-64), W, H - iceY(-64));
-  drawGraticule(ctx, W, H);
+  if (grid) drawGraticule(ctx, W, H);
   const tex = new THREE.CanvasTexture(c);
   tex.anisotropy = Math.max(1, Math.min(8, anisotropy));
   return tex;
@@ -352,10 +353,12 @@ function drawGraticule(ctx: CanvasRenderingContext2D, W: number, H: number) {
 
 // Blue Marble: Next Generation, July 2004, NASA Earth Observatory.
 // Tag only the loaded color image. The procedural fallback retains its original encoding.
-function tryBlueMarble(map: THREE.CanvasTexture, wake: () => void) {
+function tryBlueMarble(map: THREE.CanvasTexture, grid: boolean, wake: () => void) {
   const image = new Image();
   const canvas = map.image as HTMLCanvasElement;
-  image.onload = () => {
+  let ready = false;
+  const repaint = () => {
+    if (!ready) return;
     const { width, height } = canvas;
     if (image.naturalWidth !== width || image.naturalHeight !== height) return;
     const ctx = canvas.getContext("2d");
@@ -363,16 +366,24 @@ function tryBlueMarble(map: THREE.CanvasTexture, wake: () => void) {
     // Sphere UV zero is 90° W. The unshifted NASA image starts at 180° W.
     ctx.drawImage(image, -width / 4, 0);
     ctx.drawImage(image, 3 * width / 4, 0);
-    drawGraticule(ctx, width, height);
+    if (grid) drawGraticule(ctx, width, height);
     map.colorSpace = THREE.SRGBColorSpace;
     map.needsUpdate = true;
     wake();
   };
+  image.onload = () => { ready = true; repaint(); };
   image.src = canvas.width === 1024 ? compactSurfaceUrl : blueMarbleUrl;
-  return () => { image.onload = null; };
+  return {
+    setGrid(next: boolean) {
+      if (next === grid) return;
+      grid = next;
+      repaint(); // same CanvasTexture, no additional GPU allocation
+    },
+    dispose() { image.onload = null; ready = false; },
+  };
 }
 
-export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, layers, iss, rotationSpeed = 1, detailOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
+export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, layers, spaceView = false, iss, rotationSpeed = 1, detailOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   // R-11：WebGL 初始化失败（无 WebGL2/驱动异常）时，effect 里抛错不会被
   // 错误边界捕获——改成记 state、在渲染阶段 throw，边界才能兜底显示。
@@ -380,6 +391,9 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
   // 欧洲聚合：相机拉远（z>7.8）时欧洲标记聚合为一簇，拉近（z<7.2）展开（迟滞防抖）
   const clusterRef = useRef(initialView?.cluster ?? false);
   const invalidate = useRef(()=>{});
+  const setSurfaceGrid = useRef<((grid: boolean) => void) | null>(null);
+  const spaceViewRef = useRef(spaceView);
+  spaceViewRef.current = spaceView;
   const observers = useRef({highlight,onHemisphere});
   observers.current = {highlight,onHemisphere};
   if (webglError) throw webglError;
@@ -549,7 +563,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
 
     // 地球本体
     const globeMat = new THREE.MeshPhongMaterial({
-      map: makeGlobeTexture(renderer.capabilities.getMaxAnisotropy(),mobile),
+      map: makeGlobeTexture(renderer.capabilities.getMaxAnisotropy(),mobile,!spaceViewRef.current),
       // 海洋镜面、陆地哑光：specularMap 海洋亮陆地黑
       specularMap: makeSpecularTexture(),
       shininess: 22,
@@ -1769,16 +1783,18 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       cloud.visible = true;
       invalidate.current();
     });
-    const cancelMap = globeMat.map instanceof THREE.CanvasTexture
-      ? tryBlueMarble(globeMat.map, () => {
+    const mapLoader = globeMat.map instanceof THREE.CanvasTexture
+      ? tryBlueMarble(globeMat.map, !spaceViewRef.current, () => {
           // Only raise ambient light after the sRGB image replaces the fallback.
           ambient.intensity = 3.6;
           invalidate.current();
         })
       : undefined;
+    setSurfaceGrid.current = mapLoader?.setGrid ?? null;
 
     return () => {
-      cancelMap?.();
+      setSurfaceGrid.current = null;
+      mapLoader?.dispose();
       cancelNight();
       cancelCloud?.();
       stopLoop();
@@ -2024,6 +2040,13 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       ),
     );
   }, [channels, selectedId, layers.arcs]);
+
+  // A mode toggle invalidates once without remounting the scene or altering
+  // the user's saved layers. If imagery is still loading it uses the latest mode.
+  useEffect(() => {
+    setSurfaceGrid.current?.(!spaceView);
+    invalidate.current();
+  }, [spaceView]);
 
   // ---- ISS 标记 ----
   // （2.0 第二阶段：辉光与“ISS”标签纹理只建一次，精灵只建一次；

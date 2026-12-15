@@ -22,6 +22,7 @@ import {
   type TranslateStats,
 } from "./api";
 import type { GlobeLayers, QualityTier } from "./Globe";
+import { spaceViewLayers } from "./spaceView";
 import { bands, rateBand, readLayers, readView, viewLink, type Controls } from "./globeV3";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ReaderBody } from "./ReaderBody";
@@ -311,6 +312,18 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [mobileLeftOpen, setMobileLeftOpen] = useState(false);
   const [mobileRightOpen, setMobileRightOpen] = useState(false);
+  // Transient viewing mode: news filters, drawers, theme and saved layer
+  // preferences are not written when entering or leaving.
+  const [spaceView, setSpaceView] = useState(false);
+  const renderedLayers = useMemo(() => spaceViewLayers(prefs.layers, spaceView), [prefs.layers, spaceView]);
+  useEffect(() => {
+    if (!spaceView) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) setSpaceView(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [spaceView]);
   // 抽屉遮罩延迟卸载（2026-12-11 修）：之前遮罩随抽屉状态条件渲染，
   // 关抽屉瞬间卸载、遮罩突然消失，而抽屉本身滑出要 240ms，视觉脱节。
   // 保留挂载 180ms 播 pg-fade-out 再卸载，与抽屉滑出对齐。
@@ -1275,7 +1288,7 @@ export default function App() {
     : 0;
 
   return (
-    <div className="app">
+    <div className={spaceView ? "app app-space-view" : "app"}>
       {/* ---------- 顶栏（液态玻璃） ---------- */}
       <GlassCard className="topbar rounded-[14px]" role="banner">
         {/* 数据刷新/轮询进行中：顶部 2px 不定进度条，不阻塞操作。
@@ -1565,7 +1578,7 @@ export default function App() {
         </GlassCard>
 
         {/* ---------- 舞台：3D 地球 ---------- */}
-        <main className="stage">
+        <main className="stage" aria-label={spaceView ? "深空观景" : "地球新闻视图"}>
           {/* R-11：地球渲染失败（无 WebGL 等）时错误边界兜底，不整页白屏 */}
           <ErrorBoundary label="地球">
             <Suspense
@@ -1581,21 +1594,42 @@ export default function App() {
                 channels={globeChannels}
                 selectedId={prefs.selectedId}
                 focus={focus}
-                layers={prefs.layers}
+                layers={renderedLayers}
+                spaceView={spaceView}
                 iss={issPos}
                 rotationSpeed={prefs.rotationSpeed}
                 detailOpen={detailId !== null}
                 // 点地球上的国家（标记或标签）：选中 + 转到居中 + 直接打开头条详情卡
-                onSelect={openDetail}
+                onSelect={(id) => { if (!spaceView) void openDetail(id); }}
                 // 点中空白球面：回到全球综合总览，空闲后恢复自动旋转
-                onEmptyClick={() => selectChannel("global")}
+                onEmptyClick={spaceView ? undefined : () => selectChannel("global")}
                 // 桌面悬停迷你对照（卡片不挡点击，点击仍进详情卡→站内阅读）
-                onHover={setHover}
+                onHover={spaceView ? undefined : setHover}
                 // 2.0 第五阶段：质量档位变化时通知 App 降玻璃 live（Low 档 → 非 live）
                 onQualityTier={handleQualityTier}
               />
             </Suspense>
           </ErrorBoundary>
+          <button
+            type="button"
+            className="space-view-toggle"
+            aria-label="深空观景"
+            aria-pressed={spaceView}
+            onClick={() => {
+              setHover(null);
+              setSpaceView((value) => !value);
+            }}
+          >
+            <span aria-hidden="true" className="space-view-symbol">{spaceView ? "×" : "✦"}</span>
+            {spaceView ? "退出观景" : "深空观景"}
+          </button>
+          {spaceView && (
+            <aside className="space-view-caption" aria-label="图层说明">
+              <strong>地球 · 深空观景</strong>
+              <span>虚拟视角 · 历史云图与夜灯</span>
+              <span className="space-view-hint">拖动旋转 · 滚轮或捏合缩放 · Esc 退出</span>
+            </aside>
+          )}
           <div className="hud">
             {selectedChannel ? (
               <>
@@ -1738,7 +1772,7 @@ export default function App() {
       {/* ---------- 桌面悬停迷你对照（不挡点击，边缘自动翻转，只一张） ----------
           pointer-events:none，点击穿透到地球标记，仍走原有
           onSelect → 详情卡 → 站内阅读路径。 */}
-      {hover && hoverChannel && hoverItem && !detailModal.mounted && !readerModal.mounted && (
+      {!spaceView && hover && hoverChannel && hoverItem && !detailModal.mounted && !readerModal.mounted && (
         <div
           className="hover-card"
           style={{
@@ -2115,8 +2149,8 @@ export default function App() {
         </div>
       )}
 
-      <div style={{ position: "fixed", right: 8, bottom: 6, fontSize: 10, opacity: 0.45, pointerEvents: "none", zIndex: 5 }}>
-        Natural Earth · NASA Earth Observatory {prefs.layers.daylight && " · 2016 夜灯"}
+      <div className="earth-credits" style={{ position: "fixed", right: 8, bottom: 6, fontSize: 10, pointerEvents: "none", zIndex: 5 }}>
+        Natural Earth · NASA Earth Observatory {renderedLayers.daylight && " · 2016 夜灯"}
       </div>
       {toast && (
         <div
