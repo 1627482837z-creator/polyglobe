@@ -25,7 +25,7 @@ export function isMasryArticle(url: string): boolean {
 
 export function cleanReaderParagraphs(input: string[], url: string): string[] {
   const masry = isMasryArticle(url);
-  return input.map(raw => {
+  const paragraphs = input.map(raw => {
     const p = normalizeReaderText(raw);
     // This publisher appends its related-links card to a single paragraph.
     // Never skip later paragraphs or match an ordinary mention in a sentence.
@@ -39,4 +39,16 @@ export function cleanReaderParagraphs(input: string[], url: string): string[] {
     if (rest.trim() && !numberedList && !rest.includes("(تفاصيل)") && !rest.includes("..")) return p;
     return p.slice(0, marker.index + marker[0].indexOf("أخبار")).trimEnd();
   }).filter(p => p.trim().length > 0);
+  // Some cached leads end partway through the next paragraph. Only remove
+  // a verbatim duplicate after a sentence boundary; keep the complete paragraph.
+  if (masry && paragraphs.length > 1 && paragraphs[0].endsWith("…")) {
+    const lead = paragraphs[0].slice(0, -1);
+    const next = paragraphs[1];
+    const start = lead.lastIndexOf(next.slice(0, 40));
+    if (start > 0 && lead.length - start >= 40 && /[.!؟]\s+$/u.test(lead.slice(0, start))
+        && next.startsWith(lead.slice(start))) {
+      paragraphs[0] = lead.slice(0, start).trimEnd();
+    }
+  }
+  return paragraphs;
 }

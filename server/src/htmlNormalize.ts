@@ -17,6 +17,7 @@
  */
 import { parseHTML } from "linkedom";
 import { decodeEntities } from "./decodeEntities";
+import { normalizeReaderText } from "./readerText";
 
 const DROP_TAGS = new Set([
   "script", "style", "iframe", "noscript", "template", "svg", "form",
@@ -84,6 +85,8 @@ function walk(node: NodeLike, lines: string[], ctx: { list?: "ul" | "ol"; index?
  */
 export function htmlToTextParagraphs(input: string): string[] {
   if (!input) return [];
+  // Decode long escaped Arabic text before the existing paragraph length cap.
+  if (input.includes("\\u06")) input = normalizeReaderText(input);
   if (!containsMarkup(input)) {
     // 纯文本保真：只解实体与去首尾，不折叠内部空白（回退原文逐字一致）。
     return input.split(/\n+/).map((x) => decodeEntities(x).trim()).filter(Boolean);

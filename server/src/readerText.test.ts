@@ -1,6 +1,27 @@
 import { expect, test } from "bun:test";
 import { cleanReaderParagraphs, normalizeReaderText } from "./readerText";
 import { fetchArticle, translateArticle } from "../../client/src/api";
+import { cleanTextParagraphs } from "./article";
+
+test("decode before paragraph caps without increasing the cap", () => {
+  const text = "القاهرة اليوم ".repeat(50).trim();
+  const encoded = text.replace(/[\u0600-\u06ff]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4,"0"));
+  expect(encoded.length).toBeGreaterThan(2000);
+  expect(cleanTextParagraphs([encoded])).toEqual([text]);
+  expect(cleanTextParagraphs([text.repeat(4)])[0].length).toBe(2000);
+});
+
+test("only remove an exact truncated overlap on the affected publisher", () => {
+  const url = "https://www.almasryalyoum.com/news/details/11";
+  const fragment = "وفي هذا اليوم أعلنت إدارة المسرح مشاركة فرقة مسرحية";
+  const lead = "افتتاح المهرجان.";
+  const next = fragment + " جديدة.";
+  const raw = [lead + "  " + fragment + "…", next];
+  expect(cleanReaderParagraphs(raw, url)).toEqual([lead, next]);
+  expect(cleanReaderParagraphs(raw, "https://example.org/")).toEqual(raw);
+  const incomplete = [raw[0], fragment.slice(0,-3) + " مختلف"];
+  expect(cleanReaderParagraphs(incomplete,url)).toEqual(incomplete);
+});
 
 test("Egyptian numbered related headlines without punctuation preserve subsequent paragraphs", () => {
   const url = "https://www.almasryalyoum.com/news/details/11";
