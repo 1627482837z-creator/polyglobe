@@ -74,6 +74,7 @@ const INERTIA_DECAY = 6.4;
 const INERTIA_STOP = 0.02;
 const INERTIA_MIN_SPEED = 0.05;
 const INERTIA_MAX_SPEED = 3.5;
+const DRAG_SETTLE_MS = 110;
 // 缩放平滑（I2）：目标距离 + 指数插值，插值速率 10/s（时间常数 0.1s），
 // 误差 < 0.002 直接贴合，避免无限渐近抖动。
 const ZOOM_LERP_RATE = 10;
@@ -1007,6 +1008,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     };
     let coastUntil=0;
     const onPointerDown = (e: PointerEvent) => {
+      if (st.pointers.size >= 2) return;
       anchor=null;
       invalidate.current();
       clearHover();
@@ -1023,7 +1025,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         el.style.cursor = "grabbing";
       } else if (st.pointers.size === 2) {
         const [a, b] = [...st.pointers.values()];
-        st.pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+        st.pinchDist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
         st.dragging = false;
         st.inertia = null; // 捏合开始也取消惯性
       }
@@ -1050,11 +1052,14 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         return;
       }
       if (!st.dragging) return;
+      anchor = null; // A resumed single-finger drag owns rotation during zoom settling.
       const dx = e.clientX - st.lastPointer.x;
       const dy = e.clientY - st.lastPointer.y;
       st.moved += Math.abs(dx) + Math.abs(dy);
       // 地球跟随手指：右拖 → 经度右转，下拖 → 表面向下
-      st.group.rotation.y += THREE.MathUtils.clamp(dx*.005,-.12,.12);
+      const yawStep = THREE.MathUtils.clamp(dx*.005,-.12,.12);
+      const oldPitch = st.group.rotation.x;
+      st.group.rotation.y += yawStep;
       st.group.rotation.x = THREE.MathUtils.clamp(
         st.group.rotation.x + THREE.MathUtils.clamp(dy*.005,-.12,.12),
         -MAX_PITCH,
@@ -1062,15 +1067,16 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       );
       // 拖动速度跟踪（2.0 第四阶段，I1）：瞬时角速度按事件时间差换算
       // （不用“每事件固定位移”，高速甩动与低速拖动的体感才一致），
-      // 再做 0.35 平滑，释放时作为惯性初速度。
+      // 按实际时间平滑，释放时作为惯性初速度。
       const nowMs = performance.now();
       const dtMove = Math.max(0.001, Math.min(0.1, (nowMs - st.lastMoveTime) / 1000));
-      st.dragVel.x = st.dragVel.x * 0.65 + ((dx * 0.005) / dtMove) * 0.35;
-      st.dragVel.y = st.dragVel.y * 0.65 + ((dy * 0.005) / dtMove) * 0.35;
+      const blend = -Math.expm1(-dtMove / .04);
+      st.dragVel.x += (yawStep / dtMove - st.dragVel.x) * blend;
+      st.dragVel.y += ((st.group.rotation.x - oldPitch) / dtMove - st.dragVel.y) * blend;
       st.lastMoveTime = nowMs;
       st.lastPointer = { x: e.clientX, y: e.clientY };
       st.lastInteract = performance.now();
-      st.dirty = true; // 拖动改了旋转，下一帧必须渲染
+      invalidate.current(); // Resume after a stationary hold put the loop to sleep.
     };
     // 屏幕空间点选：标记点与标签点都参与命中，取屏幕上最近的朝向相机的国家。
     // 比射线检测标记精灵更稳：球边标记不再难点的中，且标签文字本身也可点。
@@ -1141,6 +1147,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       el.style.cursor = "grab";
     };
     const onPointerUp = (e: PointerEvent) => {
+      if (!st.pointers.has(e.pointerId)) return;
       invalidate.current(); st.lastLabelKey=null;
       const wasPinch = st.pinchDist !== null;
       st.pointers.delete(e.pointerId);
@@ -1182,15 +1189,18 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         } else {
           propsRef.current.onEmptyClick?.();
         }
-      } else if (st.dragging && st.moved >= 6 && !st.reducedMotion) {
+      } else if (e.type === "pointerup" && st.dragging && st.moved >= 6 && !st.reducedMotion) {
         // 拖动惯性（2.0 第四阶段，I1）：释放速度够大才启动，峰值钳制；
         // 减速模式下不启动。惯性期间 animate 每帧刷新 lastInteract，
         // 惯性结束后再进 3 秒空闲计时，然后才恢复自转。
         const speed = Math.hypot(st.dragVel.x, st.dragVel.y);
         if (speed > INERTIA_MIN_SPEED) {
-          const k = Math.min(1, INERTIA_MAX_SPEED / speed);
-          st.inertia = { vx: st.dragVel.x * k, vy: st.dragVel.y * k };
-          coastUntil=performance.now()+790;
+          const age = performance.now() - st.lastMoveTime;
+          const k = Math.min(1, INERTIA_MAX_SPEED / speed) * THREE.MathUtils.clamp((DRAG_SETTLE_MS - age) / 80, 0, 1);
+          if (speed * k > INERTIA_MIN_SPEED) {
+            st.inertia = { vx: st.dragVel.x * k, vy: st.dragVel.y * k };
+            coastUntil = performance.now() + 790;
+          }
         }
       }
       st.dragging = false;
@@ -1199,12 +1209,15 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     };
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      if (!e.deltaY || st.pointers.size) return;
+      const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientHeight : 1;
+      const ticks = THREE.MathUtils.clamp(e.deltaY * unit / 100, -2, 2);
       setAnchor(e.clientX,e.clientY); invalidate.current();
       // 2.0 第四阶段（I2）：滚轮只改缩放目标值，实际距离由 animate 插值逼近，
       // 与捏合走同一目标值、同一钳制；下限取 max(MIN_DIST, 窄屏 fitDistance)。
       const minD = minZoomDist(st.camera.aspect);
       st.targetDist = THREE.MathUtils.clamp(
-        st.targetDist * (1 + Math.sign(e.deltaY) * 0.08),
+        st.targetDist * Math.exp(ticks * .08),
         minD,
         MAX_DIST,
       );
@@ -1354,6 +1367,9 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         e.s.scale.set(e.baseW * k, e.baseH * k, 1);
       }
     };
+    const focusFrom = new THREE.Vector3(), focusPoint = new THREE.Vector3();
+    const focusArc = new THREE.Quaternion(), focusStep = new THREE.Quaternion();
+    let cachedFocus: typeof st.focusAnim = null;
     const animate = (time?: number) => {
       st.raf=0;
       // THREE.Timer 必须每帧调 update() 才会推进内部时间；
@@ -1472,10 +1488,14 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         const anim = st.focusAnim;
         const t = st.reducedMotion ? 1 : Math.min(1, (now - anim.startTime) / anim.duration);
         const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-        const from=latLonToVec3(anim.startX*180/Math.PI,-anim.startY*180/Math.PI,1);
-        const to=latLonToVec3(anim.targetX*180/Math.PI,-anim.targetY*180/Math.PI,1);
-        const arc=new THREE.Quaternion().setFromUnitVectors(from,to);
-        from.applyQuaternion(new THREE.Quaternion().slerp(arc,e));
+        if (cachedFocus !== anim) {
+          const deg = 180 / Math.PI;
+          latLonToVec3Into(anim.startX * deg, -anim.startY * deg, 1, focusFrom);
+          latLonToVec3Into(anim.targetX * deg, -anim.targetY * deg, 1, focusPoint);
+          focusArc.setFromUnitVectors(focusFrom, focusPoint);
+          cachedFocus = anim;
+        }
+        const from = focusPoint.copy(focusFrom).applyQuaternion(focusStep.identity().slerp(focusArc, e));
         group.rotation.x=THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(from.y,-1,1)),-MAX_PITCH,MAX_PITCH);
         group.rotation.y=-Math.atan2(from.x,from.z);
         if (t >= 1) {
@@ -1496,13 +1516,14 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         // 3 秒空闲计时（自转条件里的 now - lastInteract > 3000 自然接上）。
         // 俯仰仍钳制 ±66°；速度衰减到阈值以下即停，不留尾巴。
         const inv = st.inertia;
-        st.group.rotation.y += inv.vx * dt;
+        const decay = Math.exp(-dt * INERTIA_DECAY);
+        const travel = (1 - decay) / INERTIA_DECAY;
+        st.group.rotation.y += inv.vx * travel;
         st.group.rotation.x = THREE.MathUtils.clamp(
-          st.group.rotation.x + inv.vy * dt,
+          st.group.rotation.x + inv.vy * travel,
           -MAX_PITCH,
           MAX_PITCH,
         );
-        const decay = Math.exp(-dt * INERTIA_DECAY);
         inv.vx *= decay;
         inv.vy *= decay;
         st.lastInteract = now;
@@ -1533,7 +1554,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         !p.detailOpen &&
         now - st.lastInteract > 3000 &&
         now > st.holdUntil;
-      const active = wasFocusing || wasInertial || st.dragging || rotating || zooming;
+      const movingDrag = st.dragging && now - st.lastMoveTime < DRAG_SETTLE_MS;
+      const active = wasFocusing || wasInertial || movingDrag || rotating || zooming;
       const targetRegion=clusterRef.current?0:1;
       const targetDetail=camera.position.z<5.5 || (p.selectedId && p.selectedId!=="global")?1:0;
       const fading=region!==targetRegion || detail!==targetDetail;
@@ -2104,7 +2126,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const targetYWrapped = startY + dy;
     // I5 守卫：拖动中不启动聚焦动画（轮询/重复触发也不抢旋转）；
     // 已在目标附近且无进行中的动画，不重播（避免轮询反复续 holdUntil）。
-    if (st.dragging) return;
+    if (st.pointers.size) return;
     if (!st.focusAnim && angularDistanceDeg(startX, startY, targetX, targetYWrapped) < 0.5) return;
     // 聚焦接管旋转：取消惯性，同一时刻只有一个旋转写入方。
     st.inertia = null;
