@@ -37,7 +37,7 @@ import { fileURLToPath } from "node:url";
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 
-type Args = { width: number; height: number; input: string; write: boolean; compareOld: boolean };
+type Args = { width: number; height: number; input: string; write: boolean; compareOld: boolean; seamDelta: boolean };
 function parseArgs(argv: string[]): Args {
   const a: Args = {
     width: 720,
@@ -45,6 +45,7 @@ function parseArgs(argv: string[]): Args {
     input: join(SCRIPT_DIR, "vendor", "land-110m.json"),
     write: false,
     compareOld: false,
+    seamDelta: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const v = argv[i];
@@ -53,6 +54,7 @@ function parseArgs(argv: string[]): Args {
     else if (v === "--input") a.input = resolve(argv[++i]);
     else if (v === "--write") a.write = true;
     else if (v === "--compare-old") a.compareOld = true;
+    else if (v === "--space-seam-delta") a.seamDelta = true;
     else throw new Error(`未知参数：${v}`);
   }
   if (!Number.isInteger(a.width) || a.width <= 0 || !Number.isInteger(a.height) || a.height <= 0) {
@@ -126,7 +128,7 @@ function isLand(lon: number, lat: number, polys: Polygon[]): boolean {
   return false;
 }
 
-function rasterize(polys: Polygon[], W: number, H: number): Uint8Array {
+function rasterize(polys: Polygon[], W: number, H: number, rows?: Set<number>): Uint8Array {
   const bits = new Uint8Array(Math.ceil((W * H) / 8));
   let landCells = 0;
   // 每多边形只扫它的包围盒对应的格子范围，避免 26 万格 × 125 多边形全量判断
@@ -143,6 +145,7 @@ function rasterize(polys: Polygon[], W: number, H: number): Uint8Array {
     const y0 = Math.max(0, Math.floor(((90 - maxLat) / 180) * H));
     const y1 = Math.min(H - 1, Math.ceil(((90 - minLat) / 180) * H));
     for (let y = y0; y <= y1; y++) {
+      if (rows && !rows.has(y)) continue;
       const lat = 90 - (y + 0.5) * (180 / H);
       for (let x = x0; x <= x1; x++) {
         const i = y * W + x;
@@ -156,6 +159,37 @@ function rasterize(polys: Polygon[], W: number, H: number): Uint8Array {
     }
   }
   return bits;
+}
+
+// Small seam-local islands must be rasterized as copies on opposite edges,
+// not as a polygon stretching across the Pacific. Leave continental rings
+// (including polar geometry) alone in this narrowly scoped repair.
+function fixLocalSeam(polygons: Polygon[], rows: Set<number>, height: number): Polygon[] {
+  return polygons.flatMap(poly => {
+    const nearDateLine = poly.every(r => r.every(([lon]) => Math.abs(lon) > 165));
+    const crosses = poly[0].some(([lon], i, r) => Math.abs(lon - r[(i + 1) % r.length][0]) > 180);
+    if (!(nearDateLine && crosses)) return [poly];
+    const lat = poly.flat().map(([,value]) => value);
+    const first = Math.max(0, Math.floor((90 - Math.max(...lat)) / 180 * height));
+    const last = Math.min(height-1, Math.ceil((90 - Math.min(...lat)) / 180 * height));
+    for (let y = first; y <= last; y++) rows.add(y);
+    const west = poly.map(r => r.map(([lon, lat]): [number,number] => [lon >= 0 ? lon - 360 : lon, lat]));
+    return [west, west.map(r => r.map(([lon,lat]): [number,number] => [lon + 360, lat]))];
+  });
+}
+
+function seamDelta(old: Uint8Array, revised: Uint8Array, total: number) {
+  const prev = (i: number) => (old[i >> 3] >> (i & 7)) & 1;
+  const next = (i: number) => (revised[i >> 3] >> (i & 7)) & 1;
+  const runs: [number,number,number][] = [];
+  for (let i = 0; i < total; ) {
+    if (prev(i) === next(i)) { i++; continue; }
+    const start = i;
+    const value = next(i++);
+    while (i < total && prev(i) !== next(i) && next(i) === value) i++;
+    runs.push([start, i, value]);
+  }
+  return runs;
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -176,6 +210,19 @@ function main() {
   const args = parseArgs(process.argv.slice(2));
   const topo = JSON.parse(readFileSync(args.input, "utf8"));
   const polys = decodeTopojson(topo);
+  if (args.seamDelta) {
+    if (args.write || args.compareOld) throw new Error("--space-seam-delta is output-only");
+    const saved = decodeOldMask();
+    if (args.width !== saved.w || args.height !== saved.h) throw new Error("use the exact bundled land-mask dimensions");
+    if (saved.w % 8) throw new Error("seam delta requires byte-aligned rows");
+    const rows = new Set<number>();
+    const repaired = rasterize(fixLocalSeam(polys, rows, saved.h), saved.w, saved.h, rows);
+    const joined = saved.bits.slice();
+    const rowSize = saved.w / 8;
+    for (const y of rows) joined.set(repaired.subarray(y * rowSize,(y+1)*rowSize),y*rowSize);
+    console.log(JSON.stringify(seamDelta(saved.bits,joined,saved.w*saved.h)));
+    return;
+  }
   const bits = rasterize(polys, args.width, args.height);
   const landCells = (() => {
     let n = 0;

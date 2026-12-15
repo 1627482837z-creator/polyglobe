@@ -720,7 +720,7 @@ html[data-theme="dark"] .badge-failed { color: #fda29b; background: rgba(240, 68
 .space-view-toggle:focus-visible { outline: 2px solid #89d8ff; outline-offset: 3px; }
 .space-view-symbol { color: #8ed7ff; font-size: 17px; line-height: 1; }
 
-.app-space-view { background: #020306; }
+.app-space-view { background: #000; }
 .app-space-view > .topbar,
 .app-space-view > .notice,
 .app-space-view > .drawer-backdrop,
@@ -731,7 +731,7 @@ html[data-theme="dark"] .badge-failed { color: #fda29b; background: rgba(240, 68
   min-height: 0;
   border: 0;
   border-radius: 0;
-  background: #020306;
+  background: #000;
   color: #d6e3f4;
 }
 .app-space-view .globe-loading,

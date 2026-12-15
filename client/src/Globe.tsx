@@ -5,6 +5,8 @@ import * as THREE from "three";
 import { emptyMask, loadMask, solarShading } from "./earthLayers";
 import { subsolarPoint } from "./solar";
 import { atmosphereMode, atmosphereShellRatio, atmosphereVertex, thinAtmosphere } from "./globeAtmosphere";
+import { correctedSpaceWaterMask } from "./spaceWaterMask";
+import { CLOUD_SHELL_RATIO, fullGlobeLimb, spaceSurface } from "./spaceOptics";
 import nightUrl from "./viirs-2016.webp?url";
 import cloudsUrl from "./clouds-2002.webp?url";
 import blueMarbleUrl from "./bmng-july-2004-2k.webp?url";
@@ -238,9 +240,14 @@ function makeSpecularTexture(): THREE.CanvasTexture {
   const ctx = c.getContext("2d")!;
   const image = ctx.createImageData(W,H);
   const mask = decodeLandMask();
+  const spaceMask = correctedSpaceWaterMask(mask);
   for(let y=0;y<H;y++) for(let x=0;x<W;x++){
     const i=(y*W+x)*4;
-    image.data[i]=isLandCell(mask,Math.floor(((x+W/4)%W)*LAND_MASK_W/W),Math.floor(y*LAND_MASK_H/H))?0:138;
+    const mx=Math.floor(((x+W/4)%W)*LAND_MASK_W/W);
+    const my=Math.floor(y*LAND_MASK_H/H);
+    image.data[i]=isLandCell(mask,mx,my)?0:138;
+    // Keep original red for the news shader and the repaired green for deep space.
+    image.data[i+1]=isLandCell(spaceMask,mx,my)?0:138;
     image.data[i+3]=255;
   }
   ctx.putImageData(image,0,0);
@@ -583,6 +590,9 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const daylight = { value: +propsRef.current.layers.daylight };
     dir.position.copy(sunUniform.value);
     const nightUniform = { value: emptyMask() };
+    const spaceOptics = { value: +spaceViewRef.current };
+    const cloudShadowTexture = { value: emptyMask() };
+    const cloudOffset = { value: 0 };
     const sunTimer = window.setInterval(() => {
       if (propsRef.current.layers.daylight && !document.hidden) invalidate.current();
     }, 60000);
@@ -592,17 +602,27 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       shader.uniforms.uSunDir = sunUniform;
       shader.uniforms.uNight = nightUniform;
       shader.uniforms.uDaylight = daylight;
+      shader.uniforms.uSpaceOptics = spaceOptics;
+      shader.uniforms.uCloudMask = cloudShadowTexture;
+      shader.uniforms.uCloudOffset = cloudOffset;
       shader.vertexShader = shader.vertexShader
-        .replace("#include <common>", "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec2 vGlobeUv;\n")
+        .replace("#include <common>", "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec3 vLocalEye;\nvarying vec2 vGlobeUv;\n")
         .replace(
           "#include <begin_vertex>",
-          "#include <begin_vertex>\nvLocalNormal = normal;\nvGlobeUv = uv;",
+          "#include <begin_vertex>\nvLocalNormal = normal;\nvGlobeUv = uv;\nvec3 e = -(modelViewMatrix * vec4(position, 1.)).xyz;\nvLocalEye = vec3(dot(e,modelViewMatrix[0].xyz),dot(e,modelViewMatrix[1].xyz),dot(e,modelViewMatrix[2].xyz));",
         );
       shader.fragmentShader = shader.fragmentShader
         .replace(
           "#include <common>",
-          "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec2 vGlobeUv;\nuniform vec3 uSunDir;\nuniform float uDaylight; uniform sampler2D uNight;\n" + solarShading,
+          "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec3 vLocalEye;\nvarying vec2 vGlobeUv;\nuniform vec3 uSunDir;\nuniform float uDaylight; uniform sampler2D uNight;\nuniform float uSpaceOptics;\nuniform sampler2D uCloudMask;\nuniform float uCloudOffset;\n" + solarShading + spaceSurface,
         )
+        .replace("#include <specularmap_fragment>", `
+          float specularStrength = 1.;
+          #ifdef USE_SPECULARMAP
+            vec4 oceanMask = texture2D(specularMap,vSpecularMapUv);
+            specularStrength = mix(oceanMask.r,oceanMask.g,uSpaceOptics);
+          #endif
+        `)
         .replace(
           "#include <opaque_fragment>",
           `
@@ -611,6 +631,18 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           float dusk = duskAt(sunAmt, uDaylight);
           float horizon = 1. - clamp(dot(normal,normalize(vViewPosition)), 0., 1.);
           float rim = pow(horizon, 3.25);
+          if (uSpaceOptics > .5) {
+            vec3 n = normalize(vLocalNormal);
+            vec3 eye = normalize(vLocalEye);
+            // Remove the original broad Phong bloom only in space view.
+            outgoingLight -= reflectedLight.directSpecular;
+            float shadow = 0.;
+            if (sunAmt > .055) shadow = modelCloudShadow(n,uSunDir,sunAmt);
+            outgoingLight *= (1.-shadow) * mix(.60,1.,smoothstep(.0,.8,sunAmt));
+            float water = smoothstep(.08,.45,specularStrength);
+            // Fresnel-like directional highlight, limited by historical cloud shadow.
+            outgoingLight += vec3(.99,.92,.81)*modeledOceanGlint(n,eye,uSunDir,water)*(1.-1.65*shadow);
+          }
           // Linear light. Keep some terrain detail without washing out the night.
           vec3 diffuseTint = mix(vec3(.19,.245,.36), vec3(1.,.995,.98), dayF);
           outgoingLight *= diffuseTint * mix(vec3(1.), vec3(1.12,.93,.80), dusk);
@@ -621,7 +653,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           outgoingLight += vec3(1.,.63,.31) * (.61 * lights * smoothstep(.025,.115,lights) * dark);
           vec3 haze = mix(vec3(.026,.125,.30),vec3(.19,.093,.069),.68*dusk);
           // The preview's external shell carries most of the limb color.
-          float hazeStrength = ${thinAir ? "0.46" : "1.0"};
+          float hazeStrength = uSpaceOptics > .5 ? .18 : ${thinAir ? "0.46" : "1.0"};
           outgoingLight = outgoingLight * (1.-.21*rim*dayF*hazeStrength) + haze*rim*mix(.115,1.,dayF)*hazeStrength;
           #include <opaque_fragment>`,
         );
@@ -632,14 +664,18 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const halo = new THREE.Mesh(
       new THREE.SphereGeometry(RADIUS * atmosphereShellRatio, 72, 48),
       new THREE.ShaderMaterial({
-        uniforms: { sun:sunUniform, enabled:daylight },
+        uniforms: { sun:sunUniform, enabled:daylight, spaceOptics },
         vertexShader: atmosphereVertex,
-        fragmentShader: thinAir ? thinAtmosphere + `
+        fragmentShader: thinAir ? thinAtmosphere + fullGlobeLimb + `
           uniform vec3 sun;
           uniform float enabled;
+          uniform float spaceOptics;
           varying vec3 localN, localEye;
           void main(){
-            gl_FragColor = thinAtmosphereAt(normalize(localN), normalize(localEye), sun, enabled);
+            vec3 view = normalize(localEye);
+            gl_FragColor = spaceOptics > .5
+              ? fullGlobeLimbAt(localN*${atmosphereShellRatio.toFixed(3)}, view, sun, enabled)
+              : thinAtmosphereAt(normalize(localN), view, sun, enabled);
           }` : solarShading + `
           uniform vec3 sun;
           uniform float enabled;
@@ -668,16 +704,17 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const cloud = new THREE.Mesh(
       new THREE.SphereGeometry(RADIUS * 1.005, 72, 48),
       new THREE.MeshLambertMaterial({
-        map: emptyMask(), transparent: true, opacity: .64, depthWrite: false,
+        map: cloudShadowTexture.value, transparent: true, opacity: .64, depthWrite: false,
       }),
     );
     cloud.material.onBeforeCompile = shader => {
       shader.uniforms.sun = sunUniform;
       shader.uniforms.enabled = daylight;
+      shader.uniforms.spaceOptics = spaceOptics;
       shader.vertexShader = "varying vec3 cloudNormal;\n" + shader.vertexShader.replace(
         "#include <begin_vertex>", "#include <begin_vertex>\ncloudNormal = normal;");
       shader.fragmentShader = solarShading +
-        "uniform vec3 sun; uniform float enabled; varying vec3 cloudNormal;\n" +
+        "uniform vec3 sun; uniform float enabled; uniform float spaceOptics; varying vec3 cloudNormal;\n" +
         shader.fragmentShader.replace("#include <map_fragment>", `
           float coverage = texture2D(map, vMapUv).r;
           float mu = dot(normalize(cloudNormal), sun);
@@ -685,6 +722,11 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           diffuseColor.a *= smoothstep(.055,.94,coverage) * mix(.18,1.,day);
           diffuseColor.rgb *= mix(vec3(.055,.079,.13),vec3(.92,.96,1.),day);
           diffuseColor.rgb *= mix(vec3(1.),vec3(1.,.73,.51),duskAt(mu,enabled));
+          if (spaceOptics > .5) {
+            // Keep thin lows translucent, with denser, sunlit cloud cores.
+            diffuseColor.a = opacity*smoothstep(.105,.79,coverage)*mix(.085,1.19,day);
+            diffuseColor.rgb *= mix(.84,1.08,smoothstep(.20,.88,coverage));
+          }
         `);
     };
     cloud.renderOrder = -2;
@@ -1580,12 +1622,17 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           arcLine.visible=detail>.01;
         }
 
-        if(st.brightStarMat) st.brightStarMat.opacity=.55;
+        const inSpace = spaceViewRef.current;
+        spaceOptics.value = +inSpace;
+        cloud.scale.setScalar(inSpace ? CLOUD_SHELL_RATIO / 1.005 : 1);
+        dimStars.material.opacity = inSpace ? .35 : .75;
+        if(st.brightStarMat) st.brightStarMat.opacity = inSpace ? .26 : .55;
         if (cloud.visible && !st.reducedMotion) {
           // Resume without jumping across time spent idle or in a background tab.
           if (lastCloudFrame) cloud.material.map!.offset.x += Math.min(now - lastCloudFrame, 100) * .0000006;
           lastCloudFrame = now;
         }
+        cloudOffset.value = cloud.material.map?.offset.x ?? 0;
         daylight.value=+p.layers.daylight;
         if(daylight.value && Date.now()-lastSun>=60000){sunUniform.value.copy(sunLocal());lastSun=Date.now();}
         dir.position.copy(sunUniform.value);
@@ -1780,6 +1827,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const cancelCloud = loadMask(mobile ? compactCloudsUrl : cloudsUrl, mobile ? 768 : 1536, mask => {
       cloud.material.map?.dispose();
       cloud.material.map = mask;
+      cloudShadowTexture.value = mask;
       cloud.visible = true;
       invalidate.current();
     });
