@@ -4,6 +4,7 @@ import { heatPoints } from "./heatPoints";
 import * as THREE from "three";
 import { emptyMask, loadMask, solarShading } from "./earthLayers";
 import { subsolarPoint } from "./solar";
+import { atmosphereMode, atmosphereShellRatio, atmosphereVertex, thinAtmosphere } from "./globeAtmosphere";
 import nightUrl from "./viirs-2016.webp?url";
 import cloudsUrl from "./clouds-2002.webp?url";
 import blueMarbleUrl from "./bmng-july-2004-2k.webp?url";
@@ -571,7 +572,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const sunTimer = window.setInterval(() => {
       if (propsRef.current.layers.daylight && !document.hidden) invalidate.current();
     }, 60000);
-    globeMat.customProgramCacheKey = () => "polyglobe-globe";
+    const thinAir = atmosphereMode(window.location.search) === "thin";
+    globeMat.customProgramCacheKey = () => thinAir ? "polyglobe-globe-thin" : "polyglobe-globe";
     globeMat.onBeforeCompile = function (shader) {
       shader.uniforms.uSunDir = sunUniform;
       shader.uniforms.uNight = nightUniform;
@@ -604,7 +606,9 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           float dark = uDaylight * (1. - smoothstep(-.21,.025,sunAmt));
           outgoingLight += vec3(1.,.63,.31) * (.61 * lights * smoothstep(.025,.115,lights) * dark);
           vec3 haze = mix(vec3(.026,.125,.30),vec3(.19,.093,.069),.68*dusk);
-          outgoingLight = outgoingLight * (1.-.21*rim*dayF) + haze*rim*mix(.115,1.,dayF);
+          // The preview's external shell carries most of the limb color.
+          float hazeStrength = ${thinAir ? "0.46" : "1.0"};
+          outgoingLight = outgoingLight * (1.-.21*rim*dayF*hazeStrength) + haze*rim*mix(.115,1.,dayF)*hazeStrength;
           #include <opaque_fragment>`,
         );
     };
@@ -612,19 +616,17 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     group.add(globe);
     // Inner haze shares the surface pass. Outer shell uses the same local sun.
     const halo = new THREE.Mesh(
-      new THREE.SphereGeometry(RADIUS * 1.023, 72, 48),
+      new THREE.SphereGeometry(RADIUS * atmosphereShellRatio, 72, 48),
       new THREE.ShaderMaterial({
         uniforms: { sun:sunUniform, enabled:daylight },
-        vertexShader: `
-          varying vec3 localN, eyeN, eye;
+        vertexShader: atmosphereVertex,
+        fragmentShader: thinAir ? thinAtmosphere + `
+          uniform vec3 sun;
+          uniform float enabled;
+          varying vec3 localN, localEye;
           void main(){
-            vec4 p = modelViewMatrix * vec4(position,1.);
-            localN = normal;
-            eyeN = normalMatrix * normal;
-            eye = -p.xyz;
-            gl_Position = projectionMatrix*p;
-          }`,
-        fragmentShader: solarShading + `
+            gl_FragColor = thinAtmosphereAt(normalize(localN), normalize(localEye), sun, enabled);
+          }` : solarShading + `
           uniform vec3 sun;
           uniform float enabled;
           varying vec3 localN, eyeN, eye;
