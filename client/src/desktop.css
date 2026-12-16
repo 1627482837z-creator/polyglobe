@@ -1,0 +1,134 @@
+/* 桌面观测区。窄屏继续用移动抽屉，深空观景继续用全屏画布。 */
+@media (min-width: 961px) {
+  .topbar {
+    flex: none; flex-wrap: nowrap; margin: 0; padding: 6px 16px;
+    /* 玻璃画布在宿主边缘有额外采样区，贴边顶栏不能撑宽整个文档。 */
+    min-height: 48px; border-radius: 0; overflow: clip;
+  }
+  .topbar .brand { align-items: center; gap: var(--space-4); }
+  .topbar .brand-title { font-size: 17px; }
+  .topbar .brand-sub { font-size: var(--fs-title); }
+  .topbar .brand-meta { padding-left: var(--space-4); border-left: 1px solid var(--glass-border); }
+  .topbar-actions { flex-wrap: nowrap; }
+  .topbar-actions .toolbar-action, .topbar-actions .control {
+    min-height: 34px; padding-block: 5px;
+  }
+
+  /* 整个中区共用夜空色。只让侧栏内缩，不从地球的可用高度里扣除面板间距。 */
+  .app:not(.app-space-view) .main {
+    background: var(--stage-bg);
+    gap: var(--space-2); padding: 0 10px;
+  }
+  .sidebar { margin-block: 10px; }
+  .sidebar.left:not(.collapsed) { width: clamp(224px, 17vw, 268px); }
+  .sidebar.right:not(.collapsed) { width: clamp(282px, 23vw, 392px); }
+  .sidebar.left .history { max-height: 20%; overflow-y: auto; }
+  .sidebar-foot { flex-wrap: wrap; }
+  .stage { border-radius: 0; border: none; container-type: size; }
+  .app:not(.app-space-view) .stage {
+    display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); align-items: center;
+  }
+  /* 特别高的窗口将画布的高宽比限制在 2:1 内，不改变相机或用户缩放。 */
+  .app:not(.app-space-view) .globe-mount { max-height: 200cqw; }
+  .stage .space-view-toggle { right: 10px; top: 14px; }
+  .app:not(.app-space-view) .space-view-toggle {
+    min-height: 34px; padding-inline: 10px; font-size: var(--fs-meta); background: #101a27;
+  }
+  .hud {
+    inset: 0; display: block; max-width: none;
+    padding: 0; border: 0; background: none; pointer-events: none;
+    color: var(--stage-text);
+  }
+  .hud-channel {
+    position: absolute; top: 14px; left: 10px; display: flex;
+    align-items: center; gap: var(--space-2); min-height: 34px;
+    color: #a8b7ca; font-weight: 500; font-size: var(--fs-meta);
+    background: rgb(5 7 11 / 80%); border-radius: var(--radius-sm);
+  }
+  .hud-channel strong { font-size: var(--fs-heading); font-weight: 600; color: var(--stage-text); }
+  .hud-legend, .hud-hint {
+    position: absolute; bottom: 10px; padding: 3px 5px; border-radius: var(--radius-badge);
+    color: #a8b7ca; font-size: var(--fs-meta); background: rgb(5 7 11 / 82%);
+  }
+  .hud-legend { left: 6px; gap: var(--space-3); }
+  .hud-hint { right: 6px; }
+  @container (max-width: 710px) {
+    .hud-hint, .hud-legend { bottom: 5px; padding-block: 0; line-height: 16px; }
+  }
+  @container (max-width: 560px) {
+    /* 左右栏都打开时为上下两行控件留出边界。收起侧栏后自动回到满高。 */
+    .app:not(.app-space-view) .globe-mount { height: calc(100% - 84px); }
+    .app:not(.app-space-view) .space-view-toggle, .hud-channel { top: 5px; }
+    .hud-channel { gap: 6px; }
+    .hud-hint { max-width: 166px; text-align: right; }
+    .hud-legend { max-width: 168px; row-gap: 3px; }
+  }
+
+  /* 固定高度的底栏保留独立的状态、观测操作和素材署名。 */
+  .observation-bar {
+    flex: none; display: grid; grid-template-columns: 1fr auto 1fr;
+    position: relative; z-index: 55; align-items: center; gap: 10px;
+    background: var(--solid-1); border-top: 1px solid var(--glass-border);
+    min-height: 46px; padding: 4px 16px;
+  }
+  .snapshot-status {
+    display: grid; justify-items: start; color: var(--muted);
+    font-size: var(--fs-label); line-height: 1.5; font-variant-numeric: tabular-nums;
+  }
+  .snapshot-status strong {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: var(--fs-meta); font-weight: 600; color: var(--text);
+  }
+  .snapshot-status i { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .snapshot-status[data-state="ready"] i { background: var(--success); }
+  .snapshot-status[data-state="busy"] i { background: var(--accent); }
+  .snapshot-status[data-state="error"] i { background: var(--danger); }
+  .observation-bar .earth-credits {
+    position: static; text-align: right; font-size: var(--fs-label);
+    line-height: 1.45; color: var(--muted); background: none;
+  }
+  .observation-tools, .view-tools { display: flex; align-items: center; gap: var(--space-1); }
+  .observation-tools { position: relative; }
+  .view-tools { padding: 0; }
+  .view-tools .btn, .observation-tools .near-only, .layer-panel summary {
+    display: inline-flex; flex: none; align-items: center; gap: 6px;
+    padding: 0 12px; min-height: 34px; border: 1px solid transparent;
+    color: var(--text); background: none; border-radius: var(--radius-sm);
+    font-size: var(--fs-control); font-weight: 500; white-space: nowrap;
+  }
+  .view-tools .btn:hover, .near-only:hover, .layer-panel summary:hover { background: var(--hover); }
+  .view-tools svg, .layer-panel summary svg { color: var(--accent); }
+  .near-only input { margin: 0; width: 14px; height: 14px; }
+  .near-only:has(:checked), .layer-panel[open] summary { background: var(--selected); color: var(--accent); }
+  .tool-count { font-size: var(--fs-label); color: var(--accent); font-variant-numeric: tabular-nums; }
+  .layer-panel {
+    max-height: none; overflow: visible; border: none; position: relative;
+  }
+  .layer-panel summary { list-style: none; }
+  .layer-panel summary::-webkit-details-marker { display: none; }
+  .layer-panel[open] summary svg:last-child { transform: rotate(180deg); }
+  .layer-panel .layers, .view-link {
+    position: absolute; bottom: calc(100% + 12px); left: 50%; transform: translateX(-50%);
+    width: 332px; max-height: min(440px, 100dvh - 120px); overflow: auto;
+    background: var(--solid-1); border: 1px solid var(--glass-border);
+    padding: 14px; border-radius: var(--radius); box-shadow: var(--shadow);
+  }
+  .layer-panel .layers { gap: 6px 14px; font-size: var(--fs-control); }
+  .layer-panel .toggle { padding: 6px; border-radius: var(--radius-sm); gap: var(--space-2); }
+  .layer-panel .toggle:hover { background: var(--hover); }
+  .layer-panel .toggle:has(select) { justify-content: space-between; border-top: 1px solid var(--glass-border); }
+  .layer-panel select { min-width: 110px; padding: 5px 8px; }
+  .layer-panel small { color: var(--secondary); font-size: var(--fs-meta); margin: 0 6px; }
+  .view-link { width: 440px; }
+  .view-link input { padding-inline: var(--space-2); border-radius: var(--radius-sm); }
+}
+@media (min-width: 961px) and (max-width: 1439px) {
+  .sidebar-foot > span { display: none; }
+  .sidebar-foot > button { width: 100%; }
+}
+@media (min-width: 961px) and (max-width: 1110px) {
+  .observation-bar { padding-inline: 10px; }
+  .view-tools .btn, .observation-tools .near-only, .layer-panel summary { padding-inline: 7px; }
+  .topbar .brand { gap: 10px; }
+  .topbar .brand-meta { padding-left: 10px; }
+}

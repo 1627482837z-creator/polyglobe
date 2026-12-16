@@ -22,7 +22,7 @@ button, input, select, textarea { font-family: inherit; }
 .detail-rank, .detail-meta, .detail-source, .filter-count, .hud {
   font-variant-numeric: tabular-nums;
 }
-.channel-list, .stream, .detail-list, .reader-body, .filter-row, .layer-panel {
+.channel-list, .stream, .detail-list, .reader-body, .filter-row, .hot-topics, .layer-panel {
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--muted) 58%, transparent) transparent;
 }
@@ -289,7 +289,40 @@ html[data-theme] .app [data-glass-host].rounded-panel {
 .lg-iss { background: #fb923c; }
 
 /* ---------- 右栏头条流 ---------- */
-.stream { flex: 1; overflow-y: auto; min-height: 0; padding: 6px; }
+/* 切换栏与筛选固定，只有当前列表可滚动。不能让热点内容参与头条列表的高度计算。 */
+.sidebar.right .sidebar-head { gap: var(--space-2); }
+.feed-tabs { display: flex; align-items: stretch; flex: 1; min-width: 0; gap: 10px; }
+.feed-tabs button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 0 2px; min-height: 30px; color: var(--secondary); position: relative;
+  font: inherit; font-size: var(--fs-title); white-space: nowrap;
+  background: none; border: none; cursor: pointer;
+}
+.feed-tabs button:hover, .feed-tabs button[aria-selected="true"] { color: var(--accent); }
+.feed-tabs button[aria-selected="true"]::after {
+  content: ""; position: absolute; inset-inline: 0; bottom: -11px;
+  height: 2px; background: currentColor;
+}
+.feed-count {
+  font-size: var(--fs-label); font-weight: 600; font-variant-numeric: tabular-nums;
+  padding: 1px 6px; line-height: 1.5; border-radius: var(--radius-badge); background: var(--solid-2);
+}
+.feed-tabs button[aria-selected="true"] .feed-count { background: var(--selected); }
+.feed-panel:not([hidden]) { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.feed-panel .filter-row {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;
+  flex: none; overflow: visible; border-bottom: 1px solid var(--glass-border);
+}
+.feed-panel .filter-row .chip {
+  min-width: 0; min-height: 28px; padding: 3px; border-radius: var(--radius-sm);
+}
+.stream, .hot-topics {
+  flex: 1; overflow-y: auto; overscroll-behavior: contain;
+  min-height: 0; padding: 6px; scrollbar-width: thin;
+}
+.stream-title, .stream-meta, .hot-item, .hot-item > span { overflow-wrap: anywhere; }
+.stream-item:focus-visible, .hot-item:focus-visible, .hot-channel-btn:focus-visible { outline-offset: -2px; }
+.feed-panel .empty .btn, .feed-panel .empty .chip { display: block; margin: var(--space-2) auto; }
 /* 频道行主按钮：语义化 button（P0-1），内层“查看头条”是第二个独立按钮，
    不嵌套。主按钮占满行宽，点它只选中不打开详情卡。 */
 .channel-row-main {
@@ -321,9 +354,10 @@ html[data-theme] .app [data-glass-host].rounded-panel {
 .empty { padding: var(--space-4); color: var(--muted); font-size: var(--fs-control); text-align: center; }
 
 /* ---------- 热点发现（右栏全球头条流下方） ---------- */
-.hot-topics { border-top: 1px solid var(--glass-border); padding: 10px 6px 6px; }
-.hot-head { display: flex; justify-content: space-between; align-items: baseline; padding: 0 6px 8px; font-weight: 700; font-size: var(--fs-title); }
-.hot-hint { font-weight: 400; font-size: var(--fs-label); color: var(--muted); }
+.hot-head {
+  flex: none; padding: 12px; font-size: var(--fs-meta); color: var(--secondary);
+  border-bottom: 1px solid var(--glass-border);
+}
 .hot-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-1); }
 .hot-item {
   display: flex; flex-wrap: wrap; gap: 2px 8px; width: 100%; text-align: left;
@@ -474,12 +508,10 @@ html[data-theme] .app [data-glass-host].rounded-panel {
 @media (max-width: 960px) {
   .main { padding: var(--space-2); gap: var(--space-2); }
   .topbar { margin: 8px 8px 0; flex-wrap: wrap; gap: var(--space-2); }
-  /* 顶栏折叠（P1-4）：品牌行独占一行，操作行横向滚动不折成多行；
-     统计信息不消失，改成 11px 单行，更新时间移到第二行可省则省 */
+  /* 窄屏保留频道与条数，操作行可横向滚动。 */
   .brand { flex: 1 1 100%; }
   .brand-title { font-size: var(--fs-body); }
   .brand-meta { display: block; font-size: var(--fs-label); }
-  .brand-asof { display: none; }
   .topbar-actions { flex-wrap: nowrap; overflow-x: auto; width: 100%; padding-bottom: 2px; scrollbar-width: none; }
   .topbar-actions::-webkit-scrollbar { display: none; }
   .iss-chip { font-size: var(--fs-label); padding: 5px 6px; gap: var(--space-1); }
@@ -620,7 +652,22 @@ html[data-theme] .app [data-glass-host].rounded-panel {
 }
 .filter-row .chip { padding: 3px 9px; font-size: var(--fs-meta); flex: 0 0 auto; }
 .filter-count, .filter-note { font-size: var(--fs-meta); color: var(--muted); white-space: nowrap; flex: 0 0 auto; }
-.sidebar .filter-row { padding: 6px 10px 2px; }
+.sidebar .feed-panel .filter-row { padding: 10px var(--space-3); }
+@media (max-width: 960px) {
+  .feed-tabs button { min-height: 36px; }
+  .feed-panel .filter-row .chip { min-height: 32px; }
+  .hot-channel-btn { min-height: 32px; }
+}
+@media (max-width: 359px) {
+  .sidebar.right .sidebar-head { padding-inline: var(--space-2); }
+  .feed-tabs { gap: 6px; }
+  .feed-tabs button { font-size: var(--fs-control); gap: 3px; }
+  .feed-count { padding-inline: 3px; }
+}
+@media (max-height: 480px) {
+  .sidebar .feed-panel .filter-row { gap: var(--space-1); padding: var(--space-1) var(--space-2); }
+  .feed-panel .filter-row .chip { min-height: 26px; }
+}
 @media (max-width: 640px) {
   .detail-head { padding: var(--space-3) var(--space-3) var(--space-2); }
   .topbar { padding: 8px 10px; }
@@ -646,6 +693,9 @@ html[data-theme] .app [data-glass-host].rounded-panel {
   .detail-card .detail-foot { padding-block: 5px; }
   .detail-card .detail-close-btn { padding-block: 7px; }
 }
+.observation-tools, .hud-channel { display: contents; }
+.view-link { display: flex; padding: var(--space-2); gap: var(--space-1); }
+.view-link input { min-width: 0; flex: 1; color: var(--text); background: var(--solid-1); border: 1px solid var(--glass-border); }
 .view-tools,.near-only { display:flex; padding:6px 12px; gap: var(--space-2); font-size: var(--fs-meta) }
 .layer-panel { flex:none; max-height:33%; overflow:auto; border-bottom:1px solid var(--glass-border) }
 .layer-panel summary,.topic-list summary { padding:7px 12px; cursor:pointer; color:var(--accent); font-size: var(--fs-control) }

@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   fetchArticle,
   fetchGlobeData,
@@ -38,6 +38,8 @@ import {
   type TimeFilter,
 } from "./newsFilter";
 import { UiIcon } from "./components/UiIcon";
+import { FeedTabs, type Feed } from "./components/FeedTabs";
+import { LayerPanel, SnapshotStatus, useDesktopLayout } from "./components/ObservationBar";
 import { GlassCard } from "./components/liquid-glass/index";
 
 // R-15：Three.js 打包 839kB 单包，首屏必须全量下载。Globe 动态加载，
@@ -320,6 +322,9 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [mobileLeftOpen, setMobileLeftOpen] = useState(false);
   const [mobileRightOpen, setMobileRightOpen] = useState(false);
+  const desktop = useDesktopLayout();
+  const [feed, setFeed] = useState<Feed>("headlines");
+  const showRightPanel = !prefs.rightCollapsed || mobileRightOpen;
   // Transient viewing mode: news filters, drawers, theme and saved layer
   // preferences are not written when entering or leaving.
   const [spaceView, setSpaceView] = useState(false);
@@ -346,6 +351,7 @@ export default function App() {
   }, [detailId]);
   const leftListRef = useRef<HTMLDivElement>(null);
   const rightStreamRef = useRef<HTMLDivElement>(null);
+  const hotListRef = useRef<HTMLDivElement>(null);
   // 弹窗焦点陷阱的容器（P0-1）：GlassCard 不转发 ref，挂在外层包裹 div 上
   const detailWrapRef = useRef<HTMLDivElement>(null);
   const readerWrapRef = useRef<HTMLDivElement>(null);
@@ -430,31 +436,33 @@ export default function App() {
   });
   const hotTopics: HotTopic[] = hotQuery.data ?? [];
 
-  // ---------- 滚动位置记忆 ----------
-  useEffect(() => {
+  // 两个页签分别恢复位置。写入时只更新滚动的那一栏，隐藏页签的 scrollTop 可能为零。
+  const scroll = useRef({ left: 0, right: 0, topics: 0 });
+  useLayoutEffect(() => {
+    const positions = scroll.current;
     try {
-      const saved = JSON.parse(localStorage.getItem(LS_SCROLL) ?? "{}") as {
-        left?: number;
-        right?: number;
-      };
-      if (leftListRef.current && saved.left) leftListRef.current.scrollTop = saved.left;
-      if (rightStreamRef.current && saved.right) rightStreamRef.current.scrollTop = saved.right;
-    } catch {
-      /* ignore */
-    }
-  }, [data?.version]);
+      const saved = JSON.parse(localStorage.getItem(LS_SCROLL) ?? "{}");
+      for (const key of Object.keys(positions) as (keyof typeof positions)[]) {
+        if (Number.isFinite(saved?.[key])) positions[key] = saved[key];
+      }
+    } catch { /* 旧偏好损坏时从顶部开始 */ }
+  }, []);
+  useLayoutEffect(() => {
+    if (spaceView) return;
+    if (leftListRef.current) leftListRef.current.scrollTop = scroll.current.left;
+    if (rightStreamRef.current && feed === "headlines") rightStreamRef.current.scrollTop = scroll.current.right;
+    if (hotListRef.current && feed === "topics") hotListRef.current.scrollTop = scroll.current.topics;
+  }, [data?.version, hotQuery.data, feed, showRightPanel, prefs.leftCollapsed, mobileLeftOpen, spaceView]);
 
-  const saveScroll = useCallback(() => {
-    localStorage.setItem(
-      LS_SCROLL,
-      JSON.stringify({
-        left: leftListRef.current?.scrollTop ?? 0,
-        right: rightStreamRef.current?.scrollTop ?? 0,
-        selectedId: prefs.selectedId,
-        detailOpen: detailId !== null,
-      }),
-    );
-  }, [prefs.selectedId, detailId]);
+  const saveScroll = (key: keyof typeof scroll.current, element: HTMLDivElement) => {
+    if (!element.clientHeight) return;
+    scroll.current[key] = element.scrollTop;
+    try {
+      localStorage.setItem(LS_SCROLL, JSON.stringify({
+        ...scroll.current, selectedId: prefs.selectedId, detailOpen: detailId !== null,
+      }));
+    } catch { /* 浏览器禁用存储时仍可在本次会话切换 */ }
+  };
 
   // ---------- 选择国家：只选中 + 转过去，不开详情卡 ----------
   // 2026-12-11 播报功能已删除：不再有 9 秒自动轮换，选台只改 selectedId，
@@ -1188,6 +1196,11 @@ export default function App() {
     localStorage.removeItem(LS_PREFS);
     localStorage.removeItem(LS_SEARCH_HISTORY);
     localStorage.removeItem(LS_SCROLL);
+    scroll.current = { left: 0, right: 0, topics: 0 };
+    if (leftListRef.current) leftListRef.current.scrollTop = 0;
+    if (rightStreamRef.current) rightStreamRef.current.scrollTop = 0;
+    if (hotListRef.current) hotListRef.current.scrollTop = 0;
+    setFeed("headlines");
     setPrefs(DEFAULT_PREFS);
     setSearchHistory([]);
     showToast("已清除记忆并恢复默认设置（主题保留）", "success");
@@ -1295,6 +1308,73 @@ export default function App() {
       ).length
     : 0;
 
+  // 复用同一组控件，改变窗口宽度时只移动工具，不卸载地球。
+  const observationTools = (
+    <div className="observation-tools" role="group" aria-label="地球观测工具">
+      <div className="view-tools">
+        <button type="button" className="btn small" onClick={() => controls.current?.reset()}>
+          {desktop && <UiIcon name="north" />}正北复位
+        </button>
+        <button type="button" className="btn small" onClick={copyView}>
+          {desktop && <UiIcon name="link" />}复制视图链接
+        </button>
+      </div>
+      {linkFallback && (
+        <div className="view-link">
+          <input readOnly aria-label="视图链接" value={linkFallback} onFocus={e => e.target.select()} />
+          <button type="button" className="icon-btn" aria-label="关闭视图链接" onClick={() => setLinkFallback("")}>
+            <UiIcon name="close" />
+          </button>
+        </div>
+      )}
+      <LayerPanel desktop={desktop} count={Object.values(prefs.layers).filter(Boolean).length - Number(prefs.layers.autoRotate)}>
+        {([
+          ["markers","国家标记"],["labels","国家标签"],["arcs","聚焦弧线"],
+          ["daylight","昼夜光照"],["particles","热度粒子"],["iss","ISS 标记"],
+          ["rates","翻译成功率"],["autoRotate","自动旋转"],
+        ] as [keyof GlobeLayers,string][]
+        ).map(([key, label]) => (
+          <label key={key} className="toggle">
+            <input
+              type="checkbox"
+              checked={prefs.layers[key]}
+              onChange={(e) => updateLayers({ [key]: e.target.checked, ...(key==="rates" && e.target.checked ? {markers:true} : {}) })}
+            />
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/>{!prefs.layers[key] && <path d="M3 3L21 21"/>}</svg>{label}
+          </label>
+        ))}
+        <label className="toggle">
+          <span>转速</span>
+          <select
+            value={prefs.rotationSpeed}
+            onChange={(e) => updatePrefs({ rotationSpeed: Number(e.target.value) })}
+          >
+            <option value={0.5}>0.5×</option>
+            <option value={1}>1×</option>
+            <option value={2}>2×</option>
+          </select>
+        </label>
+          <label className="toggle">头条窗口
+            <select value={newsFilter.time} onChange={e=>updatePrefs({filter:{...newsFilter,time:e.target.value as TimeFilter}})}>
+              {Object.entries({all:"全部","1h":"1 小时","6h":"6 小时","24h":"24 小时","date-only":"仅日期",uncertain:"时间不确定"}).map(([key,name])=><option key={key} value={key}>{name}</option>)}
+            </select>
+          </label>
+          {prefs.layers.daylight && <small>夜灯来自 NASA 2016 年卫星合成图，云层为历史影像，均非实时。</small>}
+          {prefs.layers.particles && <small>粒子密度示意窗口内头条量，扩散方向无实际含义。减少动态效果时暂停。</small>}
+      </LayerPanel>
+      <label className="near-only toggle">
+        <input type="checkbox" checked={nearOnly} onChange={e => setNearOnly(e.target.checked)} />
+        只看当前半球
+      </label>
+    </div>
+  );
+
+  const credits = (
+    <div className="earth-credits">
+      Natural Earth · NASA Earth Observatory {renderedLayers.daylight && " · 2016 夜灯"}
+    </div>
+  );
+
   return (
     <div className={spaceView ? "app app-space-view" : "app"}>
       {/* ---------- 顶栏（液态玻璃） ---------- */}
@@ -1323,9 +1403,7 @@ export default function App() {
             ) : (
               "加载中…"
             )}
-            {data?.asOf ? <span className="brand-asof">{` · 更新于 ${fmtTime(data.asOf)}`}</span> : ""}
-            {/* R-12：服务端正在刷新时顶栏明示，不让用户以为数据卡住了 */}
-            {data?.refreshing ? <span className="brand-asof"> · 刷新中…</span> : ""}
+            {!desktop && data?.refreshing && <span> · 刷新中…</span>}
           </span>
         </div>
         <div className="topbar-actions">
@@ -1425,7 +1503,7 @@ export default function App() {
         {/* ---------- 左栏：图层 + 频道（液态玻璃） ---------- */}
         <GlassCard {...panelGlass} className={`sidebar left rounded-panel ${prefs.leftCollapsed && !mobileLeftOpen ? "collapsed" : ""} ${mobileLeftOpen ? "mobile-open" : ""}`} role="complementary" aria-label="频道与图层">
           <div className="sidebar-head">
-            <span>频道与图层</span>
+            <span>{desktop ? "国家频道" : "频道与图层"}</span>
             <button
               className="icon-btn"
               onClick={() =>
@@ -1470,56 +1548,13 @@ export default function App() {
                   </button>
                 </div>
               )}
-              <div className="view-tools">
-                <button className="btn small" onClick={()=>controls.current?.reset()}>正北复位</button>
-                <button className="btn small" onClick={copyView}>复制视图链接</button>
-              </div>
-              {linkFallback && <input readOnly aria-label="视图链接" value={linkFallback} onFocus={e=>e.target.select()}/>}
-              <details className="layer-panel">
-                <summary>地球图层 · {Object.values(prefs.layers).filter(Boolean).length-Number(prefs.layers.autoRotate)} 项开启</summary>
-                <div className="layers">
-                {([
-                  ["markers","国家标记"],["labels","国家标签"],["arcs","聚焦弧线"],
-                  ["daylight","昼夜光照"],["particles","热度粒子"],["iss","ISS 标记"],
-                  ["rates","翻译成功率"],["autoRotate","自动旋转"],
-                ] as [keyof GlobeLayers,string][]
-                ).map(([key, label]) => (
-                  <label key={key} className="toggle">
-                    <input
-                      type="checkbox"
-                      checked={prefs.layers[key]}
-                      onChange={(e) => updateLayers({ [key]: e.target.checked, ...(key==="rates" && e.target.checked ? {markers:true} : {}) })}
-                    />
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/>{!prefs.layers[key] && <path d="M3 3L21 21"/>}</svg>{label}
-                  </label>
-                ))}
-                <label className="toggle">
-                  <span>转速</span>
-                  <select
-                    value={prefs.rotationSpeed}
-                    onChange={(e) => updatePrefs({ rotationSpeed: Number(e.target.value) })}
-                  >
-                    <option value={0.5}>0.5×</option>
-                    <option value={1}>1×</option>
-                    <option value={2}>2×</option>
-                  </select>
-                </label>
-                  <label className="toggle">头条窗口
-                    <select value={newsFilter.time} onChange={e=>updatePrefs({filter:{...newsFilter,time:e.target.value as TimeFilter}})}>
-                      {Object.entries({all:"全部","1h":"1 小时","6h":"6 小时","24h":"24 小时","date-only":"仅日期",uncertain:"时间不确定"}).map(([key,name])=><option key={key} value={key}>{name}</option>)}
-                    </select>
-                  </label>
-                  {prefs.layers.daylight && <small>夜灯来自 NASA 2016 年卫星合成图，云层为历史影像，均非实时。</small>}
-                  {prefs.layers.particles && <small>粒子密度示意窗口内头条量，扩散方向无实际含义。减少动态效果时暂停。</small>}
-                </div>
-              </details>
+              {!desktop && observationTools}
               {prefs.layers.rates && <div className="rate-key">
                 <div>翻译成功率 · 本次会话 / 当前窗口</div>
                 <div>成功标题 ÷ 有结果的标题 {hoveredCountry && hoveredCountry.band<3 && ` · ${hoveredCountry.name} ${hoveredCountry.ok}/${hoveredCountry.total}`}</div>
                 {bands.map(([label,color],i)=><span key={label} className={hoveredCountry?.band===i?"active":""}><i style={{background:color}}/>{label}</span>)}
               </div>}
-              <label className="near-only toggle"><input type="checkbox" checked={nearOnly} onChange={e=>setNearOnly(e.target.checked)}/>只看当前半球</label>
-              <div className="channel-list" ref={leftListRef} onScroll={saveScroll}>
+              <div className="channel-list" ref={leftListRef} onScroll={e => saveScroll("left", e.currentTarget)}>
                 {events.length>0 && <details className="topic-list" onToggle={()=>setTopicIds(undefined)}>
                   <summary>同题报道 · {events.length}</summary>
                   {events.map(([id,g])=>{
@@ -1642,9 +1677,11 @@ export default function App() {
           <div className="hud">
             {selectedChannel ? (
               <>
-                <strong key={selectedChannel.id} className="pg-swap">{selectedChannel.name}</strong>
-                <span key={`n-${selectedChannel.id}`} className="pg-swap"> · <CountUp value={selectedChannel.items.length} /> 条头条</span>
-                {effectiveHasNew(selectedChannel) && <span className="badge-new">NEW</span>}
+                <span className="hud-channel">
+                  <strong key={selectedChannel.id} className="pg-swap">{selectedChannel.name}</strong>
+                  <span key={`n-${selectedChannel.id}`} className="pg-swap"><CountUp value={selectedChannel.items.length} /> 条头条</span>
+                  {effectiveHasNew(selectedChannel) && <span className="badge-new">NEW</span>}
+                </span>
                   {!prefs.layers.rates && <span className="hud-legend" aria-label="地球标记图例">
                   <span className="lg-item"><i className="lg-dot lg-sel" />选中</span>
                   <span className="lg-item"><i className="lg-dot lg-new" />有新头条</span>
@@ -1662,7 +1699,10 @@ export default function App() {
         {/* ---------- 右栏：全球头条流（液态玻璃） ---------- */}
         <GlassCard {...panelGlass} className={`sidebar right rounded-panel ${prefs.rightCollapsed && !mobileRightOpen ? "collapsed" : ""} ${mobileRightOpen ? "mobile-open" : ""}`} role="complementary" aria-label="全球头条流">
           <div className="sidebar-head">
-            <span>全球头条流</span>
+            {showRightPanel && (
+              <FeedTabs current={feed} onSelect={setFeed} visibleCount={globalItems.length}
+                totalCount={globalChannel?.items.length ?? 0} topicCount={hotQuery.data?.length} />
+            )}
             <button
               className="icon-btn"
               onClick={() =>
@@ -1675,103 +1715,103 @@ export default function App() {
               <UiIcon name={prefs.rightCollapsed && !mobileRightOpen ? "left" : "right"} />
             </button>
           </div>
-          {(!prefs.rightCollapsed || mobileRightOpen) && (
-            <div className="filter-row" role="group" aria-label="全球流时间筛选">
-              {([["all", "全部"], ["1h", "近1小时"], ["6h", "近6小时"], ["24h", "近24小时"], ["date-only", "仅有日期"], ["uncertain", "时间不确定"]] as [TimeFilter, string][]).map(([v, label]) => (
-                <button key={v} type="button" className={`chip ${newsFilter.time === v ? "active" : ""}`}
-                  aria-pressed={newsFilter.time === v} onClick={() => updateFilter({ time: v })}>{label}</button>
-              ))}
-              <span className="filter-count">{globalItems.length}/{globalChannel?.items.length ?? 0}</span>
-            </div>
-          )}
-          {(!prefs.rightCollapsed || mobileRightOpen) && (
-            <div className="stream" ref={rightStreamRef} onScroll={saveScroll}>
-              {globalItems.map((it, idx) => (
-                <button
-                  key={it.url}
-                  type="button"
-                  className="stream-item pg-reveal"
-                  style={{ "--i": Math.min(idx, 10) } as CSSProperties}
-                  onClick={() => openGlobalItem(it)}
-                  aria-label={`${showTitle(it)}，${it.source}`}
-                >
-                  <span className="stream-rank">{it.rank}</span>
-                  {/* NEW 只给全球新闻：右侧全球头条流逐条标“新”，其他频道没有这个位置 */}
-                  {globalChannel?.newUrls.some(
-                    (u) => u === normalizeUrl(it.url),
-                  ) && <span className="badge-item-new">新</span>}
-                  <span className="stream-body">
-                    <span className="stream-title">{renderTitle(it)}</span>
-                    <span className="stream-meta">
-                      {it.source} · {fmtItemTime(it)}{" "}
-                      <ReaderStateBadge item={it} /> <EventBadge item={it} />
-                    </span>
-                  </span>
-                </button>
-              ))}
-              {!globalChannel && <div className="empty">暂无数据</div>}
-              {globalChannel && globalItems.length === 0 && (
-                <div className="empty">当前时间筛选下无条目
-                  <button type="button" className="chip" onClick={() => updateFilter({ time: "all" })}>清除时间筛选</button>
-                </div>
-              )}
-            </div>
-          )}
-          {/* ---------- 热点发现：放右侧栏全球头条流下方 ----------
-              选这里的理由：和全球头条同一主题区，不新开一页、不占地球
-              舞台；右侧栏本来就是“看什么热”的位置，
-              左侧频道列表是按国家找新闻，放热点会打乱找国家的流程。 */}
-          {!prefs.rightCollapsed && (
-            <div className="hot-topics">
-              <div className="hot-head">
-                <span>热点发现</span>
-                <span className="hot-hint">最近 3 小时 vs 前 21 小时</span>
+          {showRightPanel && (
+            <section className="feed-panel" role="tabpanel" id="headlines-panel"
+              aria-labelledby="headlines-tab" hidden={feed !== "headlines"}>
+              <div className="filter-row" role="group" aria-label="全球流时间筛选">
+                {([["all", "全部"], ["1h", "近1小时"], ["6h", "近6小时"], ["24h", "近24小时"], ["date-only", "仅有日期"], ["uncertain", "时间不确定"]] as [TimeFilter, string][]).map(([v, label]) => (
+                  <button key={v} type="button" className={`chip ${newsFilter.time === v ? "active" : ""}`}
+                    aria-pressed={newsFilter.time === v} onClick={() => updateFilter({ time: v })}>{label}</button>
+                ))}
               </div>
-              {hotQuery.isLoading ? (
-                <div className="empty">正在计算热点…</div>
-              ) : hotTopics.length === 0 ? (
-                <div className="empty">暂无突发热点，数据积累中</div>
-              ) : (
-                <ol className="hot-list">
-                  {hotTopics.map((t, idx) => (
-                    <li
-                      key={t.keyword}
-                      className="pg-reveal"
-                      style={{ "--i": Math.min(idx, 10) } as CSSProperties}
-                    >
-                      <button
-                        type="button"
-                        className="hot-item"
-                        onClick={() => openHotTopic(t)}
-                        aria-label={`${showHotText(t.representativeTitle, hotTitleKey(t))}，${t.reason}`}
+              <div className="stream" ref={rightStreamRef} onScroll={e => saveScroll("right", e.currentTarget)}>
+                {globalItems.map((it, idx) => (
+                  <button
+                    key={it.url}
+                    type="button"
+                    className="stream-item pg-reveal"
+                    style={{ "--i": Math.min(idx, 10) } as CSSProperties}
+                    onClick={() => openGlobalItem(it)}
+                    aria-label={`${showTitle(it)}，${it.source}`}
+                  >
+                    <span className="stream-rank">{it.rank}</span>
+                    {/* NEW 只给全球新闻：右侧全球头条流逐条标“新”，其他频道没有这个位置 */}
+                    {globalChannel?.newUrls.some(
+                      (u) => u === normalizeUrl(it.url),
+                    ) && <span className="badge-item-new">新</span>}
+                    <span className="stream-body">
+                      <span className="stream-title">{renderTitle(it)}</span>
+                      <span className="stream-meta">
+                        {it.source} · {fmtItemTime(it)}{" "}
+                        <ReaderStateBadge item={it} /> <EventBadge item={it} />
+                      </span>
+                    </span>
+                  </button>
+                ))}
+                {!globalChannel && <div className="empty">暂无数据</div>}
+                {globalChannel && globalItems.length === 0 && (
+                  <div className="empty">当前时间筛选下无条目
+                    <button type="button" className="chip" onClick={() => updateFilter({ time: "all" })}>清除时间筛选</button>
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+          {showRightPanel && (
+            <section className="feed-panel" role="tabpanel" id="topics-panel"
+              aria-labelledby="topics-tab" hidden={feed !== "topics"}>
+              <div className="hot-head">最近 3 小时与此前 21 小时对比</div>
+              <div className="hot-topics" ref={hotListRef} onScroll={e => saveScroll("topics", e.currentTarget)}>
+                {hotQuery.isError && <div className="empty" role="status">
+                  {hotTopics.length ? "热点更新失败，保留上次结果" : "热点暂时无法加载"}
+                  <button type="button" className="btn small" onClick={() => void hotQuery.refetch()}>重试</button>
+                </div>}
+                {hotQuery.isError && !hotTopics.length ? null : hotQuery.isLoading ? (
+                  <div className="empty">正在计算热点…</div>
+                ) : hotTopics.length === 0 ? (
+                  <div className="empty">暂无突发热点，数据积累中</div>
+                ) : (
+                  <ol className="hot-list">
+                    {hotTopics.map((t, idx) => (
+                      <li
+                        key={t.keyword}
+                        className="pg-reveal"
+                        style={{ "--i": Math.min(idx, 10) } as CSSProperties}
                       >
-                        <span className="hot-keyword">{renderHotText(t.keyword, hotKwKey(t))}</span>
-                        <span className="hot-score">升温 ×{t.score.toFixed(1)} 倍</span>
-                        <span className="hot-title">{renderHotText(t.representativeTitle, hotTitleKey(t))}</span>
-                        <span className="hot-reason">{t.reason}</span>
-                        <span className="hot-meta">
-                          {(t.channelNames ?? []).join("、") || `${t.channelCount} 个频道`}
-                          {t.sourceCount ? ` · ${t.sourceCount} 家媒体` : ""}
-                          {` · 近 3 小时 ${t.recentCount} 次 · 基线 ${t.baselineCount} 次 · 浏览 ${t.viewCount} 次`}
-                          {t.representative && !t.representative.direct
-                            ? " · 代表文章真实地址未解析，点击打开所属频道"
-                            : !t.representative
-                              ? " · 代表文章已不在当前列表，点击打开所属频道"
-                              : " · 点击直达代表文章"}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="hot-channel-btn"
-                        onClick={() => void openDetail(t.channelId)}
-                      >
-                        查看该频道
-                      </button>
-                    </li>
-                  ))}
-                </ol>
-              )}
-            </div>
+                        <button
+                          type="button"
+                          className="hot-item"
+                          onClick={() => openHotTopic(t)}
+                          aria-label={`${showHotText(t.representativeTitle, hotTitleKey(t))}，${t.reason}`}
+                        >
+                          <span className="hot-keyword">{renderHotText(t.keyword, hotKwKey(t))}</span>
+                          <span className="hot-score">升温 ×{t.score.toFixed(1)} 倍</span>
+                          <span className="hot-title">{renderHotText(t.representativeTitle, hotTitleKey(t))}</span>
+                          <span className="hot-reason">{t.reason}</span>
+                          <span className="hot-meta">
+                            {(t.channelNames ?? []).join("、") || `${t.channelCount} 个频道`}
+                            {t.sourceCount ? ` · ${t.sourceCount} 家媒体` : ""}
+                            {` · 近 3 小时 ${t.recentCount} 次 · 基线 ${t.baselineCount} 次 · 浏览 ${t.viewCount} 次`}
+                            {t.representative && !t.representative.direct
+                              ? " · 代表文章真实地址未解析，点击打开所属频道"
+                              : !t.representative
+                                ? " · 代表文章已不在当前列表，点击打开所属频道"
+                                : " · 点击直达代表文章"}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="hot-channel-btn"
+                          onClick={() => void openDetail(t.channelId)}
+                        >
+                          查看该频道
+                        </button>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </div>
+            </section>
           )}
         </GlassCard>
       </div>
@@ -2160,9 +2200,16 @@ export default function App() {
         </div>
       )}
 
-      <div className="earth-credits">
-        Natural Earth · NASA Earth Observatory {renderedLayers.daylight && " · 2016 夜灯"}
-      </div>
+      {desktop && !spaceView ? (
+        <footer className="observation-bar">
+          <SnapshotStatus pending={globeQuery.isLoading || !!data?.pending}
+            available={!!data?.hasData && totalItems > 0}
+            refreshing={globeQuery.isFetching || refreshing || !!data?.refreshing}
+            failed={globeQuery.isError} updatedAt={fmtTime(data?.asOf)} />
+          {observationTools}
+          {credits}
+        </footer>
+      ) : credits}
       {toast && (
         <div
           key={toastId}
