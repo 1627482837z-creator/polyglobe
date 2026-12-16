@@ -22,7 +22,7 @@ button, input, select, textarea { font-family: inherit; }
 .detail-rank, .detail-meta, .detail-source, .filter-count, .hud {
   font-variant-numeric: tabular-nums;
 }
-.channel-list, .stream, .detail-list, .reader-body, .filter-row, .hot-topics, .layer-panel {
+.channel-list, .stream, .detail-list, .reader-scroll, .filter-row, .hot-topics, .layer-panel {
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--muted) 58%, transparent) transparent;
 }
@@ -459,16 +459,41 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
 /* ---------- 站内阅读弹窗 ---------- */
 .modal-backdrop-top { z-index: 90; }
 .reader-card {
-  width: min(720px, 100%); max-height: min(86vh, 86dvh);
+  width: min(752px, 100%); max-height: min(90vh, 90dvh);
   border-radius: var(--radius); display: flex; flex-direction: column; overflow: hidden;
   background: var(--solid-1); color: var(--text);
 }
 /* 正文使用实底，玻璃失效时仍保留卡片原有的独立衬底。 */
+.reader-toolbar {
+  display: flex; align-items: center; gap: 10px; flex: none;
+  padding: 9px 18px; background: var(--solid-1); border-bottom: 1px solid var(--glass-border);
+}
+.reader-channel { color: var(--secondary); font-size: var(--fs-control); font-weight: 600; overflow-wrap: anywhere; }
+.reader-toolbar > [role=status], .reader-toolbar button { flex: none; }
+.reader-toolbar .reader-size { margin-left: auto; min-height: 34px; }
+.reader-size[aria-pressed=true] { color: var(--on-accent); background: var(--accent); }
+.reader-scroll {
+  min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  background: var(--solid-1); overflow-wrap: anywhere; padding: 0 36px;
+  outline-offset: -3px;
+}
+.reader-heading { padding: 24px 0 15px; border-bottom: 1px solid var(--glass-border); }
+.reader-title { font-size: clamp(20px, 2vw, 26px); line-height: 1.4; margin: 0; text-wrap: pretty; }
+.reader-heading .title-orig { display: block; line-height: 1.55; color: var(--secondary); font-weight: 400; }
+.reader-byline, .reader-times {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px 14px; margin-top: 12px;
+  color: var(--secondary); font-size: var(--fs-meta); line-height: 1.6;
+}
+.reader-byline bdi { color: var(--text); font-size: var(--fs-control); font-weight: 650; }
+.reader-byline button { margin-left: auto; }
+.reader-times { margin-top: 5px; color: var(--muted); }
+.reader-times:empty { display: none; }
 .reader-body {
-  padding: 14px 20px 18px; overflow-y: auto;
+  padding: 20px 0 24px;
   font-size: var(--fs-body); line-height: var(--leading-body); background: var(--solid-1);
 }
-.reader-body p { margin: 0 0 14px; overflow-wrap: anywhere; }
+.reader-body[data-large=true] { font-size: 20px; }
+.reader-body p { margin: 0 0 1.1em; overflow-wrap: anywhere; }
 .reader-feed-note {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
   margin-bottom: var(--space-4); padding: 10px 12px; background: var(--solid-2);
@@ -487,9 +512,10 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
 .reader-list { margin: 0 0 14px; padding-left: 22px; }
 .reader-quote { margin: 0 0 14px; padding-left: var(--space-3); border-left: 3px solid var(--glass-border); color: var(--muted); }
 /* 阅读弹窗正文翻译条（2026-12-10 翻译收窄新增）：只翻当前这一篇，点开默认原文 */
-.reader-translate-bar { display: flex; align-items: center; gap: 10px; padding: 10px 20px 0; background: var(--solid-1); }
+.reader-translate-bar { display: flex; align-items: center; gap: 10px; padding-top: 14px; background: var(--solid-1); }
+.reader-translate-bar button { flex: none; }
 .reader-translate-hint { font-size: var(--fs-meta); color: var(--muted); }
-.reader-img { width: 100%; max-height: 320px; object-fit: cover; border-radius: var(--radius-sm); margin-bottom: 14px; }
+.reader-img { display: block; width: 100%; max-height: min(380px, 45vh); object-fit: contain; border-radius: var(--radius-sm); margin-bottom: 18px; }
 .detail-sort { display: flex; gap: 6px; margin-top: var(--space-2); }
 .detail-sort .chip { padding: 3px 9px; font-size: var(--fs-meta); }
 /* 沿用 readerState 的文字和分类，颜色只作辅助。 */
@@ -506,8 +532,10 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
 .badge-summary, .badge-readable, .badge-failed { border-color: color-mix(in srgb, currentColor 25%, transparent); }
 .reader-foot { font-size: var(--fs-meta); color: var(--muted); border-top: 1px solid var(--glass-border); padding-top: 10px; }
 .reader-foot a { color: var(--accent); }
+.reader-error > strong { display: block; color: var(--danger); margin-bottom: 6px; }
 .reader-error p { margin: 0 0 10px; }
-.reader-actions { display: flex; gap: 10px; margin-top: var(--space-3); }
+.reader-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: var(--space-3); }
+.reader-actions .btn, .reader-translate-bar .btn { min-height: 36px; }
 .reader-actions .btn { text-decoration: none; }
 .local-reading, .reader-related { margin-top: var(--space-4); }
 .reader-error summary { cursor: pointer; color: var(--accent); }
@@ -588,6 +616,12 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
     width: 100%; max-height: 80vh; max-height: 80dvh;
     border-radius: var(--radius) var(--radius) 0 0;
   }
+  .reader-toolbar { gap: 6px; padding: 8px 12px; }
+  .reader-scroll { padding: 0 16px; }
+  .reader-heading { padding: 16px 0 12px; }
+  .reader-body { padding-top: 16px; }
+  .reader-byline, .reader-times { gap: 4px 10px; }
+  .reader-byline button { margin-left: 0; min-height: 36px; }
   /* 触摸目标不小于 36px；输入框 16px 防止 iOS 聚焦时自动放大 */
   .icon-btn { width: 36px; height: 36px; }
   .search-box input { font-size: var(--fs-body); }

@@ -607,6 +607,7 @@ export default function App() {
   // readerTranslated 里，用 readerShowTranslated 在原文/译文之间切换，
   // 切换不调接口；换文章时全部重置。
   const [readerTranslated, setReaderTranslated] = useState<string[] | null>(null);
+  const [largeText, setLargeText] = useState(false);
   const [readerShowTranslated, setReaderShowTranslated] = useState(false);
   const [readerTranslating, setReaderTranslating] = useState(false);
   // 正文翻译失败时存服务端返回的真实 warning（质量校验/额度/服务不可用
@@ -2037,9 +2038,32 @@ export default function App() {
             aria-label="站内阅读"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="detail-head">
-              <div>
-                <h2 className="reader-title">
+            <div className="reader-toolbar">
+              <span className="reader-channel">
+                {renderReader.channelId ? (channels.find(c => c.id === renderReader.channelId)?.name ?? renderReader.channelId) + "频道" : "站内阅读"}
+              </span>
+              <span role="status">
+                {renderReader.status === "ready" && renderReader.article ? (
+                    renderReader.article.summaryOnly ? (
+                      <span className="badge-summary">{renderReader.article.summaryKind === "rss-body" ? "RSS 正文" : "仅摘要"}</span>
+                    ) : (
+                      <span className="badge-readable">已验证全文</span>
+                    )
+                  ) : renderReader.status === "error" ? (
+                    <span className="badge-failed">已验证失败</span>
+                  ) : (
+                    <span className="badge-pending">正在核实</span>
+                  )}
+              </span>
+              <button type="button" className="btn small reader-size" aria-pressed={largeText}
+                aria-label="大字阅读" title="大字阅读" onClick={() => setLargeText(v => !v)}>大字</button>
+              <button className="icon-btn" onClick={closeReader} aria-label="关闭阅读">
+                <UiIcon name="close" />
+              </button>
+            </div>
+            <div className="reader-scroll" key={renderReader.item.url} tabIndex={0} role="region" aria-label="文章内容">
+              <header className="reader-heading">
+                <h2 className="reader-title" dir="auto">
                   {renderReader.status === "ready" && renderReader.article ? (
                     targetLang === "orig" ? (
                       renderReader.article.title
@@ -2050,7 +2074,7 @@ export default function App() {
                         <span className="title-main">
                           {(translations[renderReader.item.url] as { text: string }).text}
                         </span>
-                        <span className="title-orig">{renderReader.article.title}</span>
+                        <span className="title-orig" dir="auto">{renderReader.article.title}</span>
                       </>
                     ) : translations[renderReader.item.url]?.status === "failed" ? (
                       <>
@@ -2069,159 +2093,148 @@ export default function App() {
                     renderTitle(renderReader.item)
                   )}
                 </h2>
-                <div className="detail-meta">
-                  {renderReader.item.source} · {fmtItemTime(renderReader.item)}{" "}
-                  {renderReader.status === "ready" && renderReader.article ? (
-                    renderReader.article.summaryOnly ? (
-                      <span className="badge-summary">{renderReader.article.summaryKind === "rss-body" ? "RSS 正文" : "仅摘要"}</span>
-                    ) : (
-                      <span className="badge-readable">已验证全文</span>
-                    )
-                  ) : renderReader.status === "error" ? (
-                    <span className="badge-failed">已验证失败</span>
-                  ) : (
-                    <span className="badge-pending">正在核实</span>
-                  )}
-                  {renderReader.article?.publishedAt
-                    ? ` · 原文发表于 ${fmtTime(renderReader.article.publishedAt)}`
-                    : ""}
-                  {renderReader.article
-                    ? ` · ${renderReader.article.summaryOnly ? "RSS 更新于" : "正文抓取于"} ${fmtTime(renderReader.article.fetchedAt)}`
-                    : ""}
+                <div className="reader-byline">
+                  <bdi>{renderReader.item.source}</bdi>
+                  <span>{fmtItemTime(renderReader.item)}</span>
                   {renderReader.channelId && (
-                    <>
-                      {` · ${channels.find((c) => c.id === renderReader.channelId)?.name ?? renderReader.channelId}频道 `}
-                      <button type="button" className="btn small" onClick={viewInChannel}>
-                        在频道中查看
-                      </button>
-                    </>
+                    <button type="button" className="btn small" onClick={viewInChannel}>在频道中查看</button>
                   )}
-                  {targetLang !== "orig" && <> · {translateRateText}</>}
                 </div>
-              </div>
-              <button className="icon-btn" onClick={closeReader} aria-label="关闭阅读">
-                <UiIcon name="close" />
-              </button>
-            </div>
-            {renderReader.status === "ready" && renderReader.article && targetLang !== "orig" && (
-              <div className="reader-translate-bar">
-                <button
-                  type="button"
-                  className="btn small"
-                  onClick={handleTranslateArticle}
-                  disabled={readerTranslating}
-                  aria-label="翻译正文"
-                >
-                  {readerTranslating
-                    ? "翻译中…"
-                    : readerShowTranslated
-                      ? "显示原文"
-                      : "翻译正文"}
-                </button>
-                <span className="reader-translate-hint">
-                  {readerTranslated
-                    ? readerShowTranslated
-                      ? "当前显示译文（已缓存，再点不调接口）"
-                      : "当前显示原文"
-                    : "只翻当前这一篇，不自动翻译"}
-                </span>
-              </div>
-            )}
-            {/* 阶段2.3：背景解释区挂阅读弹窗；开关关/无数据时不渲染，与阶段1一致 */}
-            <ExplanationBlock
-              explanation={renderReader.item.explanation}
-              insufficient={renderReader.item.explainState === "insufficient"}
-            />
-            {readerTranslateWarning && (
-              <div className="notice" role="status">
-                {readerTranslateWarning}
-              </div>
-            )}
-            <div className="reader-body">
-              {renderReader.status === "loading" && (
-                <div className="reader-skeleton" role="status" aria-label="正在加载原文">
-                  <div className="sk-line" style={{ width: "92%" }} />
-                  <div className="sk-line" style={{ width: "98%" }} />
-                  <div className="sk-line short" />
-                  <div className="sk-line" style={{ width: "88%" }} />
-                  <div className="empty">正在从服务端抓取原文正文…（不用代理，稍等几秒）</div>
+                <div className="reader-times">
+                  {renderReader.article?.publishedAt && (
+                    <span>原文发表于 {fmtTime(renderReader.article.publishedAt)}</span>
+                  )}
+                  {renderReader.article && (
+                    <span>{renderReader.article.summaryOnly ? "RSS 更新于" : "正文抓取于"} {fmtTime(renderReader.article.fetchedAt)}</span>
+                  )}
+                  {targetLang !== "orig" && <span>{translateRateText}</span>}
+                </div>
+              </header>
+              {renderReader.status === "ready" && renderReader.article && targetLang !== "orig" && (
+                <div className="reader-translate-bar">
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={handleTranslateArticle}
+                    disabled={readerTranslating}
+                    aria-label={readerShowTranslated ? "显示原文" : "翻译正文"}
+                  >
+                    {readerTranslating
+                      ? "翻译中…"
+                      : readerShowTranslated
+                        ? "显示原文"
+                        : "翻译正文"}
+                  </button>
+                  <span className="reader-translate-hint">
+                    {readerTranslated
+                      ? readerShowTranslated
+                        ? "译文已缓存，可随时切回原文"
+                        : "当前显示原文"
+                      : "仅翻译本篇正文"}
+                  </span>
                 </div>
               )}
-              {renderReader.status === "ready" && renderReader.article && (
-                <>
-                  {renderReader.article.summaryOnly && (
-                    <div className="reader-feed-note">
-                      <span role="status">{renderReader.article.summaryKind === "rss-body"
-                        ? "以下正文来自媒体 RSS，内容可能与网页全文有差异。"
-                        : "目前只能显示媒体 RSS 提供的摘要。"}</span>
-                      <button type="button" className="btn small" onClick={retryArticle}>重试网页全文</button>
-                      <details><summary>网页抓取详情</summary>{renderReader.article.fullTextFailure ?? "原因未知"}</details>
-                    </div>
-                  )}
-                  {renderReader.article.images.length > 0 && (
-                    <img
-                      className="reader-img"
-                      src={renderReader.article.images[0].src}
-                      alt={renderReader.article.images[0].alt || "原文配图"}
-                      onError={(e) => {
-                        (e.target as HTMLImageElement).style.display = "none";
-                      }}
-                    />
-                  )}
-                  <ReaderBody
-                    paragraphs={
-                      readerShowTranslated && readerTranslated
-                        ? readerTranslated
-                        : renderReader.article.paragraphs
-                    }
-                  />
-                  <div className="reader-foot">
-                    原文链接：
-                    <a href={renderReader.article.finalUrl} target="_blank" rel="noreferrer">
-                      {new URL(renderReader.article.finalUrl).hostname}
-                    </a>
-                    {renderReader.article.canonicalUrl &&
-                      renderReader.article.canonicalUrl !== renderReader.article.finalUrl &&
-                      `（规范地址：${new URL(renderReader.article.canonicalUrl).hostname}）`}
-                    {renderReader.article.summaryKind === "rss-body" ? "（来源为媒体 RSS）"
-                      : renderReader.article.summaryOnly ? "（以上为 RSS 摘要，非全文）" : "（站内为服务端提炼的正文，可能略有删减）"}
+              {/* 阶段2.3：背景解释区挂阅读弹窗；开关关/无数据时不渲染，与阶段1一致 */}
+              <ExplanationBlock
+                explanation={renderReader.item.explanation}
+                insufficient={renderReader.item.explainState === "insufficient"}
+              />
+              {readerTranslateWarning && (
+                <div className="notice" role="status">
+                  {readerTranslateWarning}
+                </div>
+              )}
+              <div className="reader-body" data-large={largeText}>
+                {renderReader.status === "loading" && (
+                  <div className="reader-skeleton" role="status" aria-label="正在加载原文">
+                    <div className="sk-line" style={{ width: "92%" }} />
+                    <div className="sk-line" style={{ width: "98%" }} />
+                    <div className="sk-line short" />
+                    <div className="sk-line" style={{ width: "88%" }} />
+                    <div className="empty">正在从服务端抓取原文正文…（不用代理，稍等几秒）</div>
                   </div>
-                </>
-              )}
-              {renderReader.status === "error" && (
-                <div className="reader-error">
-                  <p>
-                    {renderReader.failureCode === "blocked"
-                      ? "原文站拒绝了服务器的请求。你可以直接在浏览器中打开原文。"
-                      : renderReader.failureCode ? failureLabel(renderReader.failureCode) + "：" + renderReader.error : renderReader.error}
-                  </p>
-                  {renderReader.failureCode === "blocked" &&
-                    <details><summary>查看请求详情</summary><p>{renderReader.error}</p></details>}
-                  <div className="reader-actions">
-                    <button className="btn small" onClick={retryArticle}>
-                      重试
-                    </button>
-                    <a
-                      className="btn small"
-                      href={
-                        renderReader.item.canonicalUrl ??
-                        renderReader.item.originalUrl ??
-                        renderReader.item.url
+                )}
+                {renderReader.status === "ready" && renderReader.article && (
+                  <>
+                    {renderReader.article.summaryOnly && (
+                      <div className="reader-feed-note">
+                        <span role="status">{renderReader.article.summaryKind === "rss-body"
+                          ? "以下正文来自媒体 RSS，内容可能与网页全文有差异。"
+                          : "目前只能显示媒体 RSS 提供的摘要。"}</span>
+                        <button type="button" className="btn small" onClick={retryArticle}>重试网页全文</button>
+                        <details><summary>网页抓取详情</summary>{renderReader.article.fullTextFailure ?? "原因未知"}</details>
+                      </div>
+                    )}
+                    {renderReader.article.images.length > 0 && (
+                      <img
+                        className="reader-img"
+                        src={renderReader.article.images[0].src}
+                        alt={renderReader.article.images[0].alt || "原文配图"}
+                        onError={(e) => {
+                          (e.target as HTMLImageElement).style.display = "none";
+                        }}
+                      />
+                    )}
+                    <ReaderBody
+                      paragraphs={
+                        readerShowTranslated && readerTranslated
+                          ? readerTranslated
+                          : renderReader.article.paragraphs
                       }
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      打开原文
-                    </a>
+                    />
+                    <div className="reader-foot">
+                      原文来源 ·{" "}
+                      <a href={renderReader.article.finalUrl} target="_blank" rel="noreferrer">
+                        {new URL(renderReader.article.finalUrl).hostname}
+                      </a>
+                      {renderReader.article.canonicalUrl &&
+                        renderReader.article.canonicalUrl !== renderReader.article.finalUrl &&
+                        `（规范地址：${new URL(renderReader.article.canonicalUrl).hostname}）`}
+                      {renderReader.article.summaryKind === "rss-body" ? "（来源为媒体 RSS）"
+                        : renderReader.article.summaryOnly ? "（以上为 RSS 摘要，非全文）" : "（站内为服务端提炼的正文，可能略有删减）"}
+                    </div>
+                  </>
+                )}
+                {renderReader.status === "error" && (
+                  <div className="reader-error">
+                    <strong role="alert">
+                      {!renderReader.failureCode && /^HTTP 403$/i.test(renderReader.error?.trim() ?? "")
+                        ? "请求被拒绝，可尝试打开原文"
+                        : "暂时无法读取全文"}
+                    </strong>
+                    <p>
+                      {renderReader.failureCode === "blocked"
+                        ? "原文站拒绝了服务器的请求。你可以直接在浏览器中打开原文。"
+                        : renderReader.failureCode ? failureLabel(renderReader.failureCode) + "：" + renderReader.error : renderReader.error}
+                    </p>
+                    {renderReader.failureCode === "blocked" &&
+                      <details><summary>查看请求详情</summary><p>{renderReader.error}</p></details>}
+                    <div className="reader-actions">
+                      <button className="btn small" onClick={retryArticle}>
+                        重试
+                      </button>
+                      <a
+                        className="btn small"
+                        href={
+                          renderReader.item.canonicalUrl ??
+                          renderReader.item.originalUrl ??
+                          renderReader.item.url
+                        }
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        打开原文
+                      </a>
+                    </div>
+                    {alternatives.length > 0 && <section className="reader-related">
+                      <strong>其他媒体的同题报道</strong>
+                      {alternatives.map(i => <button key={i.url} className="btn small"
+                        onClick={() => openArticle(i)}>{i.source} · {i.title}</button>)}
+                    </section>}
+                    <LocalReading key={renderReader.item.url}/>
                   </div>
-                  {alternatives.length > 0 && <section className="reader-related">
-                    <strong>其他媒体的同题报道</strong>
-                    {alternatives.map(i => <button key={i.url} className="btn small"
-                      onClick={() => openArticle(i)}>{i.source} · {i.title}</button>)}
-                  </section>}
-                  <LocalReading key={renderReader.item.url}/>
-                </div>
-              )}
+                )}
+              </div>
             </div>
             {/* 移动端卡死修复：阅读弹窗底部关闭按钮不分状态（加载中/失败态
                 也要有），不只依赖右上角 ✕ 与遮罩 */}
