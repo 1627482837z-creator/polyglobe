@@ -1,0 +1,72 @@
+/* POLYGLOBE · 界面基础值。地球、图例和数据图层保留各自的颜色语义。 */
+:root {
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --fs-display: 19px;
+  --fs-body: 16px;
+  --fs-heading: 15px;
+  --fs-title: 14px;
+  --fs-control: 13px;
+  --fs-meta: 12px;
+  --fs-label: 11px;
+  --leading-title: 1.5;
+  --leading-body: 1.8;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --radius: 14px;
+  --radius-sm: 8px;
+  --radius-badge: 4px;
+  --radius-pill: 999px;
+
+  /* 日间界面也保留深色观测背景，避免影响白色地球标签。 */
+  --stage-bg: #05070b;
+  --stage-text: #e8edf5;
+  --stage-accent: #69b7f5;
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: var(--stage-bg);
+  --solid-1: #111823;
+  --solid-2: #182231;
+  --glass-border: #263242;
+  --text: var(--stage-text);
+  --muted: #8291a4;
+  --secondary: #a8b7ca;
+  --accent: var(--stage-accent);
+  --on-accent: #071828;
+  --hover: #192738;
+  --selected: #18334b;
+  --success: #79dfbc;
+  --success-bg: #10352f;
+  --danger: #ffaca7;
+  --danger-bg: #40242c;
+  --warm: #ffba85;
+  --warm-bg: #3a2a1e;
+  --shadow: 0 6px 20px rgb(0 0 0 / 20%);
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+  --bg: #eef2f6;
+  --solid-1: #ffffff;
+  --solid-2: #f3f6fa;
+  --glass-border: #d5dee8;
+  --text: #142133;
+  --muted: #52647a;
+  --secondary: #3f536b;
+  --accent: #075fa3;
+  --on-accent: #ffffff;
+  --hover: #ebf2f9;
+  --selected: #dceeff;
+  --success: #076549;
+  --success-bg: #e2f6ee;
+  --danger: #a42829;
+  --danger-bg: #ffeded;
+  --warm: #9f4207;
+  --warm-bg: #fff2df;
+  --shadow: 0 6px 20px rgb(23 47 75 / 9%);
+}

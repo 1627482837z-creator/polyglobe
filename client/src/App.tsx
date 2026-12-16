@@ -37,7 +37,8 @@ import {
   type NewsFilter,
   type TimeFilter,
 } from "./newsFilter";
-import { GlassButton, GlassCard } from "./components/liquid-glass/index";
+import { UiIcon } from "./components/UiIcon";
+import { GlassCard } from "./components/liquid-glass/index";
 
 // R-15：Three.js 打包 839kB 单包，首屏必须全量下载。Globe 动态加载，
 // 首屏先出列表与头条，地球加载完成后再出现；弱网移动端首屏更快。
@@ -52,6 +53,13 @@ const LS_THEME = "pg-theme";
 const LS_PREFS = "pg-prefs";
 const LS_SEARCH_HISTORY = "pg-search-history";
 const LS_SCROLL = "pg-scroll";
+
+// 玻璃只在面板边缘保留少量折射。底色由主题的 --glass-tint 统一提供。
+const panelGlass = {
+  tint: 0.96,
+  blur: 2,
+  optics: { saturation: 1, refraction: 0.12, borderAlpha: 0, outlineAlpha: 0 },
+} as const;
 
 // 2026-12-11 收窄：首页翻译语言只剩中文和英语（+ 原文）。
 const LANGS: { code: string; name: string }[] = [
@@ -217,10 +225,10 @@ function ReaderStateBadge({ item }: { item: NewsItem }) {
     const older = item.articleCheckedAt && Date.now() - Date.parse(item.articleCheckedAt) >= 3600000;
     return <span className="badge-readable" title={[tip, fullReadHint(item)].filter(Boolean).join(" · ")}>{older ? "曾验证全文" : "已验证全文"}</span>;
   }
-  if (st === "summary-only") return <span className="badge-external" title={tip}>{item.articleFeedBody ? "RSS 正文" : "仅摘要"}</span>;
+  if (st === "summary-only") return <span className="badge-summary" title={tip}>{item.articleFeedBody ? "RSS 正文" : "仅摘要"}</span>;
   if (st === "unverified")
     return (
-      <span className="badge-readable" title={tip}>
+      <span className="badge-pending" title={tip}>
         {item.urlStatus === "direct" ? "直连" : "已解析"}
       </span>
     );
@@ -1290,7 +1298,7 @@ export default function App() {
   return (
     <div className={spaceView ? "app app-space-view" : "app"}>
       {/* ---------- 顶栏（液态玻璃） ---------- */}
-      <GlassCard className="topbar rounded-[14px]" role="banner">
+      <GlassCard {...panelGlass} className="topbar rounded-panel" role="banner">
         {/* 数据刷新/轮询进行中：顶部 2px 不定进度条，不阻塞操作。
             注意：刷新按钮的 POST（refreshing）期间 globe 查询还未开始，
             之前进度条只跟 globeQuery.isFetching，刷新那几秒顶栏是空的；
@@ -1303,10 +1311,10 @@ export default function App() {
             aria-label={mobileLeftOpen ? "关闭频道栏" : "打开频道栏"}
             aria-expanded={mobileLeftOpen}
           >
-            <span aria-hidden>☰</span>
+            <UiIcon name="menu" />
             <span className="mobile-btn-label">频道</span>
           </button>
-          <span className="brand-title">POLYGLOBE 3D <span className="brand-sub">· 情报图层</span></span>
+          <span className="brand-title"><UiIcon name="globe" />POLYGLOBE 3D <span className="brand-sub">· 情报图层</span></span>
           <span className="brand-meta">
             {data ? (
               <>
@@ -1322,7 +1330,7 @@ export default function App() {
         </div>
         <div className="topbar-actions">
           {prefs.layers.iss && <span className="iss-chip" title={iss && iss.available ? `高度 ${iss.altKm} km · 速度 ${iss.velKmS} km/s · ${fmtTleAge(iss.tleAgeMs)}` : iss && !iss.available ? `${iss.reason}${iss.tleAgeMs !== undefined ? `（${fmtTleAge(iss.tleAgeMs)}）` : ""}` : ""}>
-            🛰 ISS{" "}
+            <UiIcon name="satellite" /> ISS{" "}
             {iss && iss.available
               ? `${iss.lat.toFixed(2)}°, ${iss.lon.toFixed(2)}° · ${iss.altKm} km`
               : "位置暂不可用"}
@@ -1340,22 +1348,23 @@ export default function App() {
               </option>
             ))}
           </select>
-          <GlassButton onClick={handleRefresh}>
-            <span className={refreshing ? "pg-spinning" : undefined}>↻</span> 立即刷新
-          </GlassButton>
-          <GlassButton
+          <button type="button" className="btn toolbar-action" onClick={handleRefresh}>
+            <UiIcon name="refresh" className={refreshing ? "pg-spinning" : undefined} />立即刷新
+          </button>
+          <button type="button" className="btn toolbar-action"
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
             aria-label="切换主题"
           >
-            {theme === "dark" ? "☀ 浅色" : "🌙 深色"}
-          </GlassButton>
+            <UiIcon name={theme === "dark" ? "sun" : "moon"} />
+            {theme === "dark" ? "浅色" : "深色"}
+          </button>
           <button
             className="icon-btn mobile-only"
             onClick={() => setMobileRightOpen((v) => !v)}
             aria-label={mobileRightOpen ? "关闭全球头条流" : "打开全球头条流"}
             aria-expanded={mobileRightOpen}
           >
-            <span aria-hidden>☰</span>
+            <UiIcon name="headlines" />
             <span className="mobile-btn-label">头条</span>
           </button>
         </div>
@@ -1373,7 +1382,7 @@ export default function App() {
             aria-label="关闭翻译提示"
             onClick={() => setTranslateNoticeDismissed(true)}
           >
-            ✕
+            <UiIcon name="close" />
           </button>
         </div>
       )}
@@ -1414,7 +1423,7 @@ export default function App() {
 
       <div className="main">
         {/* ---------- 左栏：图层 + 频道（液态玻璃） ---------- */}
-        <GlassCard className={`sidebar left rounded-[14px] ${prefs.leftCollapsed && !mobileLeftOpen ? "collapsed" : ""} ${mobileLeftOpen ? "mobile-open" : ""}`} role="complementary" aria-label="频道与图层">
+        <GlassCard {...panelGlass} className={`sidebar left rounded-panel ${prefs.leftCollapsed && !mobileLeftOpen ? "collapsed" : ""} ${mobileLeftOpen ? "mobile-open" : ""}`} role="complementary" aria-label="频道与图层">
           <div className="sidebar-head">
             <span>频道与图层</span>
             <button
@@ -1424,9 +1433,9 @@ export default function App() {
                   ? closeMobileDrawers()
                   : updatePrefs({ leftCollapsed: !prefs.leftCollapsed })
               }
-              aria-label="收起侧栏"
+              aria-label={prefs.leftCollapsed && !mobileLeftOpen ? "展开侧栏" : "收起侧栏"}
             >
-              {prefs.leftCollapsed && !mobileLeftOpen ? "›" : "‹"}
+              <UiIcon name={prefs.leftCollapsed && !mobileLeftOpen ? "right" : "left"} />
             </button>
           </div>
           {(!prefs.leftCollapsed || mobileLeftOpen) && (
@@ -1620,7 +1629,7 @@ export default function App() {
               setSpaceView((value) => !value);
             }}
           >
-            <span aria-hidden="true" className="space-view-symbol">{spaceView ? "×" : "✦"}</span>
+            <UiIcon className="space-view-symbol" name={spaceView ? "close" : "orbit"} />
             {spaceView ? "退出观景" : "深空观景"}
           </button>
           {spaceView && (
@@ -1651,7 +1660,7 @@ export default function App() {
         </main>
 
         {/* ---------- 右栏：全球头条流（液态玻璃） ---------- */}
-        <GlassCard className={`sidebar right rounded-[14px] ${prefs.rightCollapsed && !mobileRightOpen ? "collapsed" : ""} ${mobileRightOpen ? "mobile-open" : ""}`} role="complementary" aria-label="全球头条流">
+        <GlassCard {...panelGlass} className={`sidebar right rounded-panel ${prefs.rightCollapsed && !mobileRightOpen ? "collapsed" : ""} ${mobileRightOpen ? "mobile-open" : ""}`} role="complementary" aria-label="全球头条流">
           <div className="sidebar-head">
             <span>全球头条流</span>
             <button
@@ -1661,9 +1670,9 @@ export default function App() {
                   ? closeMobileDrawers()
                   : updatePrefs({ rightCollapsed: !prefs.rightCollapsed })
               }
-              aria-label="收起侧栏"
+              aria-label={prefs.rightCollapsed && !mobileRightOpen ? "展开侧栏" : "收起侧栏"}
             >
-              {prefs.rightCollapsed && !mobileRightOpen ? "‹" : "›"}
+              <UiIcon name={prefs.rightCollapsed && !mobileRightOpen ? "left" : "right"} />
             </button>
           </div>
           {(!prefs.rightCollapsed || mobileRightOpen) && (
@@ -1802,8 +1811,9 @@ export default function App() {
         <div ref={detailWrapRef} className={detailModal.exiting ? "pg-modal-out" : "pg-modal-in"}>
           <div className="modal-backdrop" onClick={closeDetail}>
           <GlassCard
+            {...panelGlass}
             frozen
-            className="detail-card rounded-[14px]"
+            className="detail-card rounded-panel"
             role="dialog"
             aria-modal="true"
             aria-label={`${renderDetailChannel.name} 头条`}
@@ -1883,7 +1893,7 @@ export default function App() {
                 </div>
               </div>
               <button className="icon-btn" onClick={closeDetail} aria-label="关闭">
-                ✕
+                <UiIcon name="close" />
               </button>
             </div>
             <ol className="detail-list">
@@ -1944,8 +1954,9 @@ export default function App() {
         <div ref={readerWrapRef} className={readerModal.exiting ? "pg-modal-out" : "pg-modal-in"}>
           <div className="modal-backdrop modal-backdrop-top" onClick={closeReader}>
           <GlassCard
+            {...panelGlass}
             frozen
-            className="reader-card rounded-[14px]"
+            className="reader-card rounded-panel"
             role="dialog"
             aria-modal="true"
             aria-label="站内阅读"
@@ -1987,14 +1998,14 @@ export default function App() {
                   {renderReader.item.source} · {fmtItemTime(renderReader.item)}{" "}
                   {renderReader.status === "ready" && renderReader.article ? (
                     renderReader.article.summaryOnly ? (
-                      <span className="badge-external">{renderReader.article.summaryKind === "rss-body" ? "RSS 正文" : "仅摘要"}</span>
+                      <span className="badge-summary">{renderReader.article.summaryKind === "rss-body" ? "RSS 正文" : "仅摘要"}</span>
                     ) : (
                       <span className="badge-readable">已验证全文</span>
                     )
                   ) : renderReader.status === "error" ? (
                     <span className="badge-failed">已验证失败</span>
                   ) : (
-                    <span className="badge-readable">正在核实</span>
+                    <span className="badge-pending">正在核实</span>
                   )}
                   {renderReader.article?.publishedAt
                     ? ` · 原文发表于 ${fmtTime(renderReader.article.publishedAt)}`
@@ -2014,7 +2025,7 @@ export default function App() {
                 </div>
               </div>
               <button className="icon-btn" onClick={closeReader} aria-label="关闭阅读">
-                ✕
+                <UiIcon name="close" />
               </button>
             </div>
             {renderReader.status === "ready" && renderReader.article && targetLang !== "orig" && (
@@ -2149,7 +2160,7 @@ export default function App() {
         </div>
       )}
 
-      <div className="earth-credits" style={{ position: "fixed", right: 8, bottom: 6, fontSize: 10, pointerEvents: "none", zIndex: 5 }}>
+      <div className="earth-credits">
         Natural Earth · NASA Earth Observatory {renderedLayers.daylight && " · 2016 夜灯"}
       </div>
       {toast && (
