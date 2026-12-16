@@ -1,4 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { regions } from "./channelRegions";
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   fetchArticle,
@@ -309,6 +310,7 @@ export default function App() {
   const lastDetailChannelRef = useRef<Channel | null>(null);
   const lastReaderRef = useRef<typeof reader>(null);
   const [query, setQuery] = useState("");
+  const [folded, setFolded] = useState<Record<string, boolean>>({});
   const [searchHistory, setSearchHistory] = useState<string[]>(() => {
     try {
       return JSON.parse(localStorage.getItem(LS_SEARCH_HISTORY) ?? "[]");
@@ -1201,6 +1203,7 @@ export default function App() {
     if (rightStreamRef.current) rightStreamRef.current.scrollTop = 0;
     if (hotListRef.current) hotListRef.current.scrollTop = 0;
     setFeed("headlines");
+    setFolded({});
     setPrefs(DEFAULT_PREFS);
     setSearchHistory([]);
     showToast("已清除记忆并恢复默认设置（主题保留）", "success");
@@ -1216,19 +1219,61 @@ export default function App() {
     [],
   );
 
-  // 频道级 NEW 徽章：多条未读时显示条数（NEW ×3），1 条时仍只显示 NEW
+  // 频道级新消息标记与条目使用一致的中文短标签。
   // （远程 clearedNewUrls 版已丢弃：本地以服务端 newUrls + NEW 只给 global 为准）
   const newBadge = useCallback(
     (c: Channel) =>
       effectiveHasNew(c) ? (
         <span className="badge-new">
-          NEW{c.newCount > 1 ? ` ×${c.newCount}` : ""}
+          新{c.newCount > 1 ? ` ${c.newCount}` : ""}
         </span>
       ) : null,
     [effectiveHasNew],
   );
 
   const visibleChannels = nearOnly ? filteredChannels.filter(c=>near.includes(c.id)) : filteredChannels;
+  const renderChannel = (c: Channel, idx: number) => (
+    <div
+      key={c.id}
+      className={`channel-row pg-reveal ${hoverId === c.id || prefs.selectedId === c.id ? "selected" : ""}`}
+      style={{ "--i": Math.min(idx, 10) } as CSSProperties}
+    >
+      {/* 语义化 button（P0-1）：主按钮选中频道，右侧“查看头条”是独立按钮，不嵌套 */}
+      <button
+        type="button"
+        className="channel-row-main"
+        onClick={() => selectChannel(c.id)}
+        aria-current={prefs.selectedId === c.id ? "true" : undefined}
+        aria-label={`${c.name}，${c.items.length} 条头条${effectiveHasNew(c) ? "，有新头条" : ""}`}
+      >
+        <span className="channel-name">{c.name}</span>
+        {newBadge(c)}
+        <span className="channel-count">{c.items.length}</span>
+      </button>
+      <button
+        type="button"
+        className="btn small"
+        onClick={(e) => {
+          e.stopPropagation();
+          openDetail(c.id);
+        }}
+        aria-label={`查看${c.name}头条`}
+      >
+        查看头条
+      </button>
+    </div>
+  );
+
+  const searching = !!query.trim();
+  useLayoutEffect(() => {
+    if (leftListRef.current) leftListRef.current.scrollTop = 0;
+  }, [query]);
+  const groups = new Map<string, Channel[]>();
+  for (const c of visibleChannels) {
+    const region = searching ? "搜索结果" : c.id === "global" ? "" : regions.get(c.id) ?? "其他";
+    if (!groups.has(region)) groups.set(region, []);
+    groups.get(region)!.push(c);
+  }
   const timeline = useMemo(()=>channels.map(c=>({
     channel:c,items:filterNews(c.items,{...DEFAULT_NEWS_FILTER,time:newsFilter.time}).items,
   })),[channels,newsFilter.time]);
@@ -1520,10 +1565,13 @@ export default function App() {
             <>
               <div className="search-box">
                 <input
+                  type="search"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
                     if (e.key === "Enter") commitSearch();
+                    if (e.key === "Escape" && query) { e.stopPropagation(); setQuery(""); }
                   }}
                   placeholder="搜索国家或头条…"
                   aria-label="搜索"
@@ -1576,37 +1624,23 @@ export default function App() {
                     </button>
                   </div>
                 )}
-                {visibleChannels.map((c, idx) => (
-                  <div
-                    key={c.id}
-                    className={`channel-row pg-reveal ${hoverId === c.id || prefs.selectedId === c.id ? "selected" : ""}`}
-                    style={{ "--i": Math.min(idx, 10) } as CSSProperties}
-                  >
-                    {/* 语义化 button（P0-1）：主按钮选中频道，右侧“查看头条”是独立按钮，不嵌套 */}
-                    <button
-                      type="button"
-                      className="channel-row-main"
-                      onClick={() => selectChannel(c.id)}
-                      aria-current={prefs.selectedId === c.id ? "true" : undefined}
-                      aria-label={`${c.name}，${c.items.length} 条头条${effectiveHasNew(c) ? "，有新头条" : ""}`}
-                    >
-                      <span className="channel-name">{c.name}</span>
-                      {newBadge(c)}
-                      <span className="channel-count">{c.items.length}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn small"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openDetail(c.id);
-                      }}
-                      aria-label={`查看${c.name}头条`}
-                    >
-                      查看头条
-                    </button>
-                  </div>
-                ))}
+                {Array.from(groups, ([region, rows]) => {
+                  if (!region) return rows.map(renderChannel);
+                  const open = searching || !folded[region];
+                  return (
+                    <section className="region" key={region} aria-label={region}>
+                      {searching ? (
+                        <div role="status" className="region-title">搜索结果 · {rows.length} 个频道</div>
+                      ) : (
+                        <button type="button" className="region-title" aria-expanded={open}
+                          onClick={() => setFolded(prev => ({ ...prev, [region]: !prev[region] }))}>
+                          {region}<span>{rows.length}</span>
+                        </button>
+                      )}
+                      {open && rows.map(renderChannel)}
+                    </section>
+                  );
+                })}
                 {visibleChannels.length === 0 && !globeQuery.isLoading && (
                   <div className="empty">没有匹配的频道</div>
                 )}
@@ -1734,15 +1768,16 @@ export default function App() {
                     onClick={() => openGlobalItem(it)}
                     aria-label={`${showTitle(it)}，${it.source}`}
                   >
-                    <span className="stream-rank">{it.rank}</span>
-                    {/* NEW 只给全球新闻：右侧全球头条流逐条标“新”，其他频道没有这个位置 */}
-                    {globalChannel?.newUrls.some(
-                      (u) => u === normalizeUrl(it.url),
-                    ) && <span className="badge-item-new">新</span>}
+                    <span className="stream-rank">
+                      {it.rank}
+                      {globalChannel?.newUrls.includes(normalizeUrl(it.url)) && (
+                        <span className="badge-item-new">新</span>
+                      )}
+                    </span>
                     <span className="stream-body">
                       <span className="stream-title">{renderTitle(it)}</span>
                       <span className="stream-meta">
-                        {it.source} · {fmtItemTime(it)}{" "}
+                        <bdi className="stream-source">{it.source}</bdi> · <bdi>{fmtItemTime(it)}</bdi>{" "}
                         <ReaderStateBadge item={it} /> <EventBadge item={it} />
                       </span>
                     </span>
