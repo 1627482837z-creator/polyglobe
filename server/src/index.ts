@@ -1,4 +1,3 @@
-import cron from "node-cron";
 import { cleanReaderParagraphs } from "./readerText";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -15,7 +14,7 @@ import { explainEnabled, judgeEligibility, selectFocusEvents } from "./explain";
 import { generateExplanation, persistExplanation } from "./explainGenerate";
 import { computeObjectiveSignals } from "./explainSignals";
 import { resolveArticleUrl } from "./resolveUrl";
-import { getGlobeData, loadSeedSnapshot, markChannelRead, refreshNews, hasAnySnapshot, isRefreshing } from "./news";
+import { getGlobeData, loadSeedSnapshot, markChannelRead, refreshNews, hasAnySnapshot, isRefreshing, maybeRefreshOnEntry } from "./news";
 import { normalizeUrl } from "./rss";
 import { scanVerifyQueue, setVerifySnapshotProvider, startVerifyQueue, verifyQueue } from "./verifyQueue";
 import { describeProxy, resolveProxyConfig } from "./rss";
@@ -25,8 +24,6 @@ import { SUPPORTED_LANGS, UnsupportedLanguageError, translateArticle, translateT
 import { dbFileExists, runMigrations } from "./db";
 
 const PORT = Number(process.env.PORT ?? 3000);
-const REFRESH_INTERVAL =
-  process.env.REFRESH_INTERVAL ?? "0 * * * *"; // 默认每小时整点
 const CLIENT_DIST = join(process.cwd(), "client", "dist");
 const CLIENT_DEV_URL = process.env.CLIENT_DEV_URL; // 开发模式：代理到 Vite
 
@@ -124,7 +121,26 @@ const server = Bun.serve({
     try {
       // ---- REST API（1:1 对应原项目 5 个动作）----
       if (pathname === "/api/globe-data" && req.method === "GET") {
-        const data = await getGlobeData(url.searchParams.get("since") ?? undefined);
+        const since = url.searchParams.get("since") ?? undefined;
+        // 首访刷新（2026-12-17 Ethan 指令：取消周期自动刷新，只在首次
+        // 进入网站时刷新）：无 since 的请求即页面首次加载，后台触发一次
+        // 刷新（节流+singleflight 见 news.ts maybeRefreshOnEntry），
+        // 本次先返回现有快照，前端凭 refreshing 标志短轮询取新快照。
+        // 带 since 的增量轮询不触发，避免轮询本身变成自动刷新。
+        if (!since) {
+          // 只 await 触发判定（一次库查询），不 await 刷新本身；
+          // 这样本次快照的 refreshing 标志准确，前端才知道要短轮询。
+          const entryRefresh = await maybeRefreshOnEntry().catch((err) => {
+            console.error("[entry] refresh trigger failed", err);
+            return null;
+          });
+          if (entryRefresh) {
+            void entryRefresh
+              .then(() => scanVerifyQueue())
+              .catch((err) => console.error("[entry] refresh failed", err));
+          }
+        }
+        const data = await getGlobeData(since);
         return json(data);
       }
       if (pathname === "/api/refresh-news" && req.method === "POST") {
@@ -421,25 +437,13 @@ const server = Bun.serve({
   },
 });
 
-// ---- 定时任务：每小时刷新新闻（替代原项目 Muse 托管 cron）----
-if (cron.validate(REFRESH_INTERVAL)) {
-  cron.schedule(REFRESH_INTERVAL, async () => {
-    console.log(`[cron] hourly refresh start ${new Date().toISOString()}`);
-    const r = await refreshNews();
-    void scanVerifyQueue();
-    console.log(
-      `[cron] done updated=${r.updated.length} failed=${r.failed.map((f) => `${f.id}:${f.error}`).join("; ") || "none"}`,
-    );
-  });
-  console.log(`[cron] refresh schedule: ${REFRESH_INTERVAL}`);
-} else {
-  console.warn(`[cron] REFRESH_INTERVAL 无效 (${REFRESH_INTERVAL})，未启动定时刷新`);
-}
+// 周期自动刷新已取消（2026-12-17 Ethan 指令）：只在首次进入网站时
+// 刷新（见 /api/globe-data 首访触发），手动“立即刷新”入口保留。
 
 // ---- 启动：先用内置快照兜底（库为空时），再决定要不要立即拉一次新闻 ----
 // 顺序：快照（随代码提交，离线也有内容）→ 库仍为空才首次拉取（需代理/出网）。
 // 快照已恢复时不再立即拉取：避免演示刚打开就因拉取失败在日志里刷一排超时，
-// 也避免把快照的 fetchedAt 顶掉；每小时定时刷新照常跑，成功后自然更新。
+// 也避免把快照的 fetchedAt 顶掉；首访刷新会在用户进入时更新。
 (async () => {
   const seed = await loadSeedSnapshot();
   if (!seed.loaded && !(await hasAnySnapshot())) {

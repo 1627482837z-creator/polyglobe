@@ -8,6 +8,8 @@ import {
   normalizeTitleForMatch,
   refreshNews,
   getGlobeData,
+  shouldEntryRefresh,
+  ENTRY_REFRESH_MIN_INTERVAL_MS,
 } from "./news";
 import { runMigrations, sqliteDb } from "./db";
 import { recordVerdict, updateVerdictSummary, overlayVerdicts } from "./articleVerdicts";
@@ -364,4 +366,22 @@ describe("refreshNews 互斥锁（R-02）", () => {
     },
     120_000,
   );
+});
+
+describe("首访刷新节流 shouldEntryRefresh（2026-12-17 取消周期自动刷新）", () => {
+  const now = 1_800_000_000_000;
+  const min = ENTRY_REFRESH_MIN_INTERVAL_MS;
+  test("快照过期且无刷新在进行 → 触发", () => {
+    expect(shouldEntryRefresh({ maxFetchedAt: now - min - 1, lastEntryStartedAt: 0, refreshing: false, now })).toBe(true);
+    expect(shouldEntryRefresh({ maxFetchedAt: 0, lastEntryStartedAt: 0, refreshing: false, now })).toBe(true);
+  });
+  test("快照在节流间隔内 → 不重复抓取", () => {
+    expect(shouldEntryRefresh({ maxFetchedAt: now - 60_000, lastEntryStartedAt: 0, refreshing: false, now })).toBe(false);
+  });
+  test("上次首访触发在间隔内（全失败 fetchedAt 不更新）→ 不重复触发", () => {
+    expect(shouldEntryRefresh({ maxFetchedAt: 0, lastEntryStartedAt: now - 60_000, refreshing: false, now })).toBe(false);
+  });
+  test("已有刷新在进行 → 不另起（singleflight 兜底之外先挡）", () => {
+    expect(shouldEntryRefresh({ maxFetchedAt: 0, lastEntryStartedAt: 0, refreshing: true, now })).toBe(false);
+  });
 });

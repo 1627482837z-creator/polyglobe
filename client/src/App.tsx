@@ -432,7 +432,10 @@ export default function App() {
   const globeQuery = useQuery({
     queryKey: ["globe"],
     queryFn: fetchGlobeCached,
-    refetchInterval: 5 * 60 * 1000, // 5 分钟增量轮询
+    // 取消周期轮询（2026-12-17 Ethan 指令：只在首次进入时刷新）；
+    // 仅当首访/手动刷新正在进行时短轮询，拿到新快照即停。
+    refetchInterval: (query) =>
+      query.state.data?.refreshing ? 5_000 : false,
   });
   const data = globeQuery.data;
   const channels: Channel[] = data?.channels ?? [];
@@ -446,11 +449,11 @@ export default function App() {
   });
   const iss: IssPosition | undefined = issQuery.data;
 
-  // ---------- 热点发现：每 5 分钟拉一次；无数据时返回 []，显示空态不编榜单 ----------
+  // ---------- 热点发现：随首访刷新更新，不周期轮询；无数据时返回 [] ----------
   const hotQuery = useQuery({
     queryKey: ["hot-topics"],
     queryFn: fetchHotTopics,
-    refetchInterval: 5 * 60 * 1000,
+    refetchInterval: () => (data?.refreshing ? 5_000 : false),
     retry: 1,
   });
   const hotTopics: HotTopic[] = hotQuery.data ?? [];
@@ -722,6 +725,7 @@ export default function App() {
       const r = await refreshNews();
       cachedVersion = "";
       await queryClient.invalidateQueries({ queryKey: ["globe"] });
+      await queryClient.invalidateQueries({ queryKey: ["hot-topics"] });
       showToast(
         r.failed.length > 0
           ? `刷新完成：${r.updated.length} 个频道成功，${r.failed.length} 个失败（${r.failed.map((f) => f.id).join(", ")}）`

@@ -47,6 +47,7 @@ beforeAll(async () => {
       PORT: String(PORT),
       DATABASE_PATH: `${DB_DIR}/app.db`,
       RSS_PROXY_URL: "",
+      ENTRY_REFRESH: "off", // 首访刷新会拉 34 个 RSS，冒烟测试不触发
     },
     stdout: "ignore",
     stderr: "ignore",

@@ -33,6 +33,60 @@ import { rememberGroups } from "./readerCoverage";
 export const REFRESH_BUDGET_MS = 110_000;
 
 /**
+ * 首访刷新节流（2026-12-17 Ethan 指令：取消周期自动刷新，
+ * 改为只在首次进入网站时刷新）。
+ * 快照距上次成功刷新不足该间隔时，首访不重复抓取；
+ * 上次首访触发距今不足该间隔时也不重复触发（全失败时 fetchedAt
+ * 不更新，靠这一条防止每个访客都打一轮全量抓取）。
+ * 并发首访由 refreshNews 的 singleflight 合并为一次。
+ */
+export const ENTRY_REFRESH_MIN_INTERVAL_MS = 30 * 60 * 1000;
+
+let lastEntryRefreshStartedAt = 0;
+
+/** 首访是否应触发刷新（纯函数，供单元测试）。 */
+export function shouldEntryRefresh(args: {
+  maxFetchedAt: number;
+  lastEntryStartedAt: number;
+  refreshing: boolean;
+  now: number;
+  minIntervalMs?: number;
+}): boolean {
+  const min = args.minIntervalMs ?? ENTRY_REFRESH_MIN_INTERVAL_MS;
+  if (args.refreshing) return false;
+  if (args.now - args.lastEntryStartedAt < min) return false;
+  if (args.maxFetchedAt > 0 && args.now - args.maxFetchedAt < min) return false;
+  return true;
+}
+
+/**
+ * 首访触发一次后台刷新：满足节流条件才启动，返回刷新 Promise；
+ * 不满足返回 null。调用方不 await 它（首访先拿到现有快照，
+ * 前端凭 refreshing 标志短轮询到新快照为止）。
+ */
+export async function maybeRefreshOnEntry(
+  now: number = Date.now(),
+): Promise<ReturnType<typeof refreshNews> | null> {
+  // 测试/诊断可关（smoke 测试明确不触发真实刷新）；生产默认开。
+  if (process.env.ENTRY_REFRESH === "off") return null;
+  const rows = await db.select().from(channelSnapshots);
+  const maxFetchedAt = rows.reduce((m, r) => Math.max(m, r.fetchedAt), 0);
+  if (
+    !shouldEntryRefresh({
+      maxFetchedAt,
+      lastEntryStartedAt: lastEntryRefreshStartedAt,
+      refreshing: isRefreshing(),
+      now,
+    })
+  ) {
+    return null;
+  }
+  lastEntryRefreshStartedAt = now;
+  console.log(`[entry] first-visit refresh start ${new Date(now).toISOString()}`);
+  return refreshNews();
+}
+
+/**
  * NEW 标记只给全球新闻（2026-12-10 用户定的）：
  * 只有 id === "global" 的频道才算新内容，其他 33 个国家频道
  * 不产生、不保留、不返回 NEW。computeNewUrls 本身不变，
