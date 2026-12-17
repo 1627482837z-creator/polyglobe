@@ -91,6 +91,9 @@ export type ArticleResult = {
   fetchOrigin?: VerdictOrigin;
 };
 
+// Only the worker receives the independent page evidence. Never serialize HTML.
+export const verificationPages = new WeakMap<ArticleResult, { html: string; landing: string }>();
+
 export class ArticleError extends Error {
   status: number;
   code?: UrlFailureCode;
@@ -1464,6 +1467,9 @@ async function finalizeOutcome(
     fetchOrigin: outcome.origin,
     ...(resolved.truncated ? { truncated: true } : {}),
   };
+  if (outcome.origin === "queue" && outcome.fetchAttempts.length === 1) {
+    verificationPages.set(result, { html: resolved.html, landing: resolved.finalUrl });
+  }
   // publishedAt 优先用页面提取的，缺失时不编造
   if (content.publishedAt) result.publishedAt = content.publishedAt;
   if (!outcome.okWritten) {
@@ -1490,7 +1496,7 @@ async function finalizeOutcome(
         },
         origin: outcome.origin,
       });
-      setCached(outcome.cacheKey, result);
+      setCached(outcome.cacheKey, { ...result });
     });
   }
   return result;
@@ -1504,7 +1510,7 @@ async function finalizeOutcome(
 export async function fetchArticle(
   rawUrl: string | null,
   expected?: { title?: string; source?: string },
-  opts?: { force?: boolean; origin?: VerdictOrigin },
+  opts?: { force?: boolean; origin?: VerdictOrigin; requirePage?: boolean },
 ): Promise<ArticleResult> {
   const origin: VerdictOrigin = opts?.origin ?? "user";
   let u: URL;
@@ -1523,7 +1529,7 @@ export async function fetchArticle(
   }
   const key = normalizeUrl(u.toString());
   const cacheKey = `parser-v${ARTICLE_PARSER_VERSION}:${key}`;
-  const cached = getCached(cacheKey);
+  const cached = opts?.requirePage ? null : getCached(cacheKey);
   if (cached) {
     // 缓存命中同样逐请求校验标题，缓存不成为张冠李戴通道
     if (

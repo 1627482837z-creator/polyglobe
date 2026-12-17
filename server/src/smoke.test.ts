@@ -25,11 +25,9 @@ async function waitReady(): Promise<void> {
     try {
       const r = await fetch(`${BASE}/api/health`);
       if (r.ok) {
-        // 健康检查只代表进程已起；内置种子快照是启动后异步写入的，
-        // 须等 globe-data 有数据再开始测，否则第一条用例会撞上空库竞态。
-        const g = await fetch(`${BASE}/api/globe-data`);
-        const b = (await g.json()) as { hasData?: boolean };
-        if (b.hasData) return;
+        const check = new Database(DB_DIR+"/app.db",{readonly:true});
+        try { if (check.query("SELECT 1 FROM vf_candidates LIMIT 1").get()) return; }
+        finally { check.close(); }
       }
     } catch {
       /* 未起来，继续等 */
@@ -47,7 +45,9 @@ beforeAll(async () => {
       PORT: String(PORT),
       DATABASE_PATH: `${DB_DIR}/app.db`,
       RSS_PROXY_URL: "",
-      ENTRY_REFRESH: "off", // 首访刷新会拉 34 个 RSS，冒烟测试不触发
+      VERIFY_QUEUE_ENABLED:"0",
+      ENTRY_REFRESH:"off",
+      NODE_ENV:"test",
     },
     stdout: "ignore",
     stderr: "ignore",
@@ -79,7 +79,7 @@ test("来源诊断按线上去重口径聚合，不写观察记录、不改变�
   } finally { conn.close(); }
 });
 
-test("阅读接口在旧 403 后返回 RSS 正文，来源不匹配时保留原失败", async () => {
+test("公开详情拒绝旧 403 和 RSS 正文，传标题或 force 也不能绕过", async () => {
   const conn = new Database(`${DB_DIR}/app.db`);
   const url = "https://rss-fixture.example.org/railway", source = "Fixture Daily", title = "Station access changes";
   const now = Date.now();
@@ -97,13 +97,16 @@ test("阅读接口在旧 403 后返回 RSS 正文，来源不匹配时保留原�
   const params = new URLSearchParams({ url, title, source });
   const read = () => fetch(`${BASE}/api/article?${params}`);
   const ok = await read();
-  expect(ok.status).toBe(200);
-  expect(await ok.json()).toMatchObject({ contentStatus: "SUCCESS_SUMMARY", summaryKind: "rss-body",
-    summaryOnly: true, paragraphs, fetchAttempts: ["negative-cache", "rss-body"] });
-  params.set("source", "Unrelated media");
-  const mismatch = await read();
-  expect(mismatch.status).toBe(502);
-  expect(await mismatch.json()).toMatchObject({ cachedFailure: true, httpStatus: 403, fetchAttempts: ["negative-cache"] });
+  expect(ok.status).toBe(404);
+  params.set("force","1");
+  expect((await read()).status).toBe(404);
+  expect((await fetch(BASE+"/api/resolve-url?"+params)).status).toBe(404);
+  expect(await (await fetch(BASE+"/api/related-article?"+params)).json()).toEqual({related:null});
+  expect((await fetch(BASE+"/api/track-view", {
+    method:"POST", headers:{"content-type":"application/json"},
+    body:JSON.stringify({channelId:"global",url,title:"未发布的自填标题"}),
+  })).status).toBe(404);
+  expect(await (await fetch(BASE+"/api/hot-topics")).json()).toMatchObject({topics:[]});
 });
 
 describe("GET /api/globe-data", () => {
@@ -118,7 +121,7 @@ describe("GET /api/globe-data", () => {
       channels?: { id: string }[];
     };
     expect(body.unchanged).toBe(false); // 完整载荷里 unchanged 显式为 false
-    expect(body.hasData).toBe(true);
+    expect(body.hasData).toBe(false);
     expect(body.pending).toBe(false);
     expect(typeof body.refreshing).toBe("boolean");
     expect(body.channels?.length).toBe(34);
@@ -144,7 +147,7 @@ describe("POST /api/mark-channel-read", () => {
     expect(r.status).toBe(404);
   });
 
-  test("已知频道返回 updated 行数：有未读时 updated=1，再读 updated=0", async () => {
+  test("原始快照未读不影响已发布集合", async () => {
     // 种子快照导出时已清零 NEW（首次打开不应满屏 NEW），直接在隔离库里
     // 给 cn 写一条未读，再调接口验证“按影响行数返回”的语义。
     const db = new Database(`${DB_DIR}/app.db`);
@@ -162,7 +165,7 @@ describe("POST /api/mark-channel-read", () => {
     const body = (await r.json()) as { ok: boolean; channelId: string; updated: number };
     expect(body.ok).toBe(true);
     expect(body.channelId).toBe("cn");
-    expect(body.updated).toBe(1);
+    expect(body.updated).toBe(0);
     // 再读一次：已无未读，updated=0
     const r2 = await fetch(`${BASE}/api/mark-channel-read`, {
       method: "POST",

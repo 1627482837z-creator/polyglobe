@@ -1,3 +1,5 @@
+import { digest } from "./publicationGate";
+import { stage, publicChannels } from "./publications";
 import { eq } from "drizzle-orm";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -64,13 +66,12 @@ export function shouldEntryRefresh(args: {
  * 不满足返回 null。调用方不 await 它（首访先拿到现有快照，
  * 前端凭 refreshing 标志短轮询到新快照为止）。
  */
-export async function maybeRefreshOnEntry(
+export function maybeRefreshOnEntry(
   now: number = Date.now(),
-): Promise<ReturnType<typeof refreshNews> | null> {
+): ReturnType<typeof refreshNews> | null {
   // 测试/诊断可关（smoke 测试明确不触发真实刷新）；生产默认开。
   if (process.env.ENTRY_REFRESH === "off") return null;
-  const rows = await db.select().from(channelSnapshots);
-  const maxFetchedAt = rows.reduce((m, r) => Math.max(m, r.fetchedAt), 0);
+  const {maxFetchedAt} = sqliteDb.query("SELECT COALESCE(MAX(fetched_at),0) AS maxFetchedAt FROM channel_snapshots").get() as {maxFetchedAt:number};
   if (
     !shouldEntryRefresh({
       maxFetchedAt,
@@ -144,6 +145,7 @@ export type GlobeData =
       unchanged: false;
       version: string;
       asOf: string;
+      serverTime?: number;
       hasData: boolean;
       /** R-12：是否有刷新正在进行（前端据此显示“刷新中”，不把 0 条当成空库）。 */
       refreshing: boolean;
@@ -177,7 +179,31 @@ export function deriveChannelSource(items: NewsItem[]): ChannelSource {
 }
 
 /** 读库拼装当前快照。hasNew 以未读新内容集合为准（单点事实来源）。 */
-export async function getGlobeData(since?: string, opts: { observe?: boolean } = {}): Promise<GlobeData> {
+// Cache only the light projection. Invalidate on local writes, commits by
+// another connection, clock rollback or the first article expiry.
+let projection: {stamp:string; version:string; at:number; until:number; rows:ReturnType<typeof publicChannels>} | undefined;
+export function getGlobeData(since?:string,now=Date.now()):GlobeData {
+  const stamp = JSON.stringify(sqliteDb.query("SELECT total_changes(),data_version FROM pragma_data_version").get());
+  if (!projection || stamp!==projection.stamp || now<projection.at || now>=projection.until) {
+    const rows = publicChannels(now);
+    const dates = rows.flatMap(c=>c.items.map(i=>Date.parse(i.articleVerdictExpiresAt!)));
+    projection = {stamp,rows,at:now,until:Math.min(...dates),version:digest(JSON.stringify(rows))};
+  }
+  const {rows,version} = projection;
+  if (version === since) return { unchanged:true,version };
+  const channels = rows.map(({channelId,items,newUrls}) => {
+    const {id,name,en,kind,lat,lon,lang,supplyLimited} = CHANNEL_MAP[channelId];
+    const fetchedAt = items.map(i=>i.articleCheckedAt!).sort().at(-1) ?? "";
+    return {id,name,en,kind,lat,lon,lang,supplyLimited,fetchedAt,items,newUrls,
+      newCount:newUrls.length, hasNew:!!newUrls.length,source:deriveChannelSource(items)};
+  });
+  return { unchanged:false,version,channels,serverTime:now,
+    asOf:channels.map(c=>c.fetchedAt).sort().at(-1) || new Date(now).toISOString(),
+    hasData:channels.some(c=>c.items.length>0),refreshing:isRefreshing(),pending:false };
+}
+
+// Mixed verdicts and historical labels are for internal observations only.
+export async function candidateSnapshot(since?: string, opts: { observe?: boolean } = {}): Promise<GlobeData> {
   const rows = await db.select().from(channelSnapshots);
   const byId = new Map(rows.map((r) => [r.channelId, r]));
   const maxFetched = rows.reduce((m, r) => Math.max(m, r.fetchedAt), 0);
@@ -606,24 +632,15 @@ async function refreshNewsInner(startedAt: number): Promise<{
           ? computeNewUrls(prevUnread, oldItems, items, Boolean(oldRow))
           : [];
         const hasNew = newUrls.length > 0 ? 1 : 0;
-        await db
-          .insert(channelSnapshots)
-          .values({
-            channelId: ch.id,
-            fetchedAt,
-            itemsJson: JSON.stringify(items),
-            hasNew,
-            newUrlsJson: JSON.stringify(newUrls),
-          })
-          .onConflictDoUpdate({
-            target: channelSnapshots.channelId,
-            set: {
-              fetchedAt,
-              itemsJson: JSON.stringify(items),
-              hasNew,
-              newUrlsJson: JSON.stringify(newUrls),
-            },
-          });
+        // Replacing the feed and retiring the previous candidates must commit together.
+        sqliteDb.transaction(() => {
+          sqliteDb.run(`INSERT INTO channel_snapshots
+            (channel_id,fetched_at,items_json,has_new,new_urls_json) VALUES(?,?,?,?,?)
+            ON CONFLICT(channel_id) DO UPDATE SET fetched_at=excluded.fetched_at,
+            items_json=excluded.items_json,has_new=excluded.has_new,new_urls_json=excluded.new_urls_json`,
+            [ch.id,fetchedAt,JSON.stringify(items),hasNew,JSON.stringify(newUrls)]);
+          stage(ch.id,items,fetchedAt);
+        })();
         if (oldRow) rememberGroups(oldItems, ch.id === "global", oldRow.fetchedAt);
         // Official RSS supplements are kept outside the public channel snapshot.
         try {
@@ -635,7 +652,7 @@ async function refreshNewsInner(startedAt: number): Promise<{
         // 热点发现 A 路：写快照成功后，把该频道 items 逐条记入历史
         // （无关键词的不记；历史写入失败不影响本频道已更新，记日志即可）。
         try {
-          await recordSnapshotHistory(db, ch.id, items, fetchedAt);
+          await recordSnapshotHistory(db, ch.id, items.map(i=>({...i,url:i.canonicalUrl ?? i.originalUrl ?? i.url})), fetchedAt);
         } catch (err) {
           console.warn(`[news] ${ch.id} 热点历史写入失败（不影响快照）：${(err as Error).message}`);
         }

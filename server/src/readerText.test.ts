@@ -86,17 +86,19 @@ test("Arabic reader text and nested encoding", () => {
     expect(normalizeReaderText(s)).toBe(s);
   expect(normalizeReaderText("\\u003c"+escaped)).toStartWith("\\u003c");
 });
-test("cached article and translation input share decoded paragraphs", async () => {
+test("published cache stores decoded paragraphs, translation binds to publication id", async () => {
   const original = globalThis.fetch;
   const url = "https://example.org/story";
   let sent;
+  const publicationId = "pub-v1";
   try {
     globalThis.fetch = (async (_, opts) => {
-      if (opts?.body) sent = JSON.parse(String(opts.body)).paragraphs;
-      return Response.json(opts?.body ? {ok:false} : {paragraphs:[escaped], finalUrl:url});
+      if (opts?.body) sent = JSON.parse(String(opts.body));
+      return Response.json(opts?.body ? {ok:false} : {publicationId,contentStatus:"SUCCESS_FULL",paragraphs:cleanReaderParagraphs([escaped],url),finalUrl:url});
     }) as typeof fetch;
-    const a = await fetchArticle({url,originalUrl:url,title:"test",source:"test"});
-    await translateArticle(url,a.paragraphs,"zh","ar");
-    expect(sent).toEqual(["القاهرة 19."]);
+    const a = await fetchArticle({publicationId,url,originalUrl:url,title:"test",source:"test"});
+    await translateArticle(url,a.paragraphs,"zh","ar",publicationId);
+    expect(sent).toEqual({url,targetLang:"zh",sourceLang:"ar",publicationId});
+    expect(a.paragraphs).toEqual(["القاهرة 19."]);
   } finally { globalThis.fetch = original; }
 });

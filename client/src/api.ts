@@ -9,6 +9,7 @@ export type ReaderState =
   | "unresolvable";
 
 export type NewsItem = {
+  publicationId?: string;
   /** 稳定 id：归一化后的原文/跳转 URL */
   id?: string;
   rank: number;
@@ -147,6 +148,7 @@ export type GlobeData =
       unchanged: false;
       version: string;
       asOf: string;
+      serverTime?: number;
       hasData: boolean;
       /** R-12：是否有刷新正在进行 */
       refreshing: boolean;
@@ -154,7 +156,7 @@ export type GlobeData =
       pending: boolean;
       channels: Channel[];
     }
-  | { unchanged: true; version: string };
+  | { unchanged: true; version: string; refreshing?: boolean };
 
 /** 热点发现：关键词级聚合，突发分数 = 近期 3 小时均速 / 基线 21 小时均速。
  *  reason 与 reasonKind 由服务端按真实计数生成，前端原样展示、不自己编。 */
@@ -185,11 +187,11 @@ export type HotTopic = {
   reasonKind: "views" | "coverage" | "warming";
 };
 
-export async function fetchHotTopics(): Promise<HotTopic[]> {
-  const data = await toJson<{ topics: HotTopic[] }>(
+export async function fetchHotTopics(version:string): Promise<HotTopic[]> {
+  const data = await toJson<{ topics: HotTopic[]; version:string }>(
     await fetch("/api/hot-topics"),
   );
-  return Array.isArray(data.topics) ? data.topics : [];
+  return data.version===version && Array.isArray(data.topics) ? data.topics : [];
 }
 
 /**
@@ -305,6 +307,7 @@ export async function translateArticle(
   paragraphs: string[],
   targetLang: string,
   sourceLang?: string,
+  publicationId?: string,
 ): Promise<{
   translated: string[];
   fromCache: boolean;
@@ -315,7 +318,7 @@ export async function translateArticle(
   const res = await fetch("/api/translate-article", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url, paragraphs, targetLang, sourceLang }),
+    body: JSON.stringify({ url, publicationId, targetLang, sourceLang }),
   });
   return toJson(res);
 }
@@ -354,6 +357,7 @@ export async function fetchRelatedReading(url: string, signal: AbortSignal): Pro
 
 export async function fetchArticle(
   item: {
+    publicationId?:string;
     url: string;
     originalUrl?: string;
     canonicalUrl?: string;
@@ -363,26 +367,8 @@ export async function fetchArticle(
   },
   opts?: { force?: boolean },
 ): Promise<Article> {
-  // 优先用已验证的 canonicalUrl，其次 originalUrl；Google News 中转链接
-  // 永远不作为原文 URL 传给接口——服务端解析失败、没有真实 URL 时
-  // 直接本地失败并说明原因，不发请求。
-  const readUrl = readUrlForItem(item);
-  if (!readUrl) {
-    const err = new Error(
-      item.urlResolveError
-        ? `这篇来自 Google News 中转链接，真实地址解析失败（${item.urlResolveError}），无法在站内阅读`
-        : "这篇来自 Google News 中转链接，真实地址尚未解析出来，无法在站内阅读",
-    ) as Error & { code?: string };
-    err.code = "google-news";
-    throw err;
-  }
-  const q = new URLSearchParams({
-    url: readUrl,
-    title: item.title,
-    source: item.source,
-    // force=1：用户点重试，绕过服务端负缓存强制重新抓取
-    ...(opts?.force ? { force: "1" } : {}),
-  });
+  if (!item.publicationId) throw Error("此报道尚未通过验证");
+  const q = new URLSearchParams({id:item.publicationId});
   const res = await fetch(`/api/article?${q.toString()}`);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -398,10 +384,10 @@ export async function fetchArticle(
     ).cachedFailure;
     throw err;
   }
-  const article = data as Article;
-  const paragraphs = cleanReaderParagraphs(article.paragraphs, article.finalUrl);
-  if (!paragraphs.length) throw new Error("未提取到可读正文，请查看原文。");
-  return { ...article, paragraphs };
+  const article = data as Article & {publicationId?:string};
+  if (article.publicationId!==item.publicationId || article.contentStatus!=="SUCCESS_FULL" ||
+      article.summaryOnly || !article.paragraphs?.length) throw Error("正文版本无效");
+  return article;
 }
 
 /**

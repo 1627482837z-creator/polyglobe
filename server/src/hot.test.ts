@@ -199,6 +199,11 @@ describe("getHotTopics（端到端：构造 24 小时事件）", () => {
       expect(topics[0].viewCount).toBe(2);
       expect(topics[0].reasonKind).toBe("views");
       expect(topics[0].reason).toBe("你最近 3 小时内看了 2 条科技类新闻");
+      const filtered = await getHotTopics(dbLike, now, (_, url) => !url.endsWith("chip-0"));
+      expect(filtered[0].viewCount).toBe(1);
+      expect(filtered[0].recentCount).toBe(11);
+      expect(filtered[0].reason).toBe("你最近 3 小时内看了 1 条科技类新闻");
+      expect(await getHotTopics(dbLike, now, () => false)).toEqual([]);
     } finally {
       dispose();
     }

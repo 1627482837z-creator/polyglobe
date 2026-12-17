@@ -359,13 +359,14 @@ export async function countTopicViews(
   dbLike: DB,
   topic: string,
   nowMs: number,
+  visible?: Visible,
 ): Promise<number> {
   if (!topic) return 0;
   const rows = await dbLike
-    .select({ topicsJson: viewEvents.topicsJson })
+    .select()
     .from(viewEvents)
     .where(gte(viewEvents.createdAt, nowMs - HOT_RECENT_HOURS * 3600_000));
-  return rows.filter((r) => parseJsonArray(r.topicsJson).includes(topic)).length;
+  return rows.filter((r) => (!visible || visible(r.channelId,r.url,r.title)) && parseJsonArray(r.topicsJson).includes(topic)).length;
 }
 
 /**
@@ -380,13 +381,14 @@ export async function countKeywordViews(
   dbLike: DB,
   keyword: string,
   nowMs: number,
+  visible?: Visible,
 ): Promise<number> {
   if (!keyword) return 0;
   const rows = await dbLike
-    .select({ title: viewEvents.title })
+    .select()
     .from(viewEvents)
     .where(gte(viewEvents.createdAt, nowMs - HOT_RECENT_HOURS * 3600_000));
-  return rows.filter((r) => extractTopics(r.title).keywords.includes(keyword)).length;
+  return rows.filter((r) => (!visible || visible(r.channelId,r.url,r.title)) && extractTopics(r.title).keywords.includes(keyword)).length;
 }
 
 /**
@@ -394,9 +396,11 @@ export async function countKeywordViews(
  * 近期 3 小时 vs 基线前 21 小时算突发分数，取前 8 条。
  * 无数据 / 无突发时返回 []（前端显示空态，不编假榜单）。
  */
+type Visible = (channel:string,url:string,title:string,source?:string|null)=>boolean;
 export async function getHotTopics(
   dbLike: DB = db,
   nowMs: number = Date.now(),
+  visible?: Visible,
 ): Promise<HotTopic[]> {
   const windowStart = nowMs - HOT_WINDOW_HOURS * 3600_000;
   const recentStart = nowMs - HOT_RECENT_HOURS * 3600_000;
@@ -418,6 +422,7 @@ export async function getHotTopics(
   };
   const byKeyword = new Map<string, Agg>();
   for (const row of rows) {
+    if (visible && !visible(row.channelId,row.url,row.title,row.source)) continue;
     const keywords = parseJsonArray(row.topicsJson);
     const topics = keywords
       .map((k) => topicOfKeyword(k))
@@ -467,8 +472,8 @@ export async function getHotTopics(
     const topic = agg.topics[0] ?? "";
     // 卡片「浏览 N 次」= 该热点关键词的浏览；理由文案的类别计数单独算，
     // 两者口径不同不混用（3.3-HF1）。
-    const viewCount = await countKeywordViews(dbLike, agg.keyword, nowMs);
-    const categoryViewCount = topic ? await countTopicViews(dbLike, topic, nowMs) : viewCount;
+    const viewCount = await countKeywordViews(dbLike, agg.keyword, nowMs, visible);
+    const categoryViewCount = topic ? await countTopicViews(dbLike, topic, nowMs, visible) : viewCount;
     const channelNames = CHANNELS.filter((c) => agg.channels.has(c.id))
       .slice(0, 3)
       .map((c) => c.name);

@@ -1,0 +1,205 @@
+import { sqliteDb as sql } from "./db";
+import { ArticleError, fetchArticle, type ArticleResult } from "./article";
+import { getFreshVerdict } from "./articleVerdicts";
+import { realUrlKey, clusterChannels } from "./events";
+import { CHANNELS } from "./channels";
+import { normalizeUrl } from "./rss";
+import { assess, DAY, digest, fingerprint, POLICY, type Candidate } from "./publicationGate";
+import type { NewsItem } from "./schema";
+import type { QueueCandidate } from "./verifyQueue";
+
+type Row = Candidate & { fingerprint: string; generation: number; retry_at: number; reason: string | null };
+type Member = Row & { channel: string; metadata: string; seen: number };
+type Publication = Member & { id: string; checked: number; expires: number; proof: string; unread: number };
+
+export function stage(channel: string, items: NewsItem[], seen: number) {
+  sql.transaction(() => {
+    sql.run("DELETE FROM vf_members WHERE channel=?", [channel]);
+    const add = sql.query(`INSERT OR IGNORE INTO vf_candidates
+      (fingerprint,url_key,title,source,claim,discovered,reason) VALUES (?,?,?,?,?,?,?)`);
+    const link = sql.query("INSERT OR IGNORE INTO vf_members VALUES(?,?,?,?)");
+    for (const item of items) {
+      const key = realUrlKey(item) || realUrlKey({ ...item, canonicalUrl: item.url });
+      const c = { url_key: key || item.url, title: item.title, source: item.source, claim: item.claimedPublisherUrl || "" };
+      const fp = fingerprint(c);
+      add.run(fp,c.url_key,c.title,c.source,c.claim,seen,key ? null : "unresolved");
+      const { rank, url, publishedAt, publishedAtKind, publishedAtPrecision, urlSource, canonicalUrl, originalUrl } = item;
+      link.run(channel,fp,JSON.stringify({ rank,url,publishedAt,publishedAtKind,publishedAtPrecision,urlSource,canonicalUrl,originalUrl }),seen);
+    }
+  })();
+}
+
+export function restorePool() {
+  // Audit persisted bytes on startup, outside the request path.
+  auditBodies();
+  for (const r of sql.query("SELECT channel_id,items_json,fetched_at FROM channel_snapshots").all() as
+    {channel_id:string;items_json:string;fetched_at:number}[]) {
+    stage(r.channel_id,JSON.parse(r.items_json),r.fetched_at);
+  }
+}
+
+const members = " FROM vf_members m JOIN vf_candidates c USING(fingerprint) ";
+const published = members + `JOIN vf_publications p USING(fingerprint)
+  JOIN vf_bodies b ON b.id=p.id WHERE p.policy=? AND p.checked<=? AND p.expires>?
+  AND m.seen>? AND c.reason='pass'`;
+function seal(fp:string, checked:number, expires:number, proof:string) {
+  return digest(JSON.stringify([POLICY,fp,checked,expires,proof]));
+}
+function valid(r: Publication) {
+  if (r.fingerprint !== fingerprint(r) || r.id !== seal(r.fingerprint,r.checked,r.expires,r.proof)) return false;
+  try {
+    const p = JSON.parse(r.proof);
+    return p.full === true && /^[a-f0-9]{64}$/.test(p.completeTextHash) &&
+      p.landing && p.title && p.publisher && p.strategy && p.score >= .82 &&
+      p.paragraphs >= 3 && p.chars >= 220 && p.pollution === 0 && p.hash?.length === 64 &&
+      r.expires <= r.checked + DAY;
+  } catch { return false; }
+}
+function eligible(now:number,fp?:string) {
+  return (sql.query("SELECT c.*,m.channel,m.metadata,m.seen,p.*" + published +
+    (fp ? " AND p.fingerprint=?" : "")+" ORDER BY m.channel,m.rowid").all(POLICY,now,now,now-DAY,...(fp ? [fp] : [])) as Publication[]).filter(valid);
+}
+
+// The queue sees the entire active pool, including never-published items.
+// Legacy ok rows do not grant eligibility or suppress new verification.
+export function queueChannels(now=Date.now()) {
+  const ready = new Set(eligible(now).map(r => r.fingerprint));
+  const rows = sql.query("SELECT c.*,m.*" + members + "WHERE m.seen>? ORDER BY m.rowid").all(now-DAY) as Member[];
+  const groups = new Map(CHANNELS.map(ch => [ch.id, [] as NewsItem[]]));
+  for (const r of rows) {
+    const item: NewsItem & { fingerprint:string } = { ...JSON.parse(r.metadata),source:r.source,title:r.title,fingerprint:r.fingerprint };
+    item.readerState = r.reason === "unresolved" ? "unresolvable" : ready.has(r.fingerprint)
+      ? "verified-full" : r.retry_at > now ? "verified-failed" : "unverified";
+    groups.get(r.channel)?.push(item);
+  }
+  return Array.from(groups, ([id,items]) => ({id,items}));
+}
+
+export async function verifyCandidate(c: QueueCandidate, read = fetchArticle) {
+  const start = Date.now();
+  const row = sql.query("SELECT c.*" + members + `WHERE c.url_key=? AND c.title=? AND c.source=?
+    AND (? IS NULL OR c.fingerprint=?) AND c.retry_at<=? AND m.seen>? AND (c.reason IS NULL OR c.reason!='unresolved') ORDER BY m.rowid LIMIT 1`)
+    .get(c.key,c.title,c.source,c.fingerprint ?? null,c.fingerprint ?? null,start,start-DAY) as Row | null;
+  if (!row || eligible(start,row.fingerprint).length) return {fetchAttempts:["cache"]};
+  const fp = row.fingerprint;
+  const generation = row.generation + 1;
+  sql.run("UPDATE vf_candidates SET generation=? WHERE fingerprint=?", [generation,fp]);
+  let a: ArticleResult | undefined, error: unknown;
+  try {
+    a = await read(c.url,{title:c.title,source:c.source},{origin:"queue",requirePage:true});
+  } catch (e) { error = e; }
+  const verdict = await getFreshVerdict(c.key);
+  const now = Date.now();
+  let result:ReturnType<typeof assess> | undefined;
+  if(a) {
+    try { result = assess(row,a); }
+    catch { result = {reason:"missing-evidence"}; }
+  }
+  const reason = result?.reason === "summary" ? "summary/" + (verdict?.category ?? "no-content") :
+    result?.reason ?? (error instanceof ArticleError ? error.category : null) ?? "queue-error";
+  const checked = now;
+  const expires = Math.min(now+DAY,verdict?.expiresAt ?? now+DAY);
+  const retry = verdict?.verdict === "failed"
+    ? Math.max(verdict.expiresAt,verdict.retryAfterUntil ?? 0)
+    : now + (reason === "queue-error" || error ? 1 : 6)*3600000;
+  const committed = sql.transaction(() => {
+    const accepted = sql.run(`UPDATE vf_candidates SET reason=?,retry_at=? WHERE fingerprint=? AND generation=?
+      AND EXISTS(SELECT 1 FROM vf_members WHERE fingerprint=? AND seen>?)`,
+      [reason,reason === "pass" ? 0 : retry,fp,generation,fp,now-DAY]);
+    if (!accepted.changes) {
+      sql.run("INSERT INTO vf_attempts(fingerprint,checked,policy,reason) VALUES(?,?,?,?)",[fp,checked,POLICY,"superseded"]);
+      return false;
+    }
+    sql.run("INSERT INTO vf_attempts(fingerprint,checked,policy,reason) VALUES(?,?,?,?)",[fp,checked,POLICY,reason]);
+    sql.run("DELETE FROM vf_publications WHERE fingerprint=?", [fp]);
+    if (result?.reason === "pass") {
+      const body = JSON.stringify(result.article);
+      const proof = JSON.stringify({...result.proof,hash:digest(body)});
+      const id = seal(fp,checked,expires,proof);
+      sql.run("INSERT INTO vf_bodies VALUES(?,?)",[id,body]);
+      sql.run("INSERT INTO vf_publications VALUES(?,?,?,?,?,?,?)",[fp,id,checked,expires,POLICY,proof,row.reason === "pass" ? 0 : 1]);
+    }
+    return true;
+  })();
+  if (error) throw error;
+  if (!committed) throw new ArticleError(409,"obsolete candidate","no-content",{fetchAttempts:a?.fetchAttempts,fetchOrigin:a?.fetchOrigin});
+  if (!result || result.reason !== "pass") throw new ArticleError(422,reason,"no-content",{
+    fetchAttempts:a?.fetchAttempts,fetchOrigin:a?.fetchOrigin,
+  });
+  return a!;
+}
+
+export function auditBodies(now=Date.now()) {
+  const rows = sql.query("SELECT id FROM vf_publications WHERE expires>? AND policy=?").all(now,POLICY) as {id:string}[];
+  for(const {id} of rows) readPublished(id,now);
+}
+
+export function prunePublications(now=Date.now()) {
+  sql.transaction(() => {
+    sql.run("DELETE FROM vf_publications WHERE expires<=? OR policy<>?",[now,POLICY]);
+    sql.run("DELETE FROM vf_bodies WHERE NOT EXISTS (SELECT 1 FROM vf_publications p WHERE p.id=vf_bodies.id)");
+    sql.run("DELETE FROM vf_exposure WHERE seen<?",[now-DAY]);
+  })();
+}
+export function markPublishedRead(channel:string) {
+  if (channel !== "global") return 0;
+  return sql.run("UPDATE vf_publications SET unread=0 WHERE unread=1 AND fingerprint IN (SELECT fingerprint FROM vf_members WHERE channel='global')").changes ? 1 : 0;
+}
+
+export function publicChannels(now=Date.now()) {
+  const groups = new Map(CHANNELS.map(ch => [ch.id, [] as NewsItem[]]));
+  const unread = new Set<string>();
+  const rows = eligible(now);
+  for (const r of rows) {
+    const m = JSON.parse(r.metadata);
+    const expires = Math.min(r.expires,r.seen+DAY);
+    const item: NewsItem = {
+      rank:m.rank, title:r.title, source:r.source, url:r.url_key, id:r.id, publicationId:r.id,
+      originalUrl:r.url_key,canonicalUrl:r.url_key,sourceDomain:new URL(r.url_key).hostname,
+      publishedAt:m.publishedAt,publishedAtKind:m.publishedAtKind,publishedAtPrecision:m.publishedAtPrecision,
+      urlStatus:"resolved",urlSource:m.urlSource, readerState:"verified-full",readable:true, articleReadable:true,
+      articleVerdict:"verified-readable",articleCheckedAt:new Date(r.checked).toISOString(),
+      articleVerdictExpiresAt:new Date(expires).toISOString(),
+    };
+    groups.get(r.channel)?.push(item);
+    if (r.channel === "global" && r.unread) unread.add(r.id);
+  }
+  const clustered = clusterChannels(Array.from(groups,([channelId,items])=>({channelId,items})));
+  return clustered.map(({channelId,items}) => ({
+    channelId, items:items.map((it,i)=>({...it,rank:i+1})),
+    newUrls:channelId === "global" ? items.filter(i=>unread.has(i.publicationId!)).map(i=>normalizeUrl(i.url)) : [],
+  }));
+}
+
+export function readPublished(id:string,now=Date.now()) {
+  const r = sql.query("SELECT c.*,m.channel,m.metadata,m.seen,p.*,b.body" + published + " AND p.id=? LIMIT 1")
+    .get(POLICY,now,now,now-DAY,id) as (Publication & {body:string})|null;
+  if (!r || !valid(r)) return null;
+  if (digest(r.body) !== JSON.parse(r.proof).hash) {
+    sql.transaction(() => {
+      sql.run("DELETE FROM vf_publications WHERE id=?",[id]);
+      sql.run("UPDATE vf_candidates SET reason='integrity',retry_at=0 WHERE fingerprint=?",[r.fingerprint]);
+    })();
+    return null;
+  }
+  return {...JSON.parse(r.body) as ArticleResult,fetchAttempts:["verified-cache"]};
+}
+
+export function exposure(page:string,id:string) {
+  if (!/^[a-z0-9-]{12,64}$/i.test(page)) return false;
+  return sql.run("INSERT OR IGNORE INTO vf_exposure VALUES(?,?,?)",[page,id,Date.now()]).changes === 1;
+}
+export function publicationStats(now=Date.now()) {
+  const rows = sql.query("SELECT DISTINCT c.fingerprint,c.reason" + members + "WHERE m.seen>?").all(now-DAY) as Row[];
+  const failures:Record<string,number> = {};
+  for(const r of rows) if(r.reason && r.reason!=="pass") failures[r.reason]=(failures[r.reason]??0)+1;
+  const live = new Set(eligible(now).map(r=>r.fingerprint));
+  const listed = publicChannels(now).flatMap(c=>c.items);
+  const exposed = new Set((sql.query("SELECT DISTINCT publication FROM vf_exposure WHERE seen>?").all(now-DAY) as {publication:string}[]).map(r=>r.publication));
+  const aggregate = sql.query("SELECT COUNT(*) AS discovered,COUNT(DISTINCT url_key) AS distinctUrls FROM vf_candidates").get();
+  return {policy:POLICY,scope:"active-24h",aggregate,unresolved:rows.filter(r=>r.reason==="unresolved").length,
+    pending:rows.filter(r=>!r.reason).length,stale:rows.filter(r=>r.reason==="pass" && !live.has(r.fingerprint)).length,
+    collected:rows.length,checked:rows.filter(r=>r.reason && r.reason!=="unresolved").length,
+    passed:rows.filter(r=>r.reason==="pass").length,publishable:live.size,listed:listed.length,
+    displayed:listed.filter(i=>exposed.has(i.publicationId!)).length,failures};
+}

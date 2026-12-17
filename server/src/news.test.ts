@@ -7,7 +7,7 @@ import {
   mergeSupplements,
   normalizeTitleForMatch,
   refreshNews,
-  getGlobeData,
+  candidateSnapshot,
   shouldEntryRefresh,
   ENTRY_REFRESH_MIN_INTERVAL_MS,
 } from "./news";
@@ -34,27 +34,27 @@ test("增量列表跟随失败、补录摘要、恢复全文及自然过期", as
   const row = async () => (await overlayVerdicts([entry]))[0];
   try {
     await recordVerdict([url], { verdict: "ok" });
-    const initial = await getGlobeData();
+    const initial = await candidateSnapshot();
     expect((await row()).readerState).toBe("verified-full");
     await recordVerdict([url], { verdict: "failed", category: "blocked", httpStatus: 403 });
-    const failed = await getGlobeData(initial.version);
+    const failed = await candidateSnapshot(initial.version);
     expect(failed.unchanged).toBe(false);
     const bad = await row();
     expect(bad.readerState).toBe("verified-failed");
     await updateVerdictSummary([url], "rss-description");
-    const summary = await getGlobeData(failed.version);
+    const summary = await candidateSnapshot(failed.version);
     expect(summary.unchanged).toBe(false);
     expect((await row()).readerState).toBe("summary-only");
-    expect((await getGlobeData(summary.version)).unchanged).toBe(true);
+    expect((await candidateSnapshot(summary.version)).unchanged).toBe(true);
     await recordVerdict([url], { verdict: "ok" });
-    const recovered = await getGlobeData(summary.version);
+    const recovered = await candidateSnapshot(summary.version);
     expect(recovered.unchanged).toBe(false);
     const [good] = await overlayVerdicts([bad]);
     expect(good.readerState).toBe("verified-full");
     expect(good.articleHttpStatus).toBeUndefined();
     expect(good.articleFailureLabel).toBeUndefined();
     sqliteDb.run("UPDATE article_verdicts SET expires_at=0 WHERE url_key=?", [url]);
-    expect((await getGlobeData(recovered.version)).unchanged).toBe(false);
+    expect((await candidateSnapshot(recovered.version)).unchanged).toBe(false);
     const [expired] = await overlayVerdicts([good]);
     expect(expired.readerState).toBe("unverified");
     expect(expired.articleVerdict).toBeUndefined();

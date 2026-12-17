@@ -246,6 +246,7 @@ function parseRss(xml: string, opts: RssOptions = {}): RssItem[] {
     items.push({
       rank: 0, title, url: link, source, ...time,
       ...(opts.sourceId === "google-news" ? {
+        claimedPublisherUrl: block.match(/<source\b[^>]*\burl=["'](https?:\/\/[^"']+)["']/i)?.[1],
         coverage: isGroup ? coverageLinks(description, { title, url: link, source }) : [],
       } : {}),
       // Keep the publisher's body out of the short description and public snapshot.

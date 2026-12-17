@@ -3,12 +3,9 @@ import { regions } from "./channelRegions";
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   fetchArticle,
-  fetchRelatedReading,
   fetchGlobeData,
   fetchHotTopics,
   fetchIssPosition,
-  getReaderState,
-  readUrlForItem,
   markChannelRead,
   normalizeUrl,
   refreshNews,
@@ -21,7 +18,6 @@ import {
   type HotTopic,
   type IssPosition,
   type NewsItem,
-  type RelatedReading,
   type TranslateStats,
 } from "./api";
 import type { GlobeLayers, QualityTier } from "./Globe";
@@ -29,7 +25,7 @@ import { spaceViewLayers } from "./spaceView";
 import { bands, rateBand, readLayers, readView, viewLink, type Controls } from "./globeV3";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ReaderBody } from "./ReaderBody";
-import { RelatedReport } from "./RelatedReport";
+import { usePublished, useExposures } from "./usePublished";
 import {
   DEFAULT_NEWS_FILTER,
   filterNews,
@@ -37,7 +33,6 @@ import {
   relativeTime,
   sanitizeNewsFilter,
   sourceCounts,
-  type LinkKindFilter,
   type NewsFilter,
   type TimeFilter,
 } from "./newsFilter";
@@ -132,11 +127,15 @@ let cachedVersion = "";
 let cachedData: Extract<GlobeData, { unchanged: false }> | null = null;
 
 async function fetchGlobeCached(): Promise<Extract<GlobeData, { unchanged: false }>> {
+  const receivedAt=Date.now();
   const data = await fetchGlobeData(cachedVersion || undefined);
   if (data.unchanged) {
     if (!cachedData) throw new Error("无缓存数据");
+    if (data.refreshing !== undefined && data.refreshing !== cachedData.refreshing)
+      cachedData = {...cachedData,refreshing:data.refreshing};
     return cachedData;
   }
+  Object.assign(data,{receivedAt});
   cachedData = data;
   cachedVersion = data.version;
   return data;
@@ -177,82 +176,11 @@ function fmtTleAge(ms?: number): string {
   return `TLE 约 ${Math.round(ms / 3600000)} 小时前更新`;
 }
 
-/** 站内阅读失败码中文说明（与服务端 resolveUrl.ts 的 failureCode 对应）。 */
-function failureLabel(code: string): string {
-  const map: Record<string, string> = {
-    "google-news": "Google News 中转链接",
-    "invalid-url": "链接无效",
-    "http-error": "原文站返回错误",
-    timeout: "抓取超时",
-    blocked: "原文站拒绝访问",
-    "rate-limited": "原文站限流",
-    "not-found": "原文不存在",
-    "server-error": "原文站服务器错误",
-    network: "网络错误",
-    "title-mismatch": "标题不一致",
-    "no-content": "未提取到正文",
-    "js-required": "页面依赖 JavaScript",
-    paywall: "疑似付费墙",
-  };
-  return map[code] ?? code;
-}
-
-
-/** 阶段3.4：五态徽章唯一渲染（详情卡/全球头条流/阅读弹窗共用），
- * 口径与计数同源 getReaderState；待验证拆已解析/直连，失败写原因，
- * 摘要永不冒充全文。 */
-const LINK_KIND_LABEL: Record<string, string> = {
-  verified: "链接已抓取验证",
-  resolved: "真实地址已解析，正文未验证",
-  "title-matched": "标题补链，正文未验证",
-  "direct-unverified": "直连原文地址，未抓取验证",
-  unresolvable: "尚无真实原文地址",
-};
-
 function fullReadHint(item: NewsItem) {
-  const at = item.articleCheckedAt ? fmtTime(item.articleCheckedAt) : "";
-  return (at ? at + " 验证时可读全文" : "上次验证时可读全文") + "，当前结果以打开后为准";
+  return "正文已验证并缓存 · " + fmtTime(item.articleCheckedAt);
 }
-
-function ReaderStateBadge({ item }: { item: NewsItem }) {
-  const queryClient = useQueryClient();
-  const st = getReaderState(item);
-  // 阶段1.5：徽章悬停带真实域名与链接证据等级，点击前知道去哪、是否已验证
-  const tip = item.linkDomain
-    ? `原文域名：${item.linkDomain}${item.linkKind ? `（${LINK_KIND_LABEL[item.linkKind] ?? item.linkKind}）` : ""}`
-    : undefined;
-  // Only show a related-reading hint after the reader has actually loaded it.
-  // Never trigger a network request for a list badge or change verification counts.
-  if (st === "verified-failed" || (st === "summary-only" && !item.articleFeedBody)) {
-    const match = queryClient.getQueryData<RelatedReading | null>(["related-reading", readUrlForItem(item)]);
-    if (match) {
-      const reason = [item.articleFailureLabel, item.articleHttpStatus].filter(Boolean).join(" ");
-      return <span className="badge-pending"
-        title={[`原文域名：${item.linkDomain ?? item.source}`, reason, `相关报道来自 ${match.source}`].filter(Boolean).join(" · ")}>
-        {st === "summary-only" ? "原站摘要" : item.articleHttpStatus === 403 || item.articleHttpStatus === 401
-          ? "原站受限" : "原文不可读"} · 有相关报道
-      </span>;
-    }
-  }
-  if (st === "verified-failed")
-    return (
-      <span className="badge-failed" title={tip}>
-        {item.articleFailureLabel ?? "抓取失败"}
-        {item.articleHttpStatus ? ` ${item.articleHttpStatus}` : ""}
-      </span>
-    );
-  if (st === "verified-full") {
-    const older = item.articleCheckedAt && Date.now() - Date.parse(item.articleCheckedAt) >= 3600000;
-    return <span className="badge-readable" title={[tip, fullReadHint(item)].filter(Boolean).join(" · ")}>{older ? "曾验证全文" : "已验证全文"}</span>;
-  }
-  if (st === "summary-only") return <span className="badge-summary" title={tip}>{item.articleFeedBody ? "RSS 正文" : "仅摘要"}</span>;
-  if (st === "unverified")
-    return (
-      <span className="badge-pending" title={tip}>
-        {item.urlStatus === "direct" ? "直连" : "已解析"}
-      </span>
-    );
-  return <span className="badge-external" title={tip}>外链</span>;
+function ReaderStateBadge({item}: {item:NewsItem}) {
+  return <span className="badge-readable" title={fullReadHint(item)}>已验证全文</span>;
 }
 
 /** 阶段1.4：同事件聚合徽章。只标注不隐藏独立报道；悬停看参与媒体与聚类依据。 */
@@ -267,24 +195,6 @@ function EventBadge({ item }: { item: NewsItem }) {
       同一事件 · {item.eventSize} 家媒体
     </span>
   );
-}
-
-function LocalReading() {
-  const [text, setText] = useState("");
-  return <details className="local-reading">
-    <summary>粘贴自己可访问的原文，在本页阅读</summary>
-    <p>仅在当前窗口显示，不上传。关闭、重试或切换报道后清除。</p>
-    {text ? <>
-      <button className="btn small" onClick={() => setText("")}>清除粘贴内容</button>
-      <p dir="auto" style={{whiteSpace:"pre-wrap"}}>{text}</p>
-    </> : <form onSubmit={e => {
-      e.preventDefault();
-      setText(String(new FormData(e.currentTarget).get("body") ?? "").trim());
-    }}>
-      <textarea name="body" aria-label="粘贴原文" rows={5} required spellCheck={false} autoComplete="off" dir="auto"/>
-      <button type="submit" className="btn small">本地阅读</button>
-    </form>}
-  </details>;
 }
 
 export default function App() {
@@ -432,12 +342,10 @@ export default function App() {
   const globeQuery = useQuery({
     queryKey: ["globe"],
     queryFn: fetchGlobeCached,
-    // 取消周期轮询（2026-12-17 Ethan 指令：只在首次进入时刷新）；
-    // 仅当首访/手动刷新正在进行时短轮询，拿到新快照即停。
-    refetchInterval: (query) =>
-      query.state.data?.refreshing ? 5_000 : false,
+    refetchInterval: query => query.state.data?.refreshing ? 5_000 : false,
   });
-  const data = globeQuery.data;
+  const data = usePublished(globeQuery.data);
+  useExposures(data?.version);
   const channels: Channel[] = data?.channels ?? [];
 
   const issQuery = useQuery({
@@ -449,11 +357,12 @@ export default function App() {
   });
   const iss: IssPosition | undefined = issQuery.data;
 
-  // ---------- 热点发现：随首访刷新更新，不周期轮询；无数据时返回 [] ----------
+  // ---------- 热点发现：随发布版本更新；无数据时返回 []，显示空态不编榜单 ----------
   const hotQuery = useQuery({
-    queryKey: ["hot-topics"],
-    queryFn: fetchHotTopics,
-    refetchInterval: () => (data?.refreshing ? 5_000 : false),
+    queryKey: ["hot-topics",data?.version],
+    queryFn: () => fetchHotTopics(data!.version),
+    enabled:!!data,
+    refetchInterval: () => data?.refreshing ? 5_000 : false,
     retry: 1,
   });
   const hotTopics: HotTopic[] = hotQuery.data ?? [];
@@ -547,9 +456,6 @@ export default function App() {
   }, []);
 
   // ---------- 站内阅读 ----------
-  // 优先读 canonicalUrl，其次 originalUrl（见 api.ts readUrlForItem）；
-  // Google News 条目解析成功后带 canonicalUrl；解析失败没有真实 URL，
-  // fetchArticle 直接本地失败并说明原因、不发请求。
   const articleRequest = useRef(0);
   const openArticle = useCallback(
     (item: NewsItem, opts?: { force?: boolean; channelId?: string; track?: boolean }) => {
@@ -610,13 +516,6 @@ export default function App() {
     closeReader();
     void openDetail(r.channelId);
   }, [reader, closeReader, openDetail]);
-  const retryArticle = useCallback(() => {
-    // 退出动画期间 reader 已置 null，用 ref 里留住的最后一次内容重试
-    const r = reader ?? lastReaderRef.current;
-    if (!r) return;
-    // 重试 = 强制重新抓取，绕过负缓存（负缓存期内普通点击不打原文站）
-    openArticle(r.item, { force: true, track: false });
-  }, [reader, openArticle]);
 
   // ---------- 阅读弹窗正文翻译（2026-12-10 收窄新增） ----------
   // targetLang 在这里先声明：下面的 handleTranslateArticle 要用，
@@ -663,6 +562,7 @@ export default function App() {
         r.article.paragraphs,
         targetLang,
         channelLangOf(r.item),
+        r.item.publicationId,
       );
       if (request !== readerRequest.current) return;
       if (!res.ok) {
@@ -722,16 +622,12 @@ export default function App() {
     setRefreshing(true);
     showToast("正在刷新新闻…");
     try {
-      const r = await refreshNews();
-      cachedVersion = "";
-      await queryClient.invalidateQueries({ queryKey: ["globe"] });
-      await queryClient.invalidateQueries({ queryKey: ["hot-topics"] });
-      showToast(
-        r.failed.length > 0
-          ? `刷新完成：${r.updated.length} 个频道成功，${r.failed.length} 个失败（${r.failed.map((f) => f.id).join(", ")}）`
-          : `刷新完成：${r.updated.length} 个频道已更新`,
-        r.failed.length > 0 ? "error" : "success",
-      );
+      await refreshNews();
+      await Promise.all([
+        queryClient.invalidateQueries({queryKey:["globe"]}),
+        queryClient.invalidateQueries({queryKey:["hot-topics"]}),
+      ]);
+      showToast("已提交后台采集，全文验证通过后会自动更新。","success");
     } catch (err) {
       showToast(`刷新失败：${(err as Error).message}`, "error");
     } finally {
@@ -770,33 +666,20 @@ export default function App() {
   useEffect(() => {
     if (reader) lastReaderRef.current = reader;
   }, [reader]);
-  const renderDetailChannel = detailChannel ?? lastDetailChannelRef.current;
-  const renderReader = reader ?? lastReaderRef.current;
-  const failedItem = renderReader?.status === "error" ? renderReader.item : undefined;
-  const relatedUrl = renderReader && (failedItem || (renderReader.article?.summaryOnly &&
-    renderReader.article.summaryKind !== "rss-body")) ? readUrlForItem(renderReader.item) : null;
-  const coverage = useQuery({
-    queryKey: ["related-reading", relatedUrl],
-    queryFn: ({ signal }) => fetchRelatedReading(relatedUrl!, signal),
-    enabled: !!reader && !!relatedUrl, retry: false, staleTime: 3 * 60_000,
-    refetchOnWindowFocus: false, refetchOnReconnect: false,
-  });
-  const related = relatedUrl ? coverage.data : null;
-  const alternatives = useMemo(() => {
-    if (!failedItem?.eventId) return [];
-    const seen = new Set([readUrlForItem(failedItem) ?? failedItem.url]);
-    return channels.flatMap(c => c.items).filter(i => {
-      if (i.eventId !== failedItem.eventId || i.source === failedItem.source ||
-          i.source === related?.source || !["verified-full", "summary-only", "unverified"].includes(getReaderState(i))) return false;
-      const url = readUrlForItem(i);
-      if (!url || seen.has(url)) return false;
-      seen.add(url);
-      return true;
-    }).slice(0, 3);
-  }, [channels, failedItem, related]);
+  const renderDetailChannel = detailChannel ?? channels.find(c=>c.id===lastDetailChannelRef.current?.id);
+  const current = reader ?? lastReaderRef.current;
+  const renderReader = current && channels.some(c=>c.items.some(i=>i.publicationId===current.item.publicationId)) ? current : null;
+  useLayoutEffect(()=>{
+    if (data && reader && !renderReader) {
+      articleRequest.current++;
+      readerRequest.current++;
+      lastReaderRef.current=null;
+      setReader(null);
+    }
+  },[data,reader,renderReader]);
   // 阶段3.1 筛选：纯前端展示过滤，偏好持久化；不改变翻译队列
   // （翻译仍按频道全量可见标题）、未读与浏览上报。
-  const newsFilter = prefs.filter;
+  const newsFilter = useMemo(()=>({...prefs.filter,states:[],linkKind:"all" as const}),[prefs.filter]);
   const updateFilter = useCallback(
     (patch: Partial<NewsFilter>) =>
       setPrefs((p) => ({ ...p, filter: { ...p.filter, ...patch } })),
@@ -811,27 +694,6 @@ export default function App() {
     () => sourceCounts(renderDetailChannel?.items ?? []),
     [renderDetailChannel],
   );
-  // 五态计数（阶段1.3第一批）：互斥、和=总数；摘要永不计入全文。
-  const detailCounts = useMemo(() => {
-    const items = renderDetailChannel?.items ?? [];
-    const counts = {
-      verifiedFull: 0,
-      summaryOnly: 0,
-      verifiedFailed: 0,
-      unverified: 0,
-      unresolvable: 0,
-    };
-    for (const it of items) {
-      const st = getReaderState(it);
-      if (st === "verified-full") counts.verifiedFull++;
-      else if (st === "summary-only") counts.summaryOnly++;
-      else if (st === "verified-failed") counts.verifiedFailed++;
-      else if (st === "unverified") counts.unverified++;
-      else counts.unresolvable++;
-    }
-    const feedLabel = items.some(it => it.articleFeedBody) ? "RSS 补充" : "仅摘要";
-    return { ...counts, feedLabel };
-  }, [renderDetailChannel]);
   const globalChannel = channels.find((c) => c.id === "global");
   // 全球流只同步时间筛选（简约不堆控件），来源/状态筛选仅详情卡。
   const globalItems = useMemo(
@@ -938,7 +800,7 @@ export default function App() {
     // 切换目标语言：旧语言译文全部作废，重新翻译
     translationsRef.current = {};
     setTranslations({});
-  }, [targetLang]);
+  }, [targetLang,data?.version]);
 
   // 每次渲染记下当前可见的三处标题；翻译 effect 只在选语言 / 开详情时读它。
   // 注意详情区用 detailChannel（detailId 派生），不用 renderDetailChannel：
@@ -1288,7 +1150,7 @@ export default function App() {
           e.stopPropagation();
           openDetail(c.id);
         }}
-        aria-label={`查看${c.name}头条`}
+        disabled={!c.items.length} aria-label={`查看${c.name}头条`}
       >
         查看头条
       </button>
@@ -1308,7 +1170,7 @@ export default function App() {
   const timeline = useMemo(()=>channels.map(c=>({
     channel:c,items:filterNews(c.items,{...DEFAULT_NEWS_FILTER,time:newsFilter.time}).items,
   })),[channels,newsFilter.time]);
-  const globeChannels = useMemo(()=>timeline.map(({channel:c,items})=>{
+  const globeChannels = useMemo(()=>timeline.filter(t=>t.items.length>0).map(({channel:c,items})=>{
     let ok=0,total=0;
     if(prefs.layers.rates) for(const item of items){
       const status=translations[item.url]?.status;
@@ -1549,17 +1411,9 @@ export default function App() {
         </div>
       )}
 
-      {/* 空快照明示（2026-12-10 加）：拉取失败时绝不只显示“暂无数据”/ 0 条，
-          要让演示的人一眼看出是“没拉到”，而不是“本来就没新闻”。 */}
+
       {!globeQuery.isLoading && data && !data.pending && totalItems === 0 && (
-        <div className="notice notice-error">
-          新闻快照为空：刚才没能从 Google News 拉到新闻，很可能是这台电脑直连不上
-          Google News（需要打开代理软件，如 Clash Verge，服务端会自动识别），
-          或网络暂时不通。点“立即刷新”重试；刷新成功前请勿以此状态演示。
-          <button className="btn small" onClick={handleRefresh}>
-            立即刷新重试
-          </button>
-        </div>
+        <div className="notice" role="status">暂无通过全文验证的报道，验证完成后会自动显示。</div>
       )}
 
       {/* 移动端抽屉遮罩：点遮罩关闭任一抽屉；窄屏时 z-index 62，高于顶栏（60）、低于侧栏抽屉（65）。
@@ -1794,7 +1648,7 @@ export default function App() {
                   <button
                     key={it.url}
                     type="button"
-                    className="stream-item pg-reveal"
+                    className="stream-item pg-reveal" data-publication={it.publicationId}
                     style={{ "--i": Math.min(idx, 10) } as CSSProperties}
                     onClick={() => openGlobalItem(it)}
                     aria-label={`${showTitle(it)}，${it.source}`}
@@ -1815,7 +1669,8 @@ export default function App() {
                   </button>
                 ))}
                 {!globalChannel && <div className="empty">暂无数据</div>}
-                {globalChannel && globalItems.length === 0 && (
+                {globalChannel && !globalChannel.items.length && <div className="empty">暂无已验证的全球头条</div>}
+                {globalChannel && globalChannel.items.length>0 && globalItems.length === 0 && (
                   <div className="empty">当前时间筛选下无条目
                     <button type="button" className="chip" onClick={() => updateFilter({ time: "all" })}>清除时间筛选</button>
                   </div>
@@ -1846,7 +1701,7 @@ export default function App() {
                       >
                         <button
                           type="button"
-                          className="hot-item"
+                          className="hot-item" data-publication={t.representative?.item.publicationId}
                           onClick={() => openHotTopic(t)}
                           aria-label={`${showHotText(t.representativeTitle, hotTitleKey(t))}，${t.reason}`}
                         >
@@ -1935,7 +1790,7 @@ export default function App() {
                 </h2>
                 <div className="detail-meta">
                   更新于 {fmtTime(renderDetailChannel.fetchedAt)} · {renderDetailChannel.en}
-                  {` · 已验证全文 ${detailCounts.verifiedFull} · ${detailCounts.feedLabel} ${detailCounts.summaryOnly} · 待验证 ${detailCounts.unverified} · 已验证失败 ${detailCounts.verifiedFailed} · 无法解析 ${detailCounts.unresolvable} / 共 ${renderDetailChannel.items.length} 篇`}
+                  {" · 仅展示已验证全文"}
                   {targetLang !== "orig" && <> · {translateRateText}</>}
                 </div>
                 {renderDetailChannel.supplyLimited && (
@@ -1945,10 +1800,10 @@ export default function App() {
                 )}
                 <div className="detail-filters">
                   <div className="filter-row" role="group" aria-label="排序">
-                    {([["readable", "已验证优先"], ["rank", "按排名"], ["latest", "最新"]] as const).map(([v, label]) => (
+                    {([["readable", "默认排序"], ["rank", "按排名"], ["latest", "最新"]] as const).map(([v, label]) => (
                       <button key={v} type="button" className={`chip ${newsFilter.sort === v ? "active" : ""}`}
                         aria-pressed={newsFilter.sort === v} onClick={() => updateFilter({ sort: v })}
-                        title={v === "readable" ? "已验证全文在前，其次待验证（已解析/直连），其余在后" : v === "latest" ? "仅 exact 时间参与新旧排序，其余沉底" : undefined}>{label}</button>
+                        title={v === "readable" ? "仅展示已验证全文" : v === "latest" ? "仅 exact 时间参与新旧排序，其余沉底" : undefined}>{label}</button>
                     ))}
                     <span className="filter-count">筛后 {detailItems.length} / 共 {detailFilterResult.total} 篇</span>
                     {isFilterActive(newsFilter) && (
@@ -1972,13 +1827,6 @@ export default function App() {
                       <span className="filter-note">另有 {detailFilterResult.dateOnlyExcluded} 条仅有日期未计入小时筛选</span>
                     )}
                   </div>
-                  <div className="filter-row" role="group" aria-label="阅读状态筛选">
-                    {([["verified-full", `已验证全文 ${detailCounts.verifiedFull}`], ["summary-only", `${detailCounts.feedLabel} ${detailCounts.summaryOnly}`], ["unverified", `待验证 ${detailCounts.unverified}`], ["verified-failed", `已验证失败 ${detailCounts.verifiedFailed}`], ["unresolvable", `无法解析 ${detailCounts.unresolvable}`]] as const).map(([v, label]) => (
-                      <button key={v} type="button" className={`chip ${newsFilter.states.includes(v) ? "active" : ""}`}
-                        aria-pressed={newsFilter.states.includes(v)}
-                        onClick={() => updateFilter({ states: newsFilter.states.includes(v) ? newsFilter.states.filter((x) => x !== v) : [...newsFilter.states, v] })}>{label}</button>
-                    ))}
-                  </div>
                   <div className="filter-row" role="group" aria-label="来源筛选">
                     <button type="button" className={`chip ${newsFilter.sources.length === 0 ? "active" : ""}`}
                       aria-pressed={newsFilter.sources.length === 0} onClick={() => updateFilter({ sources: [] })}>全部来源</button>
@@ -1990,12 +1838,7 @@ export default function App() {
                       </button>
                     ))}
                   </div>
-                  <div className="filter-row" role="group" aria-label="链接类型筛选">
-                    {([["all", "全部类型"], ["direct-unverified", "直连"], ["resolved", "已解析"], ["title-matched", "标题补链"], ["verified", "链接已验证"], ["unresolvable", "无法解析"]] as [LinkKindFilter, string][]).map(([v, label]) => (
-                      <button key={v} type="button" className={`chip ${newsFilter.linkKind === v ? "active" : ""}`}
-                        aria-pressed={newsFilter.linkKind === v} onClick={() => updateFilter({ linkKind: v })}>{label}</button>
-                    ))}
-                  </div>
+
                 </div>
               </div>
               <button className="icon-btn" onClick={closeDetail} aria-label="关闭">
@@ -2017,18 +1860,9 @@ export default function App() {
                   <button
                     type="button"
                     className={`detail-link${highlight?.channelId === renderDetailChannel.id && highlight.url === it.url ? " detail-highlight" : ""}`}
-                    data-detail-url={it.url}
+                    data-detail-url={it.url} data-publication={it.publicationId}
                     onClick={() => openArticle(it, { channelId: renderDetailChannel.id })}
-                    title={(() => {
-                      const st = getReaderState(it);
-                      if (st === "verified-failed")
-                        return `已验证抓取失败：${it.articleFailureLabel ?? "抓取失败"}${it.articleHttpStatus ? `（HTTP ${it.articleHttpStatus}）` : ""}，负缓存有效期内点开不重复请求原文站，阅读弹窗里点重试可强制重新抓取`;
-                      if (st === "verified-full") return fullReadHint(it);
-                      if (st === "summary-only") return it.articleFeedBody ? "可读媒体 RSS 正文，未核实网页全文" : "全文抓取失败，仅有合格摘要（非全文）";
-                      if (st === "unverified")
-                        return "已拿到真实地址，正文尚未验证，点开在站内尝试阅读原文（原站可能反爬/付费墙）";
-                      return "这篇的真实地址解析失败，站内读不了正文，点开会明确说明原因";
-                    })()}
+                    title={fullReadHint(it)}
                   >
                     <span className="detail-rank">{it.rank}</span>
                     {detailNewUrls.has(normalizeUrl(it.url)) && (
@@ -2073,18 +1907,7 @@ export default function App() {
                 {renderReader.channelId ? (channels.find(c => c.id === renderReader.channelId)?.name ?? renderReader.channelId) + "频道" : "站内阅读"}
               </span>
               <span role="status">
-                {renderReader.status === "ready" && renderReader.article ? (
-                    renderReader.article.summaryOnly ? (
-                      <span className="badge-summary">{renderReader.article.summaryKind === "rss-body" ? "RSS 正文" : related ? "原站摘要" : "仅摘要"}</span>
-                    ) : (
-                      <span className="badge-readable">已验证全文</span>
-                    )
-                  ) : renderReader.status === "error" ? (
-                    related ? <span className="badge-pending">有相关报道</span>
-                      : <span className="badge-failed">{renderReader.failureCode === "blocked" ? "原站受限" : "暂不可读"}</span>
-                  ) : (
-                    <span className="badge-pending">正在核实</span>
-                  )}
+                {renderReader.status==="ready" ? "已验证全文" : renderReader.status==="error" ? "暂不可读" : "正在读取缓存"}
               </span>
               <button type="button" className="btn small reader-size" aria-pressed={largeText}
                 aria-label="大字阅读" title="大字阅读" onClick={() => setLargeText(v => !v)}>大字</button>
@@ -2190,16 +2013,6 @@ export default function App() {
                 )}
                 {renderReader.status === "ready" && renderReader.article && (
                   <>
-                    {renderReader.article.summaryOnly && (
-                      <div className="reader-feed-note">
-                        <span role="status">{renderReader.article.summaryKind === "rss-body"
-                          ? "以下正文来自媒体 RSS，内容可能与网页全文有差异。"
-                          : related ? <>原站提供了 RSS 摘要，下方还有 <bdi>{related.source}</bdi> 的相关报道。</>
-                          : "目前只能显示媒体 RSS 提供的摘要。"}</span>
-                        <button type="button" className="btn small" onClick={retryArticle}>重试网页全文</button>
-                        <details><summary>网页抓取详情</summary>{renderReader.article.fullTextFailure ?? "原因未知"}</details>
-                      </div>
-                    )}
                     {renderReader.article.images.length > 0 && (
                       <img
                         className="reader-img"
@@ -2225,38 +2038,10 @@ export default function App() {
                       {renderReader.article.canonicalUrl &&
                         renderReader.article.canonicalUrl !== renderReader.article.finalUrl &&
                         `（规范地址：${new URL(renderReader.article.canonicalUrl).hostname}）`}
-                      {renderReader.article.summaryKind === "rss-body" ? "（来源为媒体 RSS）"
-                        : renderReader.article.summaryOnly ? "（以上为 RSS 摘要，非全文）" : "（站内为服务端提炼的正文，可能略有删减）"}
                     </div>
                   </>
                 )}
-                {renderReader.status === "error" && (
-                  <div className="reader-error">
-                    <div className="reader-feed-note">
-                      <span role="status">{renderReader.failureCode === "blocked"
-                        ? "原站限制了服务器读取，可直接打开原文。"
-                        : renderReader.failureCode ? failureLabel(renderReader.failureCode) : "暂时无法读取全文"}</span>
-                      <div className="reader-actions">
-                        <a className="btn small"
-                          href={readUrlForItem(renderReader.item) ?? renderReader.item.url}
-                          target="_blank" rel="noreferrer">打开原文</a>
-                        <button type="button" className="btn small" onClick={retryArticle}>重试</button>
-                      </div>
-                      {renderReader.error && <details><summary>查看请求详情</summary><p>{renderReader.error}</p></details>}
-                    </div>
-                  </div>
-                )}
-                {relatedUrl && coverage.isFetching && !related && (
-                  <div className="related-loading" role="status">正在查找其他媒体的相关报道…</div>
-                )}
-                {related && <RelatedReport key={JSON.stringify([related.article.finalUrl, targetLang])}
-                  report={related} targetLang={targetLang} sourceLang={channelLangOf(renderReader.item)} />}
-                {alternatives.length > 0 && !coverage.isFetching && <section className="reader-related">
-                  <strong>其他媒体的同题报道</strong>
-                  {alternatives.map(i => <button key={i.url} className="btn small"
-                    onClick={() => openArticle(i)}><ReaderStateBadge item={i} /> {i.source} · {i.title}</button>)}
-                </section>}
-                {(failedItem || relatedUrl) && <LocalReading key={renderReader.item.url}/>}
+                {renderReader.status==="error" && <div role="alert" className="reader-error">此报道暂不可用，请返回列表。</div>}
               </div>
             </div>
             {/* 移动端卡死修复：阅读弹窗底部关闭按钮不分状态（加载中/失败态

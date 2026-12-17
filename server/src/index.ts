@@ -1,26 +1,30 @@
-import { cleanReaderParagraphs } from "./readerText";
+import { auditBodies, readPublished, exposure, publicationStats, restorePool, prunePublications, queueChannels, markPublishedRead } from "./publications";
+import { SUPPORTED_LANGS, UnsupportedLanguageError, translateArticle, translateTitles } from "./translate";
+import { getSourceHealth } from "./directSources";
+import type { ChannelPayload } from "./news";
+
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { ArticleError, contentStatusForCategory } from "./article";
-import { fetchReaderArticle } from "./publisherFeed";
-import { relatedReading } from "./relatedReading";
+
+
+
 import { getCurrentsShadowComparison } from "./currents";
 import { CHANNELS, CHANNEL_MAP } from "./channels";
 import { db, sqliteDb } from "./db";
 import { enrichHotTopics, getHotTopics, recordView } from "./hot";
-import { getReaderObservationSummary } from "./readerObservation";
+
 import { readerHealth } from "./readerHealth";
 import { explainEnabled, judgeEligibility, selectFocusEvents } from "./explain";
 import { generateExplanation, persistExplanation } from "./explainGenerate";
 import { computeObjectiveSignals } from "./explainSignals";
-import { resolveArticleUrl } from "./resolveUrl";
-import { getGlobeData, loadSeedSnapshot, markChannelRead, refreshNews, hasAnySnapshot, isRefreshing, maybeRefreshOnEntry } from "./news";
+
+import { getGlobeData, loadSeedSnapshot, refreshNews, hasAnySnapshot, isRefreshing, maybeRefreshOnEntry } from "./news";
 import { normalizeUrl } from "./rss";
 import { scanVerifyQueue, setVerifySnapshotProvider, startVerifyQueue, verifyQueue } from "./verifyQueue";
 import { describeProxy, resolveProxyConfig } from "./rss";
-import { getSourceHealth, probePendingSources, recordArticleOutcome } from "./directSources";
+
 import { getIssPosition, refreshTleCache } from "./tle";
-import { SUPPORTED_LANGS, UnsupportedLanguageError, translateArticle, translateTitles, validateArticleTranslateInput } from "./translate";
+
 import { dbFileExists, runMigrations } from "./db";
 
 const PORT = Number(process.env.PORT ?? 3000);
@@ -31,19 +35,11 @@ runMigrations();
 
 // Diagnostics must not cause a refresh, add observation rows or trigger probes.
 async function readHealthSnapshot() {
-  const snapshot = await getGlobeData(undefined, { observe: false });
+  const snapshot = await getGlobeData();
   if (snapshot.unchanged) throw new Error("缺少新闻快照");
   return { asOf: snapshot.asOf, generatedAt: new Date().toISOString(), ...readerHealth(snapshot.channels) };
 }
-let readerReport: { expires: number; result: ReturnType<typeof readHealthSnapshot> } | undefined;
-function currentReaderHealth() {
-  if (!readerReport || Date.now() >= readerReport.expires) {
-    const result = readHealthSnapshot();
-    readerReport = { expires: Date.now() + 15_000, result };
-    result.catch(() => { if (readerReport?.result === result) readerReport = undefined; });
-  }
-  return readerReport.result;
-}
+const currentReaderHealth = readHealthSnapshot;
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -61,7 +57,7 @@ const MIME: Record<string, string> = {
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8" },
+    headers: { "Cache-Control":"no-store", "Content-Type": "application/json; charset=utf-8" },
   });
 }
 
@@ -111,8 +107,53 @@ async function proxyToVite(req: Request): Promise<Response> {
 }
 
 const verifyQueueStatusHits = new Map<string, number>();
+// EventSource carries revision hashes only. One shared poll regardless of client count.
+const watchers = new Set<ReadableStreamDefaultController<Uint8Array>>();
+const encoder = new TextEncoder();
+function publicationStream() {
+  let handle: ReadableStreamDefaultController<Uint8Array>;
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      handle = controller;
+      controller.enqueue(encoder.encode("data: "+snapshot().version+"\n\n"));
+      watchers.add(controller);
+    },
+    cancel(){ watchers.delete(handle); },
+  }), {headers:{"Content-Type":"text/event-stream","Cache-Control":"no-store","X-Accel-Buffering":"no"}});
+}
+let revision = "", sent = 0;
+setInterval(()=>{
+  if (!watchers.size) return;
+  let next = "unavailable";
+  try { next = snapshot().version; } catch { /* revoke the client lease */ }
+  if (revision === next && Date.now()-sent<15000) return;
+  revision = next;
+  sent = Date.now();
+  const bytes = encoder.encode("data: "+revision+"\n\n");
+  for (const w of watchers) {
+    try { w.enqueue(bytes); } catch { watchers.delete(w); }
+  }
+},2000).unref();
+
+function snapshot() {
+  const g = getGlobeData();
+  if (g.unchanged) throw Error("missing snapshot");
+  return g;
+}
+function member(id: string) {
+  return snapshot().channels.flatMap(c=>c.items).find(i=>i.publicationId===id);
+}
+function visibleTopics(channels:ChannelPayload[]) {
+  const map = new Map(channels.flatMap(c=>c.items.map(i=>[c.id+"|"+normalizeUrl(i.url),i] as const)));
+  return getHotTopics(db,Date.now(),(channel,url,title,source)=>{
+    const it = map.get(channel+"|"+url);
+    return !!it && it.title===title && (source===undefined || it.source===source);
+  });
+}
+const unavailable = () => json({error:"此报道已下线或尚未通过验证。"},404);
 const server = Bun.serve({
   port: PORT,
+  ...(process.env.NODE_ENV === "test" ? {hostname:"127.0.0.1"} : {}),
   // 新闻刷新 / TLE 拉取 / 翻译批量都可能超过 10 秒：默认 idleTimeout=10 会掐断请求
   idleTimeout: 120,
   async fetch(req) {
@@ -120,42 +161,27 @@ const server = Bun.serve({
     const { pathname } = url;
     try {
       // ---- REST API（1:1 对应原项目 5 个动作）----
+      if (pathname === "/api/publication-events" && req.method === "GET") {
+        return publicationStream();
+      }
       if (pathname === "/api/globe-data" && req.method === "GET") {
         const since = url.searchParams.get("since") ?? undefined;
-        // 首访刷新（2026-12-17 Ethan 指令：取消周期自动刷新，只在首次
-        // 进入网站时刷新）：无 since 的请求即页面首次加载，后台触发一次
-        // 刷新（节流+singleflight 见 news.ts maybeRefreshOnEntry），
-        // 本次先返回现有快照，前端凭 refreshing 标志短轮询取新快照。
-        // 带 since 的增量轮询不触发，避免轮询本身变成自动刷新。
         if (!since) {
-          // 只 await 触发判定（一次库查询），不 await 刷新本身；
-          // 这样本次快照的 refreshing 标志准确，前端才知道要短轮询。
-          const entryRefresh = await maybeRefreshOnEntry().catch((err) => {
-            console.error("[entry] refresh trigger failed", err);
-            return null;
-          });
-          if (entryRefresh) {
-            void entryRefresh
-              .then(() => scanVerifyQueue())
-              .catch((err) => console.error("[entry] refresh failed", err));
-          }
+          const refresh = maybeRefreshOnEntry();
+          if (refresh) void refresh.then(()=>scanVerifyQueue()).catch(console.error);
         }
-        const data = await getGlobeData(since);
-        return json(data);
+        const data = getGlobeData(since);
+        return json(data.unchanged ? {...data,refreshing:isRefreshing()} : data);
       }
       if (pathname === "/api/refresh-news" && req.method === "POST") {
-        const result = await refreshNews();
-        void scanVerifyQueue();
-        return json(result);
+        if (!isRefreshing()) void refreshNews().then(()=>scanVerifyQueue()).catch(console.error);
+        return json({queued:true,updated:[],failed:[]},202);
       }
       if (pathname === "/api/mark-channel-read" && req.method === "POST") {
         const body = (await req.json().catch(() => ({}))) as { channelId?: string };
         if (!body.channelId) return json({ error: "缺少 channelId" }, 400);
-        const r = await markChannelRead(body.channelId);
-        // R-07：未知频道 404；已知频道按影响行数返回（无快照行时 updated=0）
-        return r.known
-          ? json({ ok: true, channelId: body.channelId, updated: r.updated })
-          : json({ error: `未知频道 ${body.channelId}` }, 404);
+        if (!CHANNEL_MAP[body.channelId]) return json({error:"未知频道"},404);
+        return json({ok:true,channelId:body.channelId,updated:markPublishedRead(body.channelId)});
       }
       if (pathname === "/api/translate-titles" && req.method === "POST") {
         const body = (await req.json().catch(() => ({}))) as {
@@ -173,7 +199,16 @@ const server = Bun.serve({
         if (body.items.length > 50)
           return json({ error: "单次最多翻译 50 条标题" }, 400);
         try {
+          const g = snapshot();
+          const topics = body.items.some(i=>i.url.startsWith("hot-")) ? await visibleTopics(g.channels) : [];
+          const allowed = new Map(g.channels.flatMap(c=>c.items.map(i=>[c.id+"|"+i.url,i.title] as const)));
+          for(const t of topics) {
+            allowed.set(t.channelId+"|hot-kw:"+t.channelId+":"+t.keyword,t.keyword);
+            allowed.set(t.channelId+"|hot-title:"+t.channelId+":"+t.representativeTitle,t.representativeTitle);
+          }
+          if(body.items.some(i=>!i.title || allowed.get(i.channelId+"|"+i.url)!==i.title)) return unavailable();
           const result = await translateTitles(body.items, body.targetLang);
+          if(snapshot().version!==g.version) return unavailable();
           return json(result);
         } catch (err) {
           if (err instanceof UnsupportedLanguageError) {
@@ -196,16 +231,13 @@ const server = Bun.serve({
         if (!body.url || typeof body.url !== "string")
           return json({ error: "缺少 url" }, 400);
         if (!body.targetLang) return json({ error: "缺少 targetLang" }, 400);
-        const inputError = validateArticleTranslateInput(body.paragraphs);
-        if (inputError) return json({ error: inputError }, 400);
+        const id = (body as {publicationId?:string}).publicationId;
+        if (!id || !member(id)) return unavailable();
+        const article = readPublished(id);
+        if (!article || article.finalUrl!==body.url) return unavailable();
         try {
-          const result = await translateArticle(
-            body.url,
-            body.paragraphs as string[], // 上行校验已保证 string[] 且不超限
-            body.targetLang,
-            body.sourceLang ?? "en",
-          );
-          return json(result);
+          const result = await translateArticle(article.finalUrl,article.paragraphs,body.targetLang,body.sourceLang ?? "en");
+          return member(id) ? json(result) : unavailable();
         } catch (err) {
           if (err instanceof UnsupportedLanguageError) {
             return json({ error: err.message, supported: SUPPORTED_LANGS }, 400);
@@ -213,87 +245,26 @@ const server = Bun.serve({
           throw err;
         }
       }
-      if (pathname === "/api/related-article" && req.method === "GET") {
-        return json({ related: await relatedReading(url.searchParams.get("url")) });
-      }
+      if (pathname === "/api/related-article") return json({related:null});
+      if (pathname === "/api/resolve-url") return unavailable();
       if (pathname === "/api/article" && req.method === "GET") {
-        try {
-          const data = await fetchReaderArticle(
-            url.searchParams.get("url"),
-            {
-              title: url.searchParams.get("title") ?? undefined,
-              source: url.searchParams.get("source") ?? undefined,
-            },
-            // force=1：用户点重试，绕过负缓存强制重新抓取
-            { force: url.searchParams.get("force") === "1" },
-          );
-          recordArticleOutcome(url.searchParams.get("source") ?? undefined, data.contentStatus === "SUCCESS_FULL");
-          return json({ ...data, paragraphs: cleanReaderParagraphs(data.paragraphs, data.finalUrl) });
-        } catch (err) {
-          recordArticleOutcome(url.searchParams.get("source") ?? undefined, false);
-          if (err instanceof ArticleError) {
-            return json(
-              {
-                error: err.message,
-                code: err.code ?? null,
-                category: err.category ?? null,
-                httpStatus: err.httpStatus ?? null,
-                cachedFailure: err.cachedFailure ?? false,
-                // P0.2-1 失败路径留痕透传（与成功响应同名字段）
-                fetchAttempts: err.fetchAttempts ?? null,
-                fetchOrigin: err.fetchOrigin ?? null,
-                contentStatus: contentStatusForCategory(err.category),
-                verdictExpiresAt: err.verdictExpiresAt ?? null,
-              },
-              err.status,
-            );
-          }
-          throw err;
-        }
+        const id = url.searchParams.get("id");
+        if (!id || !member(id)) return unavailable();
+        const article = readPublished(id);
+        return article ? json({...article,publicationId:id}) : unavailable();
       }
-      // URL 解析服务（诊断用）：只解析不提正文，返回最终 URL / canonical /
-      // 标题与失败分类；Google News 链接先签名解析真实 URL 再校验。
-      if (pathname === "/api/resolve-url" && req.method === "GET") {
-        const r = await resolveArticleUrl(url.searchParams.get("url"), {
-          title: url.searchParams.get("title") ?? undefined,
-          source: url.searchParams.get("source") ?? undefined,
-        });
-        if (r.status === "failed") {
-          return json(
-            {
-              status: "failed",
-              url: r.url,
-              failureCode: r.failureCode,
-              failureReason: r.failureReason,
-              googleNewsUrl: r.googleNewsUrl ?? null,
-              canonicalUrl: r.canonicalUrl ?? null,
-              sourceDomain: r.sourceDomain ?? null,
-              urlResolveStatus: r.urlResolveStatus ?? null,
-              urlResolveError: r.urlResolveError ?? null,
-            },
-            502,
-          );
-        }
-        return json({
-          status: "ok",
-          url: r.url,
-          finalUrl: r.finalUrl,
-          canonicalUrl: r.canonicalUrl ?? null,
-          googleNewsUrl: r.googleNewsUrl ?? null,
-          sourceDomain: r.sourceDomain ?? null,
-          urlResolveStatus: r.urlResolveStatus ?? null,
-          title: r.title,
-        });
+      if (pathname === "/api/publication-stats" && req.method === "GET") return json(publicationStats());
+      if (pathname === "/api/exposure" && req.method === "POST") {
+        const {page,ids} = await req.json() as {page:string;ids:string[]};
+        if (typeof page!=="string" || !Array.isArray(ids) || ids.length>100) return json({ok:false},400);
+        const live = new Set(snapshot().channels.flatMap(c=>c.items.map(i=>i.publicationId)));
+        for(const id of ids) if(typeof id==="string" && live.has(id)) exposure(page,id);
+        return json({ok:true});
       }
-      // 热点发现：按 3 小时 vs 前 21 小时算突发分数，取前 8 条。
-      // 无数据 / 无突发时返回 []（前端显示“数据积累中”，不编假榜单）。
       if (pathname === "/api/hot-topics" && req.method === "GET") {
-        const rawTopics = await getHotTopics(db, Date.now());
-        // 阶段3.3：代表文章回连当前真实条目，中转链接不冒充原文；
-        // 回连不到 representative=null，前端明确降级开频道。
-        const globe = await getGlobeData();
-        const topics = globe.unchanged ? rawTopics : enrichHotTopics(rawTopics, globe.channels);
-        return json({ topics, generatedAt: new Date().toISOString() });
+        const g = snapshot();
+        const topics = enrichHotTopics(await visibleTopics(g.channels),g.channels).filter(t=>t.representative);
+        return json({topics:snapshot().version===g.version ? topics : [],version:g.version,generatedAt:new Date().toISOString()});
       }
       // 阶段2.1a 解释资格判定（无 LLM）：开关 EXPLAIN_ENABLED 默认关，
       // 关时只回 enabled:false，新闻主链与阶段1一致；开时对重点事件
@@ -307,7 +278,7 @@ const server = Bun.serve({
         const allItems = globe.channels.flatMap((c) => c.items);
         const channelOf = new Map(globe.channels.flatMap((c) => c.items.map((i) => [i.url, c.id] as const)));
         const byUrl = new Map(allItems.map((i) => [i.url, i]));
-        const topics = await getHotTopics(db, Date.now());
+        const topics = await visibleTopics(globe.channels);
         const hotItems = topics
           .map((t) => byUrl.get(t.representativeUrl))
           .filter((i): i is NonNullable<typeof i> => Boolean(i));
@@ -346,7 +317,7 @@ const server = Bun.serve({
             hotDetail: hotTopic,
           });
         }
-        return json({ enabled: true, events, generatedAt: new Date().toISOString() });
+        return json({ enabled: true, events:globe.version===snapshot().version ? events : [], generatedAt: new Date().toISOString() });
       }
       // 浏览上报（热点发现 B 路）：点开单篇新闻时记一次。
       // 只收 channelId/url/title，不收 IP、不登录、不存用户标识；
@@ -375,7 +346,9 @@ const server = Bun.serve({
         } catch {
           return json({ ok: false, recorded: false, reason: "url 无效，已丢弃" });
         }
-        const r = await recordView(db, body.channelId, body.url, body.title.slice(0, 200), Date.now());
+        const it = snapshot().channels.find(c=>c.id===body.channelId)?.items.find(i=>i.url===body.url && i.title===body.title);
+        if(!it) return unavailable();
+        const r = await recordView(db,body.channelId,it.url,it.title.slice(0,200),Date.now());
         return json({ ok: true, recorded: r.recorded });
       }
       if (pathname === "/api/iss-position" && req.method === "GET") {
@@ -395,14 +368,11 @@ const server = Bun.serve({
         if (url.searchParams.get("reader") === "1") {
           return json({ sources, supplyLimitedChannels, reader: await currentReaderHealth() });
         }
-        if (url.searchParams.get("probe") === "pending") {
-          return json({ sources, supplyLimitedChannels, pendingProbe: await probePendingSources() });
-        }
         return json({ sources, supplyLimitedChannels });
       }
       // 阶段3.3 只读观察摘要：五态快照与 verified-full 进出事件（只读诊断）。
       if (pathname === "/api/reader-observation" && req.method === "GET") {
-        return json(getReaderObservationSummary(sqliteDb));
+        return json(publicationStats());
       }
       // P0.2-2 后台验证队列只读状态：不进 UI、不返回 URL/标题/域名列表、
       // 无写入控制；轻量限速（同 IP 2 秒一次，内存计数不落库）。
@@ -432,13 +402,10 @@ const server = Bun.serve({
       return new Response("Not found", { status: 404 });
     } catch (err) {
       console.error("[server]", err);
-      return json({ error: (err as Error).message || "服务器内部错误" }, 500);
+      return json({ error:"服务器内部错误" },500);
     }
   },
 });
-
-// 周期自动刷新已取消（2026-12-17 Ethan 指令）：只在首次进入网站时
-// 刷新（见 /api/globe-data 首访触发），手动“立即刷新”入口保留。
 
 // ---- 启动：先用内置快照兜底（库为空时），再决定要不要立即拉一次新闻 ----
 // 顺序：快照（随代码提交，离线也有内容）→ 库仍为空才首次拉取（需代理/出网）。
@@ -460,18 +427,16 @@ const server = Bun.serve({
     }
   }
   // P0.2-2 队列接线：开关默认关，关闭期间扫描/派发零执行
+  restorePool();
+  prunePublications();
+  setInterval(()=>{ prunePublications(); auditBodies(); },15*60_000).unref();
   setVerifySnapshotProvider(async () => {
-    const globe = await getGlobeData();
-    if (globe.unchanged) return { channels: [], hotKeys: [] };
-    const topics = enrichHotTopics(await getHotTopics(db, Date.now()), globe.channels);
-    const hotKeys = topics
-      .map((t) => t.representative?.realUrl)
-      .filter((u): u is string => Boolean(u))
-      .map((u) => normalizeUrl(u));
-    return { channels: globe.channels, hotKeys };
+    const channels = queueChannels();
+    const topics = enrichHotTopics(await getHotTopics(db,Date.now()),channels);
+    return {channels,hotKeys:topics.flatMap(t=>t.representative?.realUrl ? [normalizeUrl(t.representative.realUrl)] : [])};
   });
   startVerifyQueue(isRefreshing);
-  refreshTleCache().then((ok) =>
+  if (process.env.NODE_ENV !== "test") refreshTleCache().then((ok) =>
     console.log(`[boot] TLE cache ${ok ? "已更新" : "更新失败（之后按需重试）"}`),
   );
 })();

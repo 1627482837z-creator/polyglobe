@@ -1,3 +1,4 @@
+import { verifyCandidate } from "./publications";
 /**
  * P0.2-2 后台正文验证队列（方案定稿 PLAN-P0.2-2-FINAL）。
  *
@@ -11,7 +12,7 @@
  * 周期复扫 15min。信号量让行 active>=3 暂停派发。
  * 预算以持久化派发事件重启恢复；覆盖率四统计防分母美化。
  */
-import { ArticleError, fetchArticle, isArticleFetchInFlight } from "./article";
+import { ArticleError, isArticleFetchInFlight } from "./article";
 import {
   getVerdictsByKeys,
   loadDispatchEvents,
@@ -45,6 +46,7 @@ export function verifyQueueEnabled(
 }
 
 export type QueueCandidate = {
+  fingerprint?: string;
   key: string;
   url: string;
   title: string;
@@ -140,7 +142,7 @@ function realUrlOf(item: NewsItem): string | null {
  * channelIds 并集、标题冲突计数（不静默吞掉）。
  */
 export function buildCandidates(
-  channels: { id: string; items: NewsItem[] }[],
+  channels: { id: string; items: (NewsItem & { fingerprint?: string })[] }[],
   hotKeys: string[],
   domainStats: Map<string, { failed: number; total: number }>,
   now: number,
@@ -187,7 +189,7 @@ export function buildCandidates(
       const existing = byKey.get(key);
       if (!existing) {
         byKey.set(key, {
-          key, url, title: item.title, source: item.source,
+          key, url, title: item.title, source: item.source, fingerprint: item.fingerprint,
           tier, channelIds: [ch.id], sortKey,
           demoted: demotedFor(url), enqueuedAt: now,
         });
@@ -200,6 +202,7 @@ export function buildCandidates(
         existing.sortKey = sortKey;
         existing.title = item.title;
         existing.source = item.source;
+        existing.fingerprint = item.fingerprint;
         existing.url = url;
       } else if (existing.title !== item.title) {
         mergedTitleConflict++;
@@ -531,12 +534,13 @@ export const verifyQueue = new VerifyQueue({
   isRefreshing: () => false, // index.ts 注入真实值
   fetchLoad: () => articleFetchLoad(),
   isInFlight: (url) => isArticleFetchInFlight(url),
-  fetch: async (c) => {
-    const r = await fetchArticle(
-      c.url, { title: c.title, source: c.source }, { origin: "queue" });
-    return r;
+  fetch: verifyCandidate,
+  verdictsForKeys: async (keys) => {
+    const verdicts = await getVerdictsByKeys(keys);
+    // Publication evidence controls positive caching. Never bypass a negative verdict.
+    for (const [key,v] of verdicts) if (v.verdict === "ok") verdicts.delete(key);
+    return verdicts;
   },
-  verdictsForKeys: (keys) => getVerdictsByKeys(keys),
   domainStats: () => recentDomainVerdictStats(),
   persistDispatch: (at, key) => recordDispatchEvent(at, key),
   loadDispatch: () => loadDispatchEvents(),
