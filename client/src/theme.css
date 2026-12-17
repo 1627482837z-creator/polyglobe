@@ -537,8 +537,20 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
 .reader-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: var(--space-3); }
 .reader-actions .btn, .reader-translate-bar .btn { min-height: 36px; }
 .reader-actions .btn { text-decoration: none; }
+.reader-feed-note .reader-actions { margin: 0; }
+.related-loading { color: var(--secondary); font-size: var(--fs-control); }
+.related-report { margin-top: 20px; border-top: 1px solid var(--glass-border); padding-top: 18px; }
+.related-source, .related-controls {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+  font-size: var(--fs-control); line-height: 1.55;
+}
+.related-source bdi { font-weight: 650; }
+.related-source a { margin-inline-start: auto; color: var(--accent); }
+.related-report h3 { margin: 10px 0; font-size: 1.2em; line-height: 1.45; text-wrap: pretty; }
+.related-controls { color: var(--muted); font-size: var(--fs-meta); margin-bottom: 16px; }
+.related-controls .btn { min-height: 36px; }
 .local-reading, .reader-related { margin-top: var(--space-4); }
-.reader-error summary { cursor: pointer; color: var(--accent); }
+.reader-error summary, .local-reading summary { cursor: pointer; color: var(--accent); }
 .local-reading textarea { display: block; box-sizing: border-box; width: 100%; margin-bottom: var(--space-2); font: inherit; }
 .reader-related .btn { display: block; white-space: normal; text-align: start; overflow-wrap: anywhere; margin-top: 6px; }
 

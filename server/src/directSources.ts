@@ -685,6 +685,21 @@ export type DirectCandidate = {
 // Publisher directories: https://www.scmp.com/rss and https://news.sky.com/info/rss.
 // These feeds only supplement existing stories, never add or reorder headlines.
 const READER_FEEDS = [
+  // Only publisher-supplied text, matched back to the exact article URL.
+  // A section feed is shared across all channels and individual reader clicks.
+  ...[
+    ["NYRegion", "nyregion/"], ["Politics", "us/politics/"], ["US", "us/(?!politics/)"],
+    ["World", "world/"], ["Business", "business/"], ["Technology", "technology/"],
+  ].map(([section, path]) => ({
+    label: "nyt-" + section.toLowerCase() + "-rss", source: "The New York Times",
+    url: "https://rss.nytimes.com/services/xml/rss/nyt/" + section + ".xml",
+    article: new RegExp("^https://(?:www\\.)?nytimes\\.com/\\d{4}/\\d{2}/\\d{2}/" + path, "i"),
+  })),
+  ...["us-news", "world", "uk-news", "media", "technology", "business", "music"].map(section => ({
+    label: "guardian-" + section + "-rss", source: "The Guardian",
+    url: "https://www.theguardian.com/" + section + "/rss",
+    article: new RegExp("^https://(?:www\\.)?theguardian\\.com/" + section + "/\\d{4}/", "i"),
+  })),
   { label: "scmp-diplomacy-rss", source: "South China Morning Post", url: "https://www.scmp.com/rss/318199/feed",
     article: /^https:\/\/(?:www\.)?scmp\.com\/news\/china\/diplomacy\/article\/\d+\//i },
   { label: "sky-uk-rss", source: "Sky News", url: "https://feeds.skynews.com/feeds/rss/uk.xml",
@@ -707,7 +722,7 @@ export async function supplementalFeed(items: NewsItem[], deadline: number): Pro
         console.warn("[rss] 补充源暂不可用", label, (err as Error).message);
         return [];
       });
-    readerFeedCache.set(label, { expires: now + 3600_000, request });
+    readerFeedCache.set(label, { expires: now + 15 * 60_000, request });
     return request;
   }));
   return groups.flat();

@@ -387,6 +387,7 @@ throw new UrlResolveError(
 502,
 `原文站拒绝访问（HTTP ${res.status}，可能需 JS 验证或有反爬）`,
 res.status,
+parseRetryAfterMs(res.headers.get("retry-after")) ?? undefined,
 );
 }
 if (res.status === 429) {

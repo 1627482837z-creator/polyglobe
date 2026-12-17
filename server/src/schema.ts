@@ -184,7 +184,12 @@ export const currentsShadow = sqliteTable("currents_shadow", {
   createdAt: integer("created_at").notNull(),
 });
 
+export type CoverageLink = { url: string; title: string; source: string };
+
 export type NewsItem = {
+  /** Google News groups are discovery metadata, never this article's text.
+   * Kept in the server snapshot, removed before sending the globe list. */
+  coverage?: CoverageLink[];
   /** 稳定 id：归一化后的原文/跳转 URL */
   id?: string;
   rank: number;

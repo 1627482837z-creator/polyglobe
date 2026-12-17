@@ -37,6 +37,7 @@ import { feedBodies, urlResolutions } from "./schema";
 import { qualifySummary, type SummaryKind } from "./summaryGovernance";
 import { eq, inArray } from "drizzle-orm";
 import {
+  canRecheckQueuedBlock,
   classifyArticleFailure,
   domainCircuitOpen,
   FAILURE_CATEGORY_LABELS,
@@ -917,7 +918,7 @@ async function lookupSummary(
   return null;
 }
 
-function summaryResult(
+export function summaryResult(
   base: { url: string; finalUrl: string; canonicalUrl?: string; title: string; source?: string },
   summary: QualifiedSummary,
   failure: string,
@@ -1054,10 +1055,11 @@ async function executeFetch(
   origin: VerdictOrigin,
 ): Promise<SharedOutcome> {
   const base = { seq, key, cacheKey, origin };
-  // 负缓存（修复 B）：失败判定有效期内直接返回缓存原因，不再请求
-  // 原文站；force=true（用户点重试）才绕过负缓存强制重新抓取。
+  // Failed user reads stay cached. A mixed-success site's older queue 403
+  // gets one user check, respecting server waits and the domain circuit.
   const verdict = await getFreshVerdict(key);
-  if (verdict?.verdict === "failed" && (!force || (verdict.retryAfterUntil ?? 0) > Date.now())) {
+  if (verdict?.verdict === "failed" && ((verdict.retryAfterUntil ?? 0) > Date.now() ||
+      (!force && !(origin === "user" && await canRecheckQueuedBlock(verdict, u.hostname))))) {
     return {
       ...base,
       fetchAttempts: ["negative-cache"],

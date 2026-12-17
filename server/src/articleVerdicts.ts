@@ -5,7 +5,7 @@
  * 条目此前永远标“已解析”，重复点击重复打原文站。本模块把每次正文
  * 抓取结果按归一化 URL 独立持久化（article_verdicts 表），列表下发时
  * 叠加到条目上（刷新快照覆盖条目也不丢判定），失败有效期内正文请求
- * 直接返回缓存判定，不再请求原文站。
+ * 直接返回缓存判定。混合可读站点的后台 403 允许一次延迟的人工阅读复查。
  *
  * 以下为首次 TTL。连续超时、网络错误、5xx、限流按次翻倍至 8h；
  * 原站 Retry-After 指定更长等待时优先遵守（最长 30 天）。
@@ -202,6 +202,28 @@ export async function getFreshVerdict(urlKey: string): Promise<ArticleVerdict | 
 
 const transient = new Set<ArticleFailureCategory>(["timeout", "network", "server-error", "rate-limited"]);
 
+/** A queue worker can see an intermittent 403 even when other articles from
+ * this host work. Only the first reader after a cooldown can recheck it.
+ * A new failure has origin=user, so further clicks keep the normal 24h TTL.
+ * The caller still checks the domain circuit and coalesces concurrent reads. */
+export async function canRecheckQueuedBlock(
+  verdict: ArticleVerdict, host: string, now = Date.now(),
+): Promise<boolean> {
+  if (verdict.verdictOrigin !== "queue" || verdict.category !== "blocked" ||
+      verdict.httpStatus !== 403 || now - verdict.checkedAt < 60_000 ||
+      (verdict.retryAfterUntil ?? 0) > now) return false;
+  const domain = normalizeHost(host);
+  if (!domain || domain !== hostOf(verdict.canonicalUrl ?? verdict.urlKey)) return false;
+  try {
+    const rows = await db.select({ key: articleVerdicts.urlKey })
+      .from(articleVerdicts).where(and(
+        eq(articleVerdicts.verdict, "ok"), eq(articleVerdicts.finalDomain, domain),
+        gt(articleVerdicts.expiresAt, now), gte(articleVerdicts.checkedAt, now - 24 * HOUR),
+      )).limit(1);
+    return rows.length > 0;
+  } catch { return false; }
+}
+
 export function retryPolicy(
   category: ArticleFailureCategory | "ok",
   previous: Pick<ArticleVerdict, "verdict" | "category" | "checkedAt" | "failureStreak"> | undefined,
@@ -213,7 +235,7 @@ export function retryPolicy(
   const failureStreak = !adaptive ? 0 : repeat ? Math.min(5, (previous.failureStreak || 1) + 1) : 1;
   const base = VERDICT_TTL_MS[category];
   const delay = adaptive ? Math.min(8 * HOUR, base * 2 ** (failureStreak - 1)) : base;
-  const retryAfterUntil = adaptive && retryAfterMs > 0 && Number.isFinite(retryAfterMs)
+  const retryAfterUntil = (adaptive || category === "blocked") && retryAfterMs > 0 && Number.isFinite(retryAfterMs)
     ? now + Math.min(30 * 24 * HOUR, retryAfterMs) : null;
   return { failureStreak, retryAfterUntil, expiresAt: Math.max(now + delay, retryAfterUntil ?? 0) };
 }

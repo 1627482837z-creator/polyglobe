@@ -337,6 +337,21 @@ export type Article = {
   fullTextFailure?: string;
 };
 
+export type RelatedReading = {
+  basis: "event" | "google-news";
+  source: string;
+  article: Article;
+};
+
+export async function fetchRelatedReading(url: string, signal: AbortSignal): Promise<RelatedReading | null> {
+  const res = await fetch("/api/related-article?" + new URLSearchParams({ url }), { signal });
+  const { related } = await toJson<{ related: RelatedReading | null }>(res);
+  if (!related) return null;
+  const { article } = related;
+  const paragraphs = cleanReaderParagraphs(article.paragraphs, article.finalUrl);
+  return paragraphs.length ? { ...related, article: { ...article, paragraphs } } : null;
+}
+
 export async function fetchArticle(
   item: {
     url: string;

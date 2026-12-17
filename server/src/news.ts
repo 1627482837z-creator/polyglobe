@@ -140,6 +140,9 @@ export async function getGlobeData(since?: string, opts: { observe?: boolean } =
     const items: NewsItem[] = await overlayVerdicts(
       row ? (JSON.parse(row.itemsJson) as NewsItem[]) : [],
     );
+    // Long Google News discovery links stay server-side, out of the public
+    // payload and the ranking/translation/verification pipelines.
+    for (const item of items) delete item.coverage;
     return { ch, row, items };
   }));
   // 阶段1.4 事件聚类：L1 同一文章全站只保留一条（alsoIn 记其余频道），

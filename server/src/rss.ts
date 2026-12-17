@@ -1,5 +1,6 @@
 import type { ChannelDef } from "./channels";
-import type { NewsItem } from "./schema";
+import type { CoverageLink, NewsItem } from "./schema";
+import { parseHTML } from "linkedom";
 import { decodeEntities } from "./decodeEntities";
 import { normalizeHtmlText } from "./htmlNormalize";
 import { classifyPublishedTime } from "./publishedTime";
@@ -86,6 +87,47 @@ function pickTag(block: string, tag: string): string | null {
     new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, "i"),
   );
   return m ? decodeEntities(m[1]).trim() : null;
+}
+
+/** Preserve editor/aggregator links separately from summaries. Only a group
+ * led by the exact Google News item is eligible. No raw publisher targets,
+ * tracking parameters, embedded HTML or additional anchor actions survive. */
+export function coverageLinks(raw: string | null, lead: CoverageLink): CoverageLink[] {
+  if (!raw || raw.length > 32_000 || !/<ol\b/i.test(raw)) return [];
+  const articleKey = (url: string) =>
+    /^https:\/\/news\.google\.com\/rss\/articles\/[\w-]{8,2048}(?:\?[^#\s]*)?$/.test(url)
+      ? url.split("?")[0] : "";
+  const key = articleKey(lead.url);
+  if (!key) return [];
+  const label = (s: string) => s.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+  const seen = new Set([key]);
+  const outlets = new Set([label(lead.source)]);
+  const links: CoverageLink[] = [];
+  try {
+    const root = parseHTML(raw).document.querySelector("ol");
+    if (!root) return [];
+    const rows = Array.from(root.children).slice(0, 8);
+    for (const [i, row] of rows.entries()) {
+      const anchors = row.querySelectorAll("a[href]");
+      const a = anchors[0];
+      const url = articleKey(a?.getAttribute("href") ?? "");
+      const title = (a?.textContent ?? "").replace(/\s+/g, " ").trim();
+      const source = (row.querySelector("font")?.textContent ?? "").replace(/\s+/g, " ").trim();
+      const valid = row.tagName === "LI" && anchors.length === 1 && url && source &&
+        source.length <= 100 && title.length >= 6 && title.length <= 400;
+      if (i === 0) {
+        if (!valid || url !== key || label(title) !== label(lead.title) ||
+            label(source) !== label(lead.source)) return [];
+        continue;
+      }
+      if (!valid || seen.has(url) || outlets.has(label(source))) continue;
+      seen.add(url);
+      outlets.add(label(source));
+      links.push({ url, title, source });
+      if (links.length === 4) break;
+    }
+  } catch { return []; }
+  return links;
 }
 
 type RssOptions = { sourceId?: string; fetchedAtMs?: number; captureContent?: boolean };
@@ -195,9 +237,14 @@ function parseRss(xml: string, opts: RssOptions = {}): RssItem[] {
     });
     const encoded = pickTag(block, "content:encoded");
     const summaryFromContent = cleanFeedSummary(encoded, title, source);
-    const summary = summaryFromContent ?? cleanFeedSummary(pickTag(block, "description"), title, source);
+    const description = pickTag(block, "description");
+    const isGroup = opts.sourceId === "google-news" && /<ol\b/i.test(description ?? "");
+    const summary = summaryFromContent ?? (isGroup ? undefined : cleanFeedSummary(description, title, source));
     items.push({
       rank: 0, title, url: link, source, ...time,
+      ...(opts.sourceId === "google-news" ? {
+        coverage: isGroup ? coverageLinks(description, { title, url: link, source }) : [],
+      } : {}),
       // Keep the publisher's body out of the short description and public snapshot.
       ...(opts.captureContent && encoded && encoded.length <= 120_000 ? { encodedContent: encoded } : {}),
       ...(summary

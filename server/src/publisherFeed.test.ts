@@ -4,7 +4,7 @@ import { getFreshVerdict, overlayVerdicts, recordVerdict } from "./articleVerdic
 import { extractFeedBody, fetchArticle } from "./article";
 import { fetchDirectCandidates, supplementalFeed, type DirectCandidate } from "./directSources";
 import { mergeSupplements } from "./news";
-import { prunePublisherBodies, publisherContent, storePublisherFeeds } from "./publisherFeed";
+import { fetchReaderArticle, prunePublisherBodies, publisherContent, storePublisherFeeds } from "./publisherFeed";
 import { feedBodies, type NewsItem } from "./schema";
 import { normalizeUrl, parseRssItems } from "./rss";
 import { eq } from "drizzle-orm";
@@ -149,6 +149,25 @@ test("Sky News 只使用匹配报道的官方订阅摘要，已有摘要或其�
     const response = await fetchArticle(sky, { title, source: item.source });
     expect(response).toMatchObject({ summaryOnly: true, summaryKind: "rss-description", paragraphs: [summary] });
     expect(calls).toHaveLength(1);
+  });
+});
+
+test("纽约时报旧失败按原址从栏目 RSS 补摘要，标题和来源须一致，保留 403 和时间", async () => {
+  const news = "https://www.nytimes.com/2026/12/16/nyregion/railways.html";
+  const media = "The New York Times";
+  const key = normalizeUrl(news);
+  await recordVerdict([key], { verdict: "failed", category: "blocked", httpStatus: 403, origin: "user" });
+  const before = (await getFreshVerdict(key))!;
+  await mock(() => new Response(xml(news + "?utm_source=feed", "")), async calls => {
+    await expect(fetchReaderArticle(news, { title: "Different local market", source: media })).rejects.toThrow();
+    await expect(fetchReaderArticle(news, { title, source: "Other newspaper" })).rejects.toThrow();
+    const result = await fetchReaderArticle(news, { title, source: media });
+    expect(result).toMatchObject({ contentStatus: "SUCCESS_SUMMARY", summaryKind: "rss-description",
+      paragraphs: [summary], fetchAttempts: ["negative-cache", "publisher-feed", "summary"] });
+    expect(await getFreshVerdict(key)).toMatchObject({ httpStatus: 403, checkedAt: before.checkedAt,
+      expiresAt: before.expiresAt, verdict: "failed", summaryQualified: 1 });
+    expect((await fetchReaderArticle(news, { title, source: media })).fetchAttempts).toEqual(["negative-cache", "summary"]);
+    expect(calls).toEqual(["https://rss.nytimes.com/services/xml/rss/nyt/NYRegion.xml"]);
   });
 });
 

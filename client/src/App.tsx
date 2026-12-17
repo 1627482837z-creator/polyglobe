@@ -3,6 +3,7 @@ import { regions } from "./channelRegions";
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   fetchArticle,
+  fetchRelatedReading,
   fetchGlobeData,
   fetchHotTopics,
   fetchIssPosition,
@@ -27,6 +28,7 @@ import { spaceViewLayers } from "./spaceView";
 import { bands, rateBand, readLayers, readView, viewLink, type Controls } from "./globeV3";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ReaderBody } from "./ReaderBody";
+import { RelatedReport } from "./RelatedReport";
 import {
   DEFAULT_NEWS_FILTER,
   filterNews,
@@ -752,18 +754,27 @@ export default function App() {
   const renderDetailChannel = detailChannel ?? lastDetailChannelRef.current;
   const renderReader = reader ?? lastReaderRef.current;
   const failedItem = renderReader?.status === "error" ? renderReader.item : undefined;
+  const relatedUrl = renderReader && (failedItem || (renderReader.article?.summaryOnly &&
+    renderReader.article.summaryKind !== "rss-body")) ? readUrlForItem(renderReader.item) : null;
+  const coverage = useQuery({
+    queryKey: ["related-reading", relatedUrl],
+    queryFn: ({ signal }) => fetchRelatedReading(relatedUrl!, signal),
+    enabled: !!reader && !!relatedUrl, retry: false, staleTime: 3 * 60_000,
+    refetchOnWindowFocus: false, refetchOnReconnect: false,
+  });
+  const related = relatedUrl ? coverage.data : null;
   const alternatives = useMemo(() => {
     if (!failedItem?.eventId) return [];
     const seen = new Set([readUrlForItem(failedItem) ?? failedItem.url]);
     return channels.flatMap(c => c.items).filter(i => {
       if (i.eventId !== failedItem.eventId || i.source === failedItem.source ||
-          getReaderState(i) !== "verified-full") return false;
+          i.source === related?.source || !["verified-full", "summary-only", "unverified"].includes(getReaderState(i))) return false;
       const url = readUrlForItem(i);
       if (!url || seen.has(url)) return false;
       seen.add(url);
       return true;
     }).slice(0, 3);
-  }, [channels, failedItem]);
+  }, [channels, failedItem, related]);
   // 阶段3.1 筛选：纯前端展示过滤，偏好持久化；不改变翻译队列
   // （翻译仍按频道全量可见标题）、未读与浏览上报。
   const newsFilter = prefs.filter;
@@ -2050,7 +2061,8 @@ export default function App() {
                       <span className="badge-readable">已验证全文</span>
                     )
                   ) : renderReader.status === "error" ? (
-                    <span className="badge-failed">已验证失败</span>
+                    related ? <span className="badge-pending">有相关报道</span>
+                      : <span className="badge-failed">{renderReader.failureCode === "blocked" ? "原站受限" : "暂不可读"}</span>
                   ) : (
                     <span className="badge-pending">正在核实</span>
                   )}
@@ -2117,20 +2129,23 @@ export default function App() {
                     className="btn small"
                     onClick={handleTranslateArticle}
                     disabled={readerTranslating}
-                    aria-label={readerShowTranslated ? "显示原文" : "翻译正文"}
+                    aria-label={readerShowTranslated ? "显示原文" :
+                      renderReader.article.summaryOnly && renderReader.article.summaryKind !== "rss-body" ? "翻译摘要" : "翻译正文"}
                   >
-                    {readerTranslating
+                      {readerTranslating
                       ? "翻译中…"
                       : readerShowTranslated
                         ? "显示原文"
-                        : "翻译正文"}
+                        : renderReader.article.summaryOnly && renderReader.article.summaryKind !== "rss-body"
+                          ? "翻译摘要" : "翻译正文"}
                   </button>
                   <span className="reader-translate-hint">
                     {readerTranslated
                       ? readerShowTranslated
                         ? "译文已缓存，可随时切回原文"
                         : "当前显示原文"
-                      : "仅翻译本篇正文"}
+                      : renderReader.article.summaryOnly && renderReader.article.summaryKind !== "rss-body"
+                        ? "仅翻译原媒体摘要" : "仅翻译本篇正文"}
                   </span>
                 </div>
               )}
@@ -2151,7 +2166,7 @@ export default function App() {
                     <div className="sk-line" style={{ width: "98%" }} />
                     <div className="sk-line short" />
                     <div className="sk-line" style={{ width: "88%" }} />
-                    <div className="empty">正在从服务端抓取原文正文…（不用代理，稍等几秒）</div>
+                    <div className="empty">正在读取原文…</div>
                   </div>
                 )}
                 {renderReader.status === "ready" && renderReader.article && (
@@ -2197,43 +2212,31 @@ export default function App() {
                 )}
                 {renderReader.status === "error" && (
                   <div className="reader-error">
-                    <strong role="alert">
-                      {!renderReader.failureCode && /^HTTP 403$/i.test(renderReader.error?.trim() ?? "")
-                        ? "请求被拒绝，可尝试打开原文"
-                        : "暂时无法读取全文"}
-                    </strong>
-                    <p>
-                      {renderReader.failureCode === "blocked"
-                        ? "原文站拒绝了服务器的请求。你可以直接在浏览器中打开原文。"
-                        : renderReader.failureCode ? failureLabel(renderReader.failureCode) + "：" + renderReader.error : renderReader.error}
-                    </p>
-                    {renderReader.failureCode === "blocked" &&
-                      <details><summary>查看请求详情</summary><p>{renderReader.error}</p></details>}
-                    <div className="reader-actions">
-                      <button className="btn small" onClick={retryArticle}>
-                        重试
-                      </button>
-                      <a
-                        className="btn small"
-                        href={
-                          renderReader.item.canonicalUrl ??
-                          renderReader.item.originalUrl ??
-                          renderReader.item.url
-                        }
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        打开原文
-                      </a>
+                    <div className="reader-feed-note">
+                      <span role="status">{renderReader.failureCode === "blocked"
+                        ? "原站限制了服务器读取，可直接打开原文。"
+                        : renderReader.failureCode ? failureLabel(renderReader.failureCode) : "暂时无法读取全文"}</span>
+                      <div className="reader-actions">
+                        <a className="btn small"
+                          href={readUrlForItem(renderReader.item) ?? renderReader.item.url}
+                          target="_blank" rel="noreferrer">打开原文</a>
+                        <button type="button" className="btn small" onClick={retryArticle}>重试</button>
+                      </div>
+                      {renderReader.error && <details><summary>查看请求详情</summary><p>{renderReader.error}</p></details>}
                     </div>
-                    {alternatives.length > 0 && <section className="reader-related">
-                      <strong>其他媒体的同题报道</strong>
-                      {alternatives.map(i => <button key={i.url} className="btn small"
-                        onClick={() => openArticle(i)}>{i.source} · {i.title}</button>)}
-                    </section>}
-                    <LocalReading key={renderReader.item.url}/>
                   </div>
                 )}
+                {relatedUrl && coverage.isFetching && !related && (
+                  <div className="related-loading" role="status">正在查找其他媒体的相关报道…</div>
+                )}
+                {related && <RelatedReport key={JSON.stringify([related.article.finalUrl, targetLang])}
+                  report={related} targetLang={targetLang} sourceLang={channelLangOf(renderReader.item)} />}
+                {alternatives.length > 0 && !coverage.isFetching && <section className="reader-related">
+                  <strong>其他媒体的同题报道</strong>
+                  {alternatives.map(i => <button key={i.url} className="btn small"
+                    onClick={() => openArticle(i)}><ReaderStateBadge item={i} /> {i.source} · {i.title}</button>)}
+                </section>}
+                {(failedItem || relatedUrl) && <LocalReading key={renderReader.item.url}/>}
               </div>
             </div>
             {/* 移动端卡死修复：阅读弹窗底部关闭按钮不分状态（加载中/失败态

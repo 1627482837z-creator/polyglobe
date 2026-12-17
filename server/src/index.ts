@@ -2,7 +2,9 @@ import cron from "node-cron";
 import { cleanReaderParagraphs } from "./readerText";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { ArticleError, contentStatusForCategory, fetchArticle } from "./article";
+import { ArticleError, contentStatusForCategory } from "./article";
+import { fetchReaderArticle } from "./publisherFeed";
+import { relatedReading } from "./relatedReading";
 import { getCurrentsShadowComparison } from "./currents";
 import { CHANNELS, CHANNEL_MAP } from "./channels";
 import { db, sqliteDb } from "./db";
@@ -195,9 +197,12 @@ const server = Bun.serve({
           throw err;
         }
       }
+      if (pathname === "/api/related-article" && req.method === "GET") {
+        return json({ related: await relatedReading(url.searchParams.get("url")) });
+      }
       if (pathname === "/api/article" && req.method === "GET") {
         try {
-          const data = await fetchArticle(
+          const data = await fetchReaderArticle(
             url.searchParams.get("url"),
             {
               title: url.searchParams.get("title") ?? undefined,
