@@ -106,11 +106,17 @@ export type EventEdge = {
 
 /** L2 命中判定：返回依据边或 null（L3 不聚类）。 */
 export function eventEdge(a: NewsItem, b: NewsItem): EventEdge | null {
-  if (a.source.trim().toLowerCase() === b.source.trim().toLowerCase()) return null;
-  if (scriptBucket(a.title) !== scriptBucket(b.title)) return null;
   if (!a.publishedAt || !b.publishedAt) return null;
   const dt = Math.abs(Date.parse(a.publishedAt) - Date.parse(b.publishedAt));
   if (!Number.isFinite(dt) || dt > EVENT_WINDOW_MS) return null;
+  return compareEventTitles(a, b);
+}
+
+/** Title evidence alone never creates an event. Recent reader suggestions
+ * can also use this comparison with an independent observation window. */
+export function compareEventTitles(a: NewsItem, b: NewsItem): EventEdge | null {
+  if (a.source.trim().toLowerCase() === b.source.trim().toLowerCase()) return null;
+  if (scriptBucket(a.title) !== scriptBucket(b.title)) return null;
   const A = titleTokens(a.title);
   const B = titleTokens(b.title);
   if (A.size < 3 || B.size < 3) return null;

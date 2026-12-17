@@ -21,6 +21,7 @@ import {
   type HotTopic,
   type IssPosition,
   type NewsItem,
+  type RelatedReading,
   type TranslateStats,
 } from "./api";
 import type { GlobeLayers, QualityTier } from "./Globe";
@@ -214,11 +215,25 @@ function fullReadHint(item: NewsItem) {
 }
 
 function ReaderStateBadge({ item }: { item: NewsItem }) {
+  const queryClient = useQueryClient();
   const st = getReaderState(item);
   // 阶段1.5：徽章悬停带真实域名与链接证据等级，点击前知道去哪、是否已验证
   const tip = item.linkDomain
     ? `原文域名：${item.linkDomain}${item.linkKind ? `（${LINK_KIND_LABEL[item.linkKind] ?? item.linkKind}）` : ""}`
     : undefined;
+  // Only show a related-reading hint after the reader has actually loaded it.
+  // Never trigger a network request for a list badge or change verification counts.
+  if (st === "verified-failed" || (st === "summary-only" && !item.articleFeedBody)) {
+    const match = queryClient.getQueryData<RelatedReading | null>(["related-reading", readUrlForItem(item)]);
+    if (match) {
+      const reason = [item.articleFailureLabel, item.articleHttpStatus].filter(Boolean).join(" ");
+      return <span className="badge-pending"
+        title={[`原文域名：${item.linkDomain ?? item.source}`, reason, `相关报道来自 ${match.source}`].filter(Boolean).join(" · ")}>
+        {st === "summary-only" ? "原站摘要" : item.articleHttpStatus === 403 || item.articleHttpStatus === 401
+          ? "原站受限" : "原文不可读"} · 有相关报道
+      </span>;
+    }
+  }
   if (st === "verified-failed")
     return (
       <span className="badge-failed" title={tip}>
@@ -2056,7 +2071,7 @@ export default function App() {
               <span role="status">
                 {renderReader.status === "ready" && renderReader.article ? (
                     renderReader.article.summaryOnly ? (
-                      <span className="badge-summary">{renderReader.article.summaryKind === "rss-body" ? "RSS 正文" : "仅摘要"}</span>
+                      <span className="badge-summary">{renderReader.article.summaryKind === "rss-body" ? "RSS 正文" : related ? "原站摘要" : "仅摘要"}</span>
                     ) : (
                       <span className="badge-readable">已验证全文</span>
                     )
@@ -2175,6 +2190,7 @@ export default function App() {
                       <div className="reader-feed-note">
                         <span role="status">{renderReader.article.summaryKind === "rss-body"
                           ? "以下正文来自媒体 RSS，内容可能与网页全文有差异。"
+                          : related ? <>原站提供了 RSS 摘要，下方还有 <bdi>{related.source}</bdi> 的相关报道。</>
                           : "目前只能显示媒体 RSS 提供的摘要。"}</span>
                         <button type="button" className="btn small" onClick={retryArticle}>重试网页全文</button>
                         <details><summary>网页抓取详情</summary>{renderReader.article.fullTextFailure ?? "原因未知"}</details>

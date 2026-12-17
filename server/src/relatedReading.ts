@@ -1,51 +1,37 @@
 import { type ArticleResult, fetchArticle } from "./article";
 import { getFreshVerdict, overlayVerdicts } from "./articleVerdicts";
-import { CHANNEL_MAP } from "./channels";
 import { db } from "./db";
 import { hostOf } from "./domainAliases";
-import { eventEdge, realUrlKey } from "./events";
+import { compareEventTitles, eventEdge, realUrlKey } from "./events";
 import { resolveGoogleNewsUrl } from "./googleNews";
+import { groupFor, recentHeadline } from "./readerCoverage";
 import { cleanReaderParagraphs } from "./readerText";
-import { fetchText, normalizeUrl, parseRssItems } from "./rss";
+import { groupId, normalizeUrl } from "./rss";
 import { channelSnapshots, type CoverageLink, type NewsItem } from "./schema";
 import { validateUrlForFetch } from "./ssrf";
 
 /** This result has its own title, source, URL and fetch verdict. It must
  * never be saved or counted as a successful read of the requested article. */
 export type RelatedReading = {
-  basis: "event" | "google-news";
+  basis: "event" | "google-news" | "recent";
   source: string;
   article: ArticleResult;
 };
-
-// Before the first scheduled refresh after an upgrade, an old snapshot
-// lacks coverage metadata. Only re-read the existing global feed once,
-// and match by exact Google News id, never by a loose title search.
-let legacyFeed: { until: number; rows: Promise<NewsItem[]> } | undefined;
-async function groupFor(item: NewsItem, global: boolean): Promise<CoverageLink[]> {
-  if (item.coverage) return item.coverage;
-  if (!global || !item.googleNewsUrl) return [];
-  if (!legacyFeed || legacyFeed.until <= Date.now()) {
-    const rows = fetchText(CHANNEL_MAP.global.feedUrl)
-      .then(xml => parseRssItems(xml, { sourceId: "google-news" }))
-      .catch(() => []);
-    legacyFeed = { until: Date.now() + 15 * 60_000, rows };
-  }
-  const key = normalizeUrl(item.googleNewsUrl);
-  return (await legacyFeed.rows).find(x => normalizeUrl(x.url) === key)?.coverage ?? [];
-}
 
 const rank = (it: NewsItem) => it.readerState === "verified-full" ? 0 :
   it.readerState === "unverified" ? 1 : 2;
 
 /** Only server-owned snapshot data can nominate a target. A shared, direct
  * event edge wins over a looser news group. Don't follow transitive matches. */
-export function eventCandidates(item: NewsItem, items: NewsItem[]): NewsItem[] {
+export function eventCandidates(item: NewsItem, items: NewsItem[], observedAt?: number): NewsItem[] {
   const key = realUrlKey(item);
   const host = hostOf(key);
   return items.filter(other => {
     const url = realUrlKey(other);
-    return url && url !== key && hostOf(url) !== host && other.source && eventEdge(item, other);
+    if (!url || url === key || hostOf(url) === host || !other.source) return false;
+    if (observedAt === undefined) return !!eventEdge(item, other);
+    const gap = Math.abs(Date.parse(other.publishedAt ?? "") - observedAt);
+    return gap <= 24 * 3600_000 && !!compareEventTitles(item, other);
   });
 }
 
@@ -59,6 +45,7 @@ const defaults: ReadingDeps = { resolve: resolveGoogleNewsUrl, validate: validat
 export async function findRelatedReading(
   item: NewsItem, local: NewsItem[], group: () => Promise<CoverageLink[]>,
   deps: ReadingDeps = defaults,
+  localBasis: "event" | "recent" = "event",
 ): Promise<RelatedReading | null> {
   const originalHost = hostOf(realUrlKey(item));
   const seen = new Set([originalHost]);
@@ -83,18 +70,19 @@ export async function findRelatedReading(
     } catch { /* An inaccessible related story cannot change the original error. */ }
   };
   for (const other of [...local].sort((a, b) => rank(a) - rank(b))) {
+    if (localBasis === "recent" && other.readerState !== "verified-full") continue;
     if (other.readerState === "verified-failed" || other.readerState === "unresolvable") continue;
     const url = other.canonicalUrl ?? other.originalUrl;
     if (!url) continue;
-    const result = await tryStory({ url, source: other.source, title: other.title }, "event");
+    const result = await tryStory({ url, source: other.source, title: other.title }, localBasis);
     if (result) return result;
     if (!remaining || Date.now() >= deadline) return backup;
   }
-  for (const link of (await group()).slice(0, 4)) {
+  for (const link of (await group().catch(() => [])).slice(0, 4)) {
     if (!remaining || Date.now() >= deadline) break;
-    if (!/^https:\/\/news\.google\.com\/rss\/articles\/[\w-]{8,2048}$/.test(link.url)) continue;
-    const target = await deps.resolve(link.url, { deadlineMs: deadline, timeoutMs: 3500, maxAttempts: 1 });
-    if (target.status !== "resolved") continue;
+    if (!link.url || groupId(link.url) !== link.url) continue;
+    const target = await deps.resolve(link.url, { deadlineMs: deadline, timeoutMs: 3500, maxAttempts: 1 }).catch(() => null);
+    if (target?.status !== "resolved") continue;
     const result = await tryStory({ ...link, url: target.canonicalUrl }, "google-news");
     if (result) return result;
   }
@@ -122,10 +110,12 @@ async function readForSnapshot(key: string) {
       }
     }
   }
-  if (!original) return null;
-  const item = original;
-  const candidates = await overlayVerdicts(eventCandidates(item, items));
-  return findRelatedReading(item, candidates, () => groupFor(item, global));
+  const match = original ? { item: original, global, observedAt: undefined } : recentHeadline(key);
+  if (!match) return null;
+  const { item, observedAt } = match;
+  const candidates = await overlayVerdicts(eventCandidates(item, items, observedAt));
+  return findRelatedReading(item, candidates, () => groupFor(item, match.global, items),
+    defaults, observedAt === undefined ? "event" : "recent");
 }
 
 /** User action only. Two concurrent fallback reads at most, with repeat

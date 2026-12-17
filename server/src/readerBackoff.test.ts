@@ -29,6 +29,31 @@ test("连续短时错误指数退避，有上限，成功、换类或超过一�
   expect((await getFreshVerdict(url))?.failureStreak).toBe(0);
 });
 
+test("同一文章刚成功后用户首次遇到 403 只缓存五分钟，连续受限恢复长冷却", async () => {
+  const url = "https://intermittent.example.org/recent";
+  const block = { verdict: "failed", category: "blocked", httpStatus: 403, origin: "user" } as const;
+  const ttl = async () => {
+    const row = (await getFreshVerdict(url))!;
+    return row.expiresAt - row.checkedAt;
+  };
+  await recordVerdict([url], { verdict: "ok" });
+  const good = (await getFreshVerdict(url))!;
+  await recordVerdict([url], block);
+  expect(await ttl()).toBe(5 * 60_000);
+  await recordVerdict([url], block);
+  expect(await ttl()).toBe(24 * H);
+  await recordVerdict([url], { verdict: "ok" });
+  await recordVerdict([url], { ...block, retryAfterMs: 2 * H });
+  expect(await ttl()).toBe(2 * H);
+  await recordVerdict([url], { verdict: "ok" });
+  await recordVerdict([url], { ...block, httpStatus: 401 });
+  expect(await ttl()).toBe(24 * H);
+  await recordVerdict([url], { verdict: "ok" });
+  await recordVerdict([url], { ...block, origin: "queue" });
+  expect(await ttl()).toBe(24 * H);
+  expect(retryPolicy("blocked", good, good.checkedAt + 24 * H, 0, 403).expiresAt).toBe(good.checkedAt + 48 * H);
+});
+
 for (const status of [403, 429, 503]) {
   test(`HTTP ${status} 指定等待时不连发，手动和队列遵守，同域生效、其他域独立`, async () => {
     const url = `https://wait${status}.example.com/test`;

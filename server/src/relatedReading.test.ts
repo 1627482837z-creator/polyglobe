@@ -1,7 +1,8 @@
 import { beforeAll, expect, test } from "bun:test";
 import type { ArticleResult } from "./article";
 import { getFreshVerdict, recordVerdict } from "./articleVerdicts";
-import { runMigrations } from "./db";
+import { runMigrations, sqliteDb } from "./db";
+import { groupFor, groupPeers, recentHeadline, rememberGroups } from "./readerCoverage";
 import { coverageLinks, parseRssItems } from "./rss";
 import { eventCandidates, findRelatedReading, relatedReading } from "./relatedReading";
 import type { CoverageLink, NewsItem } from "./schema";
@@ -18,6 +19,27 @@ const story: CoverageLink = {
 };
 const block = (x: CoverageLink) => '<li><a href="' + x.url + '">' + x.title + '</a> <font>' + x.source + '</font></li>';
 const html = "<ol>" + block(lead) + block(story) + "</ol>";
+
+test("新闻轮换后原头条成为组内第二条，仍按完整 ID 与媒体找回同组报道", async () => {
+  const third = { ...story, source: "Regional", url: google("three") };
+  const newLead = { ...lead, ...story, coverage: [{ ...lead, url: google("lead") }, third] };
+  expect(groupPeers(lead, [newLead])).toEqual([story, third]);
+  expect(await groupFor({ ...lead, coverage: [] }, true, [newLead])).toEqual([story, third]);
+  expect(groupPeers({ ...lead, source: "Someone Else" }, [newLead])).toEqual([]);
+  expect(groupPeers({ ...lead, url: google("lead2") }, [newLead])).toEqual([]);
+  expect(groupPeers({ ...lead, url: "https://example.net/rss/articles/CBMiabcdelead" }, [newLead])).toEqual([]);
+  expect(groupPeers(lead, [{ ...newLead, url: "http://localhost/" }])).toEqual([]);
+});
+
+test("旧标签页只保留最近一天的分组线索，不存正文或摘要", () => {
+  const now = Date.now(), key = "https://retired.example.org/article";
+  rememberGroups([{ ...lead, canonicalUrl: key, summary: "no", coverage: [story] }], true, now);
+  const result = recentHeadline(key, now + 500);
+  expect(result?.item.coverage).toEqual([story]);
+  expect(result?.item.summary).toBeUndefined();
+  expect(result?.item.publishedAt).toEqual(lead.publishedAt);
+  expect(recentHeadline(key, now + 86400_000)).toBeNull();
+});
 
 test("Google 新闻只从同一条目的有序分组保留候选，不把标题列表当摘要", () => {
   const xml = "<item><title>" + lead.title + " - Daily</title><link>" + lead.url +
@@ -68,6 +90,40 @@ function fakeDeps() {
   };
   return { deps, requests, paths };
 }
+
+test("重启后仅凭近期快照身份找回已验证的相关报道，不伪造发布时间或同题标记", async () => {
+  const key = "https://observed.example.org/earlier";
+  const now = Date.now();
+  sqliteDb.query("INSERT INTO reader_observation_items (item_key,url,channel_id,title,source,current_state,first_seen_at,last_seen_at,last_change_at,change_reason) VALUES (?,?,?,?,?,?,?,?,?,?)")
+    .run(key, lead.url, "global", lead.title, lead.source, "verified-failed", now, now, now, "observed");
+  const old = recentHeadline(key, now)!;
+  expect(old.item.publishedAt).toBeNull();
+  expect(old.item.googleNewsUrl).toBe(google("lead"));
+  expect(recentHeadline(key, now + 86400_001)).toBeNull();
+  expect(recentHeadline(key + "-different", now)).toBeNull();
+  const other = { ...lead, source: "Independent", canonicalUrl: "https://independent.example.org/report",
+    publishedAt: new Date(now).toISOString(), readerState: "verified-full" as const };
+  expect(eventCandidates(old.item, [other])).toEqual([]);
+  expect(eventCandidates(old.item, [other, { ...other, publishedAt: null },
+    { ...other, publishedAt: new Date(now - 26 * 3600_000).toISOString() }], old.observedAt)).toEqual([other]);
+  const { deps, paths } = fakeDeps();
+  const result = await findRelatedReading(old.item, [{ ...other, readerState: "unverified" }], async () => [], deps, "recent");
+  expect(result).toBeNull();
+  expect(paths).toHaveLength(0);
+  expect((await findRelatedReading(old.item, [other], async () => [], deps, "recent"))?.basis).toBe("recent");
+});
+
+test("一个同组地址解析异常后继续检查其余候选", async () => {
+  const { deps, paths } = fakeDeps();
+  const news = await findRelatedReading(lead, [], async () => [{ ...story, url: google("bad") }, story], {
+    ...deps, resolve: async url => {
+      if (url.endsWith("bad")) throw new Error("resolution failed");
+      return deps.resolve(url);
+    },
+  });
+  expect(news?.article.title).toBe(story.title);
+  expect(paths).toHaveLength(1);
+});
 
 test("优先站内直接同题，未验证报道也可读，不改原文 401 及其失败时间", async () => {
   const key = lead.canonicalUrl!;

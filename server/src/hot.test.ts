@@ -1,13 +1,12 @@
 /**
  * 热点发现 + 推荐理由测试（2026-12-10）。
- * 纯函数直接测；带库的部分用隔离临时库（读 0008 迁移建表），
+ * 纯函数直接测；带库的部分用独立内存库（读 0008 迁移建表），
  * 不碰 data/app.db。
  */
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { drizzle } from "drizzle-orm/bun-sqlite";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   buildReason,
@@ -26,20 +25,16 @@ import * as schema from "./schema";
 import type { NewsItem } from "./schema";
 
 function tempDb() {
-  const dir = mkdtempSync(join(tmpdir(), "polyglobe-hot-test-"));
-  const sqlite = new Database(join(dir, "hot.db"));
+  // These tests use a single connection. Avoid Windows file locks while
+  // SQLite releases statement handles after the test has closed its database.
+  const sqlite = new Database(":memory:");
   const sql = readFileSync(
     join(process.cwd(), "drizzle", "0008_hot_topics_history.sql"),
     "utf-8",
   );
   sqlite.exec(sql);
   const dbLike = drizzle(sqlite, { schema });
-  return { dbLike, dispose() {
-    sqlite.close();
-    // On Windows, release Bun SQLite statement handles before unlinking.
-    if (process.platform === "win32") Bun.gc(true);
-    rmSync(dir, { recursive: true, force: true });
-  } };
+  return { dbLike, dispose: () => sqlite.close() };
 }
 
 function item(url: string, title: string, channel = "cn"): NewsItem {

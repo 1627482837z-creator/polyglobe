@@ -96,10 +96,17 @@ docker run -d --name polyglobe -p 3000:3000 \
 | `POST /api/translate-titles` | `{"items":[{"channelId","url","title","sourceLang"}],"targetLang"}`：批量翻译，带缓存 |
 | `GET /api/iss-position` | ISS 实时经纬度 / 高度 / 速度（TLE + SGP4 推算）；TLE 不可达时返回 503 + 原因 |
 | `GET /api/health` | 健康检查 |
-| `GET /api/article?url=…&title=…&source=…` | 站内阅读：抓原文正文，返回 `{title, paragraphs, images, publishedAt, canonicalUrl, finalUrl}`；失败返回 `{error, code}`（见下） |
+| `GET /api/article?url=…&title=…&source=…` | 读取原站正文或媒体订阅内容。检查 `contentStatus` 和 `summaryKind` 区分正文和摘要。失败时保留原站原因与 HTTP 状态。 |
+| `GET /api/related-article?url=…` | 使用同一篇文章的原文地址查找其他来源。返回 `{related: {basis, source, article}}`，无可读候选时返回 `{related: null}`。 |
 | `GET /api/resolve-url?url=…&title=…` | 只解析不抓正文：返回最终 URL、canonical、标题校验结果（诊断用） |
 
 ## 站内阅读（2026-12-10 加）
+
+原站拒绝访问时，阅读器会尝试匹配媒体公开订阅中的同一篇文章，核对网址、来源和标题。网页正文标记为 `SUCCESS_FULL`。订阅内容标记为 `SUCCESS_SUMMARY`，其中 `rss-body` 表示通过正文质量检查的订阅内容，其余按摘要展示。
+
+原文失败或仅有摘要时，阅读器会单独请求相关报道。服务器只接受近期有失败记录的已知头条，按站内同题关系、近期已验证的相似报道或 Google News 同组链接查找候选。每次最多尝试三家媒体，同时最多执行两次查找。相关报道有自己的标题、来源、链接和翻译，原文的成功率单独统计。用户仍可打开原文或重试。
+
+原站指定的 `Retry-After` 同样适用于手动重试。通常 401 和 403 会缓存 24 小时。对同站有成功记录的后台 403，用户在一分钟后点开可复查一次。若同一篇文章在过去一天内曾成功读取，随后用户首次遇到 403，则先缓存五分钟。再次被拒绝后恢复常规等待时间。
 
 Google News RSS 给的链接是 `news.google.com/rss/articles/CBMi…` 中转链接，CBMi 令牌本身是加密不透明串、解不出原站地址。2026-12-12 起新增签名解析（`server/src/googleNews.ts`）：抓中转页取 `data-n-a-sg`/`data-n-a-ts` 签名参数，调 Google 内部 batchexecute `Fbv4je` 接口换回真实原文 URL（机制参考 MIT 许可的 [dariandanciu/google-news-url-decoder](https://github.com/dariandanciu/google-news-url-decoder)，独立实现、未引入其依赖，已用线上真实条目验证）。这是未公开接口、可能随 Google 改版失效，失效时明确降级保留原链接。不靠猜、不靠标题模糊搜索认定原文：
 

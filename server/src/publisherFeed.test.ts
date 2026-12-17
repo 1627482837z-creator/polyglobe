@@ -91,7 +91,7 @@ test("仅清理离开快照超过七天且无有效判定的旧 RSS 正文，保
 
 test("原站短期限流时，RSS 和重复点击显示同一等待时间，缓存到期时间单独保留", async () => {
   const c = candidate();
-  const link = "https://later.example.org/story";
+  const link = "https://www.later.example.org/story/";
   const item = { ...c.item, url: link, canonicalUrl: link, originalUrl: link };
   await storePublisherFeeds([item], [], Date.now());
   await mock(() => new Response("", { status: 429, headers: { "Retry-After": "60" } }), async calls => {
@@ -100,7 +100,9 @@ test("原站短期限流时，RSS 和重复点击显示同一等待时间，缓�
     expect(initial.fullTextFailure).toContain("等待");
     expect(initial.fullTextFailure).toBe(repeated.fullTextFailure);
     expect(calls).toHaveLength(1);
-    const verdict = await getFreshVerdict(link);
+    expect(initial.finalUrl).toBe(link);
+    expect(repeated.finalUrl).toBe(link);
+    const verdict = await getFreshVerdict(normalizeUrl(link));
     expect(verdict!.expiresAt).toBeGreaterThan(verdict!.retryAfterUntil!);
   });
 });

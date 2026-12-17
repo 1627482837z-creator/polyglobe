@@ -1211,9 +1211,12 @@ function waitMessage(until: number) {
 /** 逐请求 finalize：标题/来源/摘要独立校验，共享的只是抓取结果。 */
 async function finalizeOutcome(
   outcome: SharedOutcome,
+  requestUrl: string,
   expected?: { title?: string; source?: string },
 ): Promise<ArticleResult> {
   const { key } = outcome;
+  // The de-duplication key drops www, trailing slashes and query parameters.
+  // Keep each caller's actual article address for the publisher link.
   if (outcome.kind === "negative") {
     const { verdict, category } = outcome;
     const summary = await lookupSummary([key], expected);
@@ -1223,7 +1226,7 @@ async function finalizeOutcome(
         await enqueueWrite(() => updateVerdictSummary([key], summary.summaryKind));
       }
       return summaryResult(
-        { url: key, finalUrl: verdict.canonicalUrl ?? key, canonicalUrl: verdict.canonicalUrl ?? undefined, title: expected?.title ?? "（无标题）", source: expected?.source },
+        { url: key, finalUrl: verdict.canonicalUrl ?? requestUrl, canonicalUrl: verdict.canonicalUrl ?? undefined, title: expected?.title ?? "（无标题）", source: expected?.source },
         summary,
         verdict.retryAfterUntil && verdict.retryAfterUntil > Date.now() ? waitMessage(verdict.retryAfterUntil)
           : `${verdict.reason ?? FAILURE_CATEGORY_LABELS[category]}（负缓存有效期内未再请求原文站）`,
@@ -1249,7 +1252,7 @@ async function finalizeOutcome(
     const summary = await lookupSummary([key], expected);
     if (summary) {
       return summaryResult(
-        { url: key, finalUrl: key, title: expected?.title ?? "（无标题）", source: expected?.source },
+        { url: key, finalUrl: requestUrl, title: expected?.title ?? "（无标题）", source: expected?.source },
         summary, outcome.reason, outcome.fetchAttempts, outcome.origin,
       );
     }
@@ -1295,7 +1298,7 @@ async function finalizeOutcome(
     const reason = until ? waitMessage(until) : resolved.failureReason;
     if (summary) {
       return summaryResult(
-        { url: key, finalUrl: resolved.canonicalUrl ?? key, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? "（无标题）", source: expected?.source },
+        { url: key, finalUrl: resolved.canonicalUrl ?? requestUrl, canonicalUrl: resolved.canonicalUrl, title: expected?.title ?? "（无标题）", source: expected?.source },
         summary, reason, outcome.fetchAttempts, outcome.origin,
       );
     }
@@ -1522,10 +1525,11 @@ export async function fetchArticle(
     };
   }
   const force = Boolean(opts?.force);
+  const requestUrl = u.username || u.password ? key : u.href;
   const existing = inFlight.get(key);
   if (existing && !force) {
     const outcome = await existing.promise;
-    return finalizeOutcome(outcome, expected);
+    return finalizeOutcome(outcome, requestUrl, expected);
   }
   const seq = ++executionSeq;
   registerSeq(key, seq);
@@ -1534,7 +1538,7 @@ export async function fetchArticle(
   inFlight.set(key, entry);
   try {
     const outcome = await promise;
-    return await finalizeOutcome(outcome, expected);
+    return await finalizeOutcome(outcome, requestUrl, expected);
   } finally {
     if (inFlight.get(key) === entry) inFlight.delete(key);
   }

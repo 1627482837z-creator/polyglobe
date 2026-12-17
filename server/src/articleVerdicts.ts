@@ -10,8 +10,8 @@
  * 以下为首次 TTL。连续超时、网络错误、5xx、限流按次翻倍至 8h；
  * 原站 Retry-After 指定更长等待时优先遵守（最长 30 天）。
  * - 策略类（401/403 blocked、付费墙、JS 验证、404 不存在）：24h。
- *   这类是站点策略/资源状态，短时间内不会变，反复请求只会加重对方
- *   负担并可能触发更严限流；24h 后新闻也基本过时，恢复后新条目自会验证。
+ *   同一文章最近 24h 内实测成功，随后用户首次遇到 403 时仅缓存 5 分钟。
+ *   再次失败即恢复 24h，原站指定的等待时间始终优先。
  * - 内容类（未提取到正文、标题不一致）：6h。提取规则/页面结构可能变，
  *   但同一篇同一天内结果大概率一致。
  * - 限流 429：1h。对方明确要求稍后重试，给足冷却。
@@ -227,13 +227,15 @@ export async function canRecheckQueuedBlock(
 export function retryPolicy(
   category: ArticleFailureCategory | "ok",
   previous: Pick<ArticleVerdict, "verdict" | "category" | "checkedAt" | "failureStreak"> | undefined,
-  now: number, retryAfterMs = 0,
+  now: number, retryAfterMs = 0, userHttpStatus?: number,
 ) {
   const adaptive = category !== "ok" && transient.has(category);
   const repeat = adaptive && previous?.verdict === "failed" && previous.category === category
     && now - previous.checkedAt < 24 * HOUR;
   const failureStreak = !adaptive ? 0 : repeat ? Math.min(5, (previous.failureStreak || 1) + 1) : 1;
-  const base = VERDICT_TTL_MS[category];
+  const intermittent = category === "blocked" && userHttpStatus === 403 &&
+    previous?.verdict === "ok" && previous.checkedAt <= now && now - previous.checkedAt < 24 * HOUR;
+  const base = intermittent ? 5 * 60_000 : VERDICT_TTL_MS[category];
   const delay = adaptive ? Math.min(8 * HOUR, base * 2 ** (failureStreak - 1)) : base;
   const retryAfterUntil = (adaptive || category === "blocked") && retryAfterMs > 0 && Number.isFinite(retryAfterMs)
     ? now + Math.min(30 * 24 * HOUR, retryAfterMs) : null;
@@ -265,10 +267,11 @@ export async function recordVerdict(
   const category = input.verdict === "ok" ? "ok" : (input.category ?? "http-error");
   const unique = [...new Set(keys.filter(Boolean))];
   try {
-    const prior = category !== "ok" && transient.has(category)
+    const userStatus = input.origin === "user" ? input.httpStatus : undefined;
+    const prior = category !== "ok" && (transient.has(category) || (category === "blocked" && userStatus === 403))
       ? [...(await getVerdictsByKeys(unique)).values()].sort((a, b) => b.checkedAt - a.checkedAt)[0]
       : undefined;
-    const timing = retryPolicy(category, prior, now, input.retryAfterMs);
+    const timing = retryPolicy(category, prior, now, input.retryAfterMs, userStatus);
     for (const urlKey of unique) {
       const values = {
         urlKey,

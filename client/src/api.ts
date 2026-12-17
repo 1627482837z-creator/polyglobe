@@ -338,7 +338,7 @@ export type Article = {
 };
 
 export type RelatedReading = {
-  basis: "event" | "google-news";
+  basis: "event" | "google-news" | "recent";
   source: string;
   article: Article;
 };

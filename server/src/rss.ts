@@ -89,15 +89,18 @@ function pickTag(block: string, tag: string): string | null {
   return m ? decodeEntities(m[1]).trim() : null;
 }
 
+/** Canonical, query-free Google News group member. Reject arbitrary URLs. */
+export function groupId(url: string): string {
+  return /^https:\/\/news\.google\.com\/rss\/articles\/[\w-]{8,2048}(?:\?[^#\s]*)?$/.test(url)
+    ? url.split("?")[0] : "";
+}
+
 /** Preserve editor/aggregator links separately from summaries. Only a group
  * led by the exact Google News item is eligible. No raw publisher targets,
  * tracking parameters, embedded HTML or additional anchor actions survive. */
 export function coverageLinks(raw: string | null, lead: CoverageLink): CoverageLink[] {
   if (!raw || raw.length > 32_000 || !/<ol\b/i.test(raw)) return [];
-  const articleKey = (url: string) =>
-    /^https:\/\/news\.google\.com\/rss\/articles\/[\w-]{8,2048}(?:\?[^#\s]*)?$/.test(url)
-      ? url.split("?")[0] : "";
-  const key = articleKey(lead.url);
+  const key = groupId(lead.url);
   if (!key) return [];
   const label = (s: string) => s.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
   const seen = new Set([key]);
@@ -110,7 +113,7 @@ export function coverageLinks(raw: string | null, lead: CoverageLink): CoverageL
     for (const [i, row] of rows.entries()) {
       const anchors = row.querySelectorAll("a[href]");
       const a = anchors[0];
-      const url = articleKey(a?.getAttribute("href") ?? "");
+      const url = groupId(a?.getAttribute("href") ?? "");
       const title = (a?.textContent ?? "").replace(/\s+/g, " ").trim();
       const source = (row.querySelector("font")?.textContent ?? "").replace(/\s+/g, " ").trim();
       const valid = row.tagName === "LI" && anchors.length === 1 && url && source &&

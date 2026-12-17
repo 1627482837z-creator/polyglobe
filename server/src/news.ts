@@ -27,6 +27,7 @@ import { prunePublisherBodies, storePublisherFeeds } from "./publisherFeed";
 import { summarySourcesConsistent } from "./summaryGovernance";
 import { clusterChannels } from "./events";
 import { recordReaderObservation } from "./readerObservation";
+import { rememberGroups } from "./readerCoverage";
 
 /** R-02：单次刷新总超时预算 120 秒（服务端 idleTimeout 也是 120 秒）。 */
 export const REFRESH_BUDGET_MS = 110_000;
@@ -569,6 +570,7 @@ async function refreshNewsInner(startedAt: number): Promise<{
               newUrlsJson: JSON.stringify(newUrls),
             },
           });
+        if (oldRow) rememberGroups(oldItems, ch.id === "global", oldRow.fetchedAt);
         // Official RSS supplements are kept outside the public channel snapshot.
         try {
           const extra = await supplementalFeed(items, deadline);
