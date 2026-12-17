@@ -68,7 +68,7 @@ export const VERDICT_TTL_MS: Record<ArticleFailureCategory | "ok", number> = {
   "invalid-url": 24 * HOUR,
   "no-content": 6 * HOUR,
   "title-mismatch": 6 * HOUR,
-  "google-news": 2 * HOUR,
+  "google-news": 15 * 60_000, // 解析层另行保留更长的失败缓存及 Retry-After
   "rate-limited": 1 * HOUR,
   "server-error": 1 * HOUR,
   timeout: 30 * 60 * 1000,
@@ -84,6 +84,7 @@ export function classifyArticleFailure(
   code: string | undefined,
   httpStatus: number | undefined,
 ): ArticleFailureCategory {
+  if (httpStatus === 402) return "paywall";
   if (httpStatus === 401 || httpStatus === 403) return "blocked";
   if (httpStatus === 429) return "rate-limited";
   if (httpStatus === 404 || httpStatus === 410) return "not-found";
@@ -237,7 +238,7 @@ export function retryPolicy(
     previous?.verdict === "ok" && previous.checkedAt <= now && now - previous.checkedAt < 24 * HOUR;
   const base = intermittent ? 5 * 60_000 : VERDICT_TTL_MS[category];
   const delay = adaptive ? Math.min(8 * HOUR, base * 2 ** (failureStreak - 1)) : base;
-  const retryAfterUntil = (adaptive || category === "blocked") && retryAfterMs > 0 && Number.isFinite(retryAfterMs)
+  const retryAfterUntil = (adaptive || category === "blocked" || category === "paywall") && retryAfterMs > 0 && Number.isFinite(retryAfterMs)
     ? now + Math.min(30 * 24 * HOUR, retryAfterMs) : null;
   return { failureStreak, retryAfterUntil, expiresAt: Math.max(now + delay, retryAfterUntil ?? 0) };
 }

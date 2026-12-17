@@ -189,6 +189,25 @@ describe("resolveGoogleNewsUrl（mock）", () => {
     expect(fetch.calls.length).toBe(1);
   });
 
+  test("503 自动查询限制不重试，长 Retry-After 跨负缓存生效", async () => {
+    for (const status of [503, 429]) {
+      const cache = memoryCache();
+      const fetch = mockFetch([
+        { status, text: "network may be sending automated queries", retryAfterMs: 3600_000 },
+        okPage, okBatch,
+      ]);
+      let time = 1_800_000_000_000;
+      const deps = { cache, fetch, sleep: noSleep, now: () => time };
+      const first = await resolveGoogleNewsUrl(GN_URL, deps);
+      expect(first.status === "failed" && first.errorCode).toBe("rate-limited");
+      time += 20 * 60_000;
+      expect((await resolveGoogleNewsUrl(GN_URL, deps)).fromCache).toBe(true);
+      expect(fetch.calls).toHaveLength(1);
+      time += 40 * 60_000;
+      expect((await resolveGoogleNewsUrl(GN_URL, deps)).status).toBe("resolved");
+    }
+  });
+
   test("429 后退避重试成功；退避时长尊重 Retry-After", async () => {
     const sleeps: number[] = [];
     const fetch = mockFetch([

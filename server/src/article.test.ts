@@ -203,7 +203,7 @@ import { feedBodies } from "./schema";
 import { normalizeUrl } from "./rss";
 
 // P0.1 关键路径（部署前补证据）：mock fetch + 隔离库，验证
-// 403 后替代入口、未登记不尝试、标题不匹配拒绝、摘要标记与全文优先。
+// 404 后替代入口、未登记不尝试、标题不匹配拒绝、摘要标记与全文优先。
 describe("P0.1 关键路径：替代入口与摘要降级", () => {
   runMigrations();
   const TITLE = "Kenya hospital patients flee after ward incident report";
@@ -227,10 +227,10 @@ describe("P0.1 关键路径：替代入口与摘要降级", () => {
   const html200 = (html: string) =>
     new Response(html, { status: 200, headers: { "content-type": "text/html" } });
 
-  test("原文 403 后确实尝试已登记替代入口并取回全文", async () => {
+  test("原文 404 后确实尝试已登记替代入口并取回全文", async () => {
     const url = "https://www.standardmedia.co.ke/article/2001/p01-ward";
     const m = mockFetch((u) =>
-      u.includes("output=1") ? html200(FULL_HTML) : new Response("blocked", { status: 403 }));
+      u.includes("output=1") ? html200(FULL_HTML) : new Response("missing", { status: 404 }));
     try {
       const r = await fetchArticle(url, { title: TITLE, source: "The Standard" }, { force: true });
       expect(m.calls).toEqual([url, `${url}?output=1`]);
@@ -256,7 +256,7 @@ describe("P0.1 关键路径：替代入口与摘要降级", () => {
     const url = "https://www.standardmedia.co.ke/article/2002/p01-other";
     const wrong = FULL_HTML.replaceAll(TITLE, "Completely different story about football results");
     const m = mockFetch((u) =>
-      u.includes("output=1") ? html200(wrong) : new Response("blocked", { status: 403 }));
+      u.includes("output=1") ? html200(wrong) : new Response("missing", { status: 404 }));
     try {
       await expect(
         fetchArticle(url, { title: TITLE, source: "The Standard" }, { force: true }),

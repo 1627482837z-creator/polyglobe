@@ -99,9 +99,65 @@ describe("P0.2-1 fetchAttempts 留痕与 Singleflight", () => {
     } finally { m.restore(); }
   });
 
+  test("AP 正文排除外层图集，二次读取命中正文缓存", async () => {
+    const url = "https://apnews.com/article/gallery-test";
+    const m = mockFetch(() => html200(FULL_HTML.replace("<article>",
+      `<article><p>Gallery caption ${SUMMARY}</p><div class="RichTextStoryBody">`).replace("</article>", "</div></article>")));
+    try {
+      const r = await fetchArticle(url);
+      expect(r.paragraphs.join(" ")).not.toContain("Gallery caption");
+      expect(r.paragraphs[0]).toStartWith("FULL");
+      expect((await fetchArticle(url)).fetchAttempts).toEqual(["cache"]);
+      expect(m.calls).toHaveLength(1);
+    } finally { m.restore(); }
+  });
+
+  test("授权、验证及限流失败不尝试备用入口，重复读取走负缓存", async () => {
+    for (const [host, status, category] of [
+      ["www.politico.com", 402, "paywall"],
+      ["www.bloomberg.com", 200, "blocked"],
+      ["www.standardmedia.co.ke", 403, "blocked"],
+      ["www.standardmedia.co.ke", 429, "rate-limited"],
+    ] as const) {
+      const url = `https://${host}/article/2133/restricted-${status}`;
+      const m = mockFetch(() => status === 200
+        ? html200(FULL_HTML.replace(TITLE, "Bloomberg - Are you a robot?"))
+        : new Response(null, { status }));
+      try {
+        await catchErr(fetchArticle(url, undefined, { force: true }));
+        expect((await verdictRow(url)).category).toBe(category);
+        expect((await catchErr(fetchArticle(url))).cachedFailure).toBe(true);
+        expect(m.calls).toEqual([url]);
+      } finally { m.restore(); }
+    }
+  });
+
+  test("公开文章重定向后遇短暂 503，重试成功并缓存", async () => {
+    const url = "https://www.politico.com/news/redirect-test";
+    const m = mockFetch((u, n) => u === url
+      ? new Response(null, { status: 302, headers: { location: "/news/public-test" } })
+      : n === 2 ? new Response(null, { status: 503 }) : html200(FULL_HTML));
+    try {
+      expect((await fetchArticle(url)).paragraphs[0]).toStartWith("FULL");
+      expect((await fetchArticle(url)).fetchAttempts).toEqual(["cache"]);
+      expect(m.calls).toHaveLength(4);
+    } finally { m.restore(); }
+  });
+
+  test("备用页返回限流时停止，强制读取也遵守 Retry-After", async () => {
+    const url = "https://www.theguardian.com/world/wait-test";
+    const m = mockFetch((_, n) => n === 1 ? html200('<link rel="amphtml" href="/amp"><link rel="amphtml" href="/second">')
+      : new Response(null, { status: 429, headers: { "Retry-After": "600" } }));
+    try {
+      expect((await catchErr(fetchArticle(url))).httpStatus).toBe(429);
+      expect((await catchErr(fetchArticle(url, undefined, { force: true }))).cachedFailure).toBe(true);
+      expect(m.calls).toEqual([url, "https://www.theguardian.com/amp"]);
+    } finally { m.restore(); }
+  });
+
   test("替代入口：成功与失败都记 primary+alternate", async () => {
     const okUrl = "https://www.standardmedia.co.ke/article/2101/p021-alt-ok";
-    const m1 = mockFetch((u) => (u.includes("output=1") ? html200(FULL_HTML) : blocked()));
+    const m1 = mockFetch((u) => (u.includes("output=1") ? html200(FULL_HTML) : new Response(null, { status: 404 })));
     try {
       const r = await fetchArticle(okUrl, { title: TITLE, source: "The Standard" }, { force: true });
       expect(r.fetchAttempts).toEqual(["primary", "alternate:standardmedia.co.ke"]);
@@ -110,7 +166,7 @@ describe("P0.2-1 fetchAttempts 留痕与 Singleflight", () => {
     } finally { m1.restore(); }
 
     const failUrl = "https://www.standardmedia.co.ke/article/2102/p021-alt-fail";
-    const m2 = mockFetch(blocked);
+    const m2 = mockFetch(() => new Response(null, { status: 404 }));
     try {
       const err = await catchErr(fetchArticle(
         failUrl, { title: TITLE, source: "The Standard" }, { force: true },

@@ -366,6 +366,7 @@ Accept:
 },
 });
 // R-04：响应头超过 64KB 直接失败
+if (!res.ok) await res.body?.cancel().catch(() => {});
 checkResponseHeaders(res.headers);
 if (res.status >= 300 && res.status < 400) {
 const loc = res.headers.get("location");
@@ -380,6 +381,10 @@ const next = new URL(loc, current);
 validateArticleUrl(next.toString()); // 每跳校验，防重定向到内网
 current = next.toString();
 continue;
+}
+if (res.status === 402) {
+throw new UrlResolveError("paywall", 502, "原文站要求付费或授权访问（HTTP 402）", 402,
+parseRetryAfterMs(res.headers.get("retry-after")) ?? undefined);
 }
 if (res.status === 401 || res.status === 403) {
 throw new UrlResolveError(
@@ -607,7 +612,8 @@ console.warn(`[resolve] 代理不可用（${err.message}），回退直连`);
 const msg = (err as Error).message;
 const httpStatus = Number(msg.match(/HTTP (\d{3})/)?.[1]) || undefined;
 const failureCode: UrlFailureCode =
-httpStatus === 401 || httpStatus === 403 ? "blocked"
+httpStatus === 402 ? "paywall"
+: httpStatus === 401 || httpStatus === 403 ? "blocked"
 : httpStatus === 429 ? "rate-limited"
 : httpStatus === 404 || httpStatus === 410 ? "not-found"
 : httpStatus !== undefined && httpStatus >= 500 ? "server-error"
@@ -657,6 +663,11 @@ failureReason: "最终地址仍是 Google News 中转页，未到达原站文章
 }
 
 const title = extractPageTitle(html);
+// Some verification pages respond with 200 and enough help text to pass the JS heuristic.
+if (/<title[^>]*>\s*Bloomberg\s*[-–|]\s*Are you a robot\??\s*<\/title>/i.test(html) &&
+    /(^|\.)bloomberg\.com$/i.test(new URL(finalUrl).hostname)) {
+return { status: "failed", url: target, failureCode: "blocked", failureReason: "Bloomberg 要求浏览器验证" };
+}
 // 疑似 JS 渲染 / 验证页：几乎无可见文本且含典型提示
 const visibleText = stripTags(html).length;
 if (

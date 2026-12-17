@@ -408,6 +408,7 @@ export function extractDomContainer(
   try { host = new URL(finalUrl).hostname.toLowerCase(); } catch { /* ignore */ }
   const siteSelectors = SITE_CONTAINER_SELECTORS.find(([h]) => host.includes(h))?.[1] ?? [];
   const selectorGroups: [string, string][] = [
+    ...(/(^|\.)apnews\.com$/.test(host) ? [["ap-body", ".RichTextStoryBody"] as [string, string]] : []),
     ...siteSelectors.map((s): [string, string] => [`site:${s}`, s]),
     ["itemprop", "[itemprop='articleBody']"],
     ["article", "article"],
@@ -450,6 +451,10 @@ export function extractDomContainer(
       const linkDensity = totalChars ? linkChars / totalChars : 0;
       if (linkDensity > 0.6) continue;
       const pollutionRate = assessPollution(paragraphs);
+      // AP wraps the photo gallery and story in the same article.
+      if (strategy === "ap-body" && pollutionRate === 0 && paragraphs.length >= 2) {
+        return { paragraphs, strategy: "dom-ap-body", pollutionRate };
+      }
       const titleBonus = title && paragraphs.join("").includes(title.slice(0, 12)) ? 50 : 0;
       const score = chars * (1 - linkDensity) * (1 - pollutionRate) + paragraphs.length * 10 + titleBonus;
       candidates.push({ paragraphs, strategy: `dom-${strategy}`, score, pollutionRate });
@@ -690,7 +695,7 @@ function extractContent(
     .map((c) => ({ ...c, chars: c.paras.join("").length }))
     .filter((c) => c.chars >= 60 && c.pollution <= 0.34)
     .sort((a, b) => b.chars * (1 - b.pollution) * b.weight - a.chars * (1 - a.pollution) * a.weight);
-  const chosen = cand[0];
+  const chosen = cand.find(c => c.strategy === "dom-ap-body") ?? cand[0];
   if (chosen) {
     const useR = chosen.strategy === "readability";
     let images = useR ? rImages : [];
@@ -795,7 +800,7 @@ export function extractAlternateUrls(html: string, baseUrl: string): string[] {
 /**
  * P0.1 公开替代入口登记表（人工核查，2026-12-14 实测）：
  * 只登记媒体公开提供的 AMP/print 入口模式，不猜 URL、不绕反爬/付费墙；
- * 替代页同样 403 即停。未登记域名不尝试任何模式变换。
+ * 原页或替代页遇访问限制即停。未登记域名不尝试任何模式变换。
  * - standardmedia.co.ke：原文 403，?output=1 公开版 200（样本实测）。
  * - theguardian.com：官方 AMP 子域 amp.theguardian.com 公开可达（实测 200）。
  * La Jornada/Reuters/Politico 等实测替代模式仍 403/robots 禁止，不登记。
@@ -1084,16 +1089,20 @@ async function executeFetch(
     }
   }
 
+  const stopOnRestriction = (result: Extract<UrlResolution, { status: "failed" }>) =>
+    Boolean(result.retryAfterMs) || ["blocked", "rate-limited", "paywall", "js-required"].includes(result.failureCode);
   const fetchAttempts: string[] = ["primary"];
   let resolved = await resolveArticleUrl(rawUrl);
-  // P0.1：HTTP 层失败（403/超时/JS）此前直接终止、从不试替代入口。
-  // 现对登记表公开入口逐个尝试（同质量门，标题逐请求校验），
-  // 全部失败才降级；未登记域名不猜模式，403 媒体不硬撞。
-  if (resolved.status === "failed" && !resolved.googleNewsUrl && !resolved.retryAfterMs && resolved.httpStatus !== 429) {
+  // 仅对非访问限制的失败尝试公开备用地址。
+  if (resolved.status === "failed" && !resolved.googleNewsUrl && !resolved.retryAfterMs &&
+      ["network", "timeout", "server-error", "not-found", "http-error"].includes(resolved.failureCode)) {
     for (const alt of registeredAlternateUrls(rawUrl ?? "")) {
       fetchAttempts.push(`alternate:${domainOf(alt) ?? "unknown"}`);
       const altResolved = await resolveArticleUrl(alt);
-      if (altResolved.status === "ok") { resolved = altResolved; break; }
+      if (altResolved.status === "ok" || stopOnRestriction(altResolved)) {
+        resolved = altResolved;
+        break;
+      }
     }
   }
   if (resolved.status === "failed") {
@@ -1122,14 +1131,25 @@ async function executeFetch(
       ...(resolved.canonicalUrl && normalizeUrl(resolved.canonicalUrl) !== normalizeUrl(resolved.finalUrl)
         ? [resolved.canonicalUrl] : []),
     ].slice(0, 2);
-    for (const alt of alternates) {
+    for (const alt of err.code === "paywall" ? [] : alternates) {
       fetchAttempts.push(`alternate:${domainOf(alt) ?? "unknown"}`);
       const altResolved = await resolveArticleUrl(alt);
-      if (altResolved.status !== "ok") continue;
+      if (altResolved.status !== "ok") {
+        if (stopOnRestriction(altResolved)) {
+          return { ...base, fetchAttempts, kind: "resolved-failed", resolved: {
+            ...altResolved, googleNewsUrl: resolved.googleNewsUrl, canonicalUrl: resolved.canonicalUrl,
+          } };
+        }
+        continue;
+      }
       try {
         content = extractContent(altResolved.html, alt, altResolved.title || "");
         break;
-      } catch { /* 下一个替代入口 */ }
+      } catch (error) {
+        if (error instanceof ArticleError && error.code === "paywall") {
+          return { ...base, fetchAttempts, kind: "extract-failed", err: error, resolved, recordKey, finalUrl };
+        }
+      }
     }
     if (!content) {
       return {

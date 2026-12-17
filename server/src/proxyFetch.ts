@@ -279,7 +279,7 @@ function parseHeaders(head: string): {
 export class ProxyHttpError extends Error {
   status: number;
   retryAfterMs: number | null;
-  constructor(status: number, retryAfterMs: number | null = null) {
+  constructor(status: number, retryAfterMs: number | null = null, readonly responsePrefix = "") {
     super(`HTTP ${status}`);
     this.name = "ProxyHttpError";
     this.status = status;
@@ -579,7 +579,10 @@ export async function fetchTextViaProxyDetailed(
         continue;
       }
       if (status < 200 || status >= 300) {
-        throw new ProxyHttpError(status, retryAfterMs);
+        // Google News can return a traffic restriction page with HTTP 503.
+        const prefix = status === 503 && targetHost === "news.google.com"
+          ? text.slice(sep + 4, sep + 4 + 4096) : "";
+        throw new ProxyHttpError(status, retryAfterMs, prefix);
       }
       let bodyBuf: Buffer = raw.subarray(sep + 4);
       if (!rawTruncated && contentLength !== null) {

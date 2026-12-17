@@ -27,9 +27,10 @@
  */
 import { and, eq, isNotNull, lt } from "drizzle-orm";
 import { db } from "./db";
-import { readBodyCapped } from "./limits";
+import { readBodyCapped, readStreamCapped } from "./limits";
 import {
   ProxyHttpError,
+  parseRetryAfterMs,
   ProxyTunnelError,
   fetchTextViaProxy,
   invalidateProxyCache,
@@ -299,7 +300,7 @@ async function defaultGnFetch(
       } else if (err instanceof ProxyHttpError) {
         return {
           status: err.status,
-          text: "",
+          text: err.responsePrefix,
           retryAfterMs: err.retryAfterMs ?? undefined,
         };
       } else {
@@ -323,13 +324,13 @@ async function defaultGnFetch(
         ...init.headers,
       },
     });
-    const retryAfter = res.headers.get("retry-after");
-    const retryAfterMs =
-      retryAfter && Number.isFinite(Number(retryAfter))
-        ? Number(retryAfter) * 1000
-        : undefined;
+    const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after")) ?? undefined;
     if (!res.ok) {
-      // 错误响应不读 body（可能很大），取消掉
+      // Google also uses 503 for automated-query restrictions. Read at most 4 KiB.
+      if (res.status === 503 && res.body) {
+        const { buf } = await readStreamCapped(res.body, { maxBytes: 4096, allowTruncate: true });
+        return { status: 503, text: buf.toString("utf8"), retryAfterMs };
+      }
       await res.body?.cancel().catch(() => {});
       return { status: res.status, text: "", retryAfterMs };
     }
@@ -452,7 +453,10 @@ class GnFailure extends Error {
   }
 }
 
-function httpFailure(status: number, what: string, retryAfterMs?: number): GnFailure {
+function httpFailure({ status, text, retryAfterMs }: GnFetchResponse, what: string): GnFailure {
+  if (status === 503 && /sending automated queries|unusual traffic from your computer network/i.test(text)) {
+    return new GnFailure("rate-limited", `Google News 限制自动请求（HTTP 503，${what}）`, { retryAfterMs });
+  }
   if (status === 429) {
     return new GnFailure("rate-limited", `Google News 限流（HTTP 429，${what}）`, {
       retryable: true,
@@ -475,7 +479,7 @@ async function decodeOnce(
     timeoutMs,
   });
   if (page.status < 200 || page.status >= 300) {
-    throw httpFailure(page.status, "中转页", page.retryAfterMs);
+    throw httpFailure(page, "中转页");
   }
   // 偶发直接重定向到原站：最终 URL 本身就是真实地址，不再调 batchexecute。
   if (page.finalUrl && !parseGoogleNewsArticleId(page.finalUrl)) {
@@ -496,7 +500,7 @@ async function decodeOnce(
     timeoutMs,
   });
   if (res.status < 200 || res.status >= 300) {
-    throw httpFailure(res.status, "batchexecute", res.retryAfterMs);
+    throw httpFailure(res, "batchexecute");
   }
   const real = parseBatchexecuteResponse(res.text);
   if (!real) {
@@ -509,8 +513,10 @@ async function decodeOnce(
 
 function cacheTtlMs(entry: GnCacheEntry): number {
   if (entry.status === "resolved") return RESOLVED_CACHE_TTL_MS;
-  if (entry.errorCode === "rate-limited") return RATE_LIMITED_CACHE_TTL_MS;
-  return FAILED_CACHE_TTL_MS;
+  const base = entry.errorCode === "rate-limited" ? RATE_LIMITED_CACHE_TTL_MS : FAILED_CACHE_TTL_MS;
+  // Keep explicit waits across restarts without changing the resolution table.
+  const until = entry.error?.match(/Retry-After: (\S+)$/)?.[1];
+  return until ? Math.max(base, (Date.parse(until) || 0) - entry.resolvedAt) : base;
 }
 
 /**
@@ -639,7 +645,7 @@ export async function resolveGoogleNewsUrl(
               { retryable: true },
             );
           }
-          if (!lastFailure.retryable || attempt >= maxAttempts) break;
+          if (!lastFailure.retryable || attempt >= maxAttempts || (lastFailure.retryAfterMs ?? 0) > 15_000) break;
           const backoff = Math.min(
             15_000,
             Math.max(
@@ -661,7 +667,9 @@ export async function resolveGoogleNewsUrl(
             canonicalUrl: null,
             sourceDomain: null,
             errorCode: failure.code,
-            error: failure.message,
+            error: failure.retryAfterMs
+              ? `${failure.message} Retry-After: ${new Date(now() + failure.retryAfterMs).toISOString()}`
+              : failure.message,
             resolvedAt: now(),
           })
           .catch((err) =>
