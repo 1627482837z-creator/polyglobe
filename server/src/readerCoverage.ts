@@ -1,8 +1,10 @@
+import { inArray } from "drizzle-orm";
+import { getVerdictsByKeys, verdictIsFresh } from "./articleVerdicts";
 import { CHANNEL_MAP } from "./channels";
-import { sqliteDb } from "./db";
+import { db, sqliteDb } from "./db";
 import { realUrlKey } from "./events";
-import { fetchText, groupId, parseRssItems } from "./rss";
-import type { CoverageLink, NewsItem } from "./schema";
+import { fetchText, groupId, normalizeUrl, parseRssItems } from "./rss";
+import { urlResolutions, type CoverageLink, type NewsItem } from "./schema";
 
 const DAY = 24 * 3600_000;
 
@@ -61,17 +63,41 @@ export function groupPeers(item: NewsItem, rows: NewsItem[]): CoverageLink[] {
   return [];
 }
 
+// Budget is three publisher reads. Use only local evidence to prioritize
+// links before spending any requests. Keep the newest title for a duplicate
+// URL and validate the selected candidate through the normal reader path.
+export async function preferReadable(links: CoverageLink[], now = Date.now()) {
+  const unique = links.filter((link, i) => links.findIndex(other => other.url === link.url) === i);
+  if (unique.length < 2) return unique;
+  try {
+    const rows = await db.select({
+      id: urlResolutions.urlKey, url: urlResolutions.canonicalUrl, status: urlResolutions.status,
+      google: urlResolutions.googleNewsUrl,
+    }).from(urlResolutions).where(inArray(urlResolutions.urlKey, unique.map(link => link.url)));
+    const urls = new Map(rows.filter(r => r.status === "resolved" && r.url && r.google && groupId(r.google) === r.id)
+      .map(r => [r.id, normalizeUrl(r.url!)]));
+    const verdicts = await getVerdictsByKeys([...urls.values()]);
+    const priority = (link: CoverageLink) => {
+      const verdict = verdicts.get(urls.get(link.url) ?? "");
+      if (!verdict || !verdictIsFresh(verdict, now)) return 2;
+      if (verdict.verdict === "ok") return 0;
+      if (verdict.summaryQualified) return verdict.summaryKind === "rss-body" ? 1 : 2;
+      return 3;
+    };
+    unique.sort((a, b) => priority(a) - priority(b));
+  } catch { /* A missing cache must not prevent a normal read. */ }
+  return unique;
+}
+
 let globalFeed: { until: number; rows: Promise<NewsItem[]> } | undefined;
 export async function groupFor(item: NewsItem, global: boolean, current: NewsItem[]): Promise<CoverageLink[]> {
-  if (item.coverage?.length) return item.coverage;
   if (!groupId(item.googleNewsUrl ?? item.url)) return [];
-  const peers = groupPeers(item, current);
-  if (peers.length) return peers;
+  const peers = item.coverage?.length ? [...item.coverage] : groupPeers(item, current);
   const prior = previous.get(realUrlKey(item) ?? "");
   if (prior && prior.until > Date.now()) {
-    const cached = groupPeers(item, [prior.item]);
-    if (cached.length) return cached;
+    peers.push(...groupPeers(item, [prior.item]));
   }
+  if (peers.length) return preferReadable(peers);
   if (!global) return [];
   // One shared refresh covers all open global readers, including old tabs.
   if (!globalFeed || globalFeed.until <= Date.now()) {
@@ -80,5 +106,5 @@ export async function groupFor(item: NewsItem, global: boolean, current: NewsIte
       .catch(() => []);
     globalFeed = { until: Date.now() + 15 * 60_000, rows };
   }
-  return groupPeers(item, await globalFeed.rows);
+  return preferReadable(groupPeers(item, await globalFeed.rows));
 }

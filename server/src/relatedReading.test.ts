@@ -2,7 +2,7 @@ import { beforeAll, expect, test } from "bun:test";
 import type { ArticleResult } from "./article";
 import { getFreshVerdict, recordVerdict } from "./articleVerdicts";
 import { runMigrations, sqliteDb } from "./db";
-import { groupFor, groupPeers, recentHeadline, rememberGroups } from "./readerCoverage";
+import { groupFor, groupPeers, preferReadable, recentHeadline, rememberGroups } from "./readerCoverage";
 import { coverageLinks, parseRssItems } from "./rss";
 import { eventCandidates, findRelatedReading, relatedReading } from "./relatedReading";
 import type { CoverageLink, NewsItem } from "./schema";
@@ -29,6 +29,24 @@ test("新闻轮换后原头条成为组内第二条，仍按完整 ID 与媒体�
   expect(groupPeers({ ...lead, url: google("lead2") }, [newLead])).toEqual([]);
   expect(groupPeers({ ...lead, url: "https://example.net/rss/articles/CBMiabcdelead" }, [newLead])).toEqual([]);
   expect(groupPeers(lead, [{ ...newLead, url: "http://localhost/" }])).toEqual([]);
+});
+
+test("三次读取预算优先留给同组内已验证的报道，过期判定和未知来源保持原有顺序", async () => {
+  const links = ["x", "y", "z", "w"].map(id => ({ ...story, source: "News " + id, url: google("known" + id) }));
+  const now = Date.now();
+  for (const i of [0, 3]) {
+    const url = "https://source" + i + ".example.org/article";
+    sqliteDb.query("INSERT INTO url_resolutions (url_key,canonical_url,status,resolved_at,google_news_url) VALUES (?,?,?,?,?)")
+      .run(links[i].url, url, "resolved", now, links[i].url + "?oc=5");
+    await recordVerdict([url], i === 0 ? { verdict: "failed", category: "blocked" } : { verdict: "ok" });
+  }
+  const candidates = await groupFor({ ...lead, coverage: links }, true, []);
+  expect(candidates).toEqual([links[3], links[1], links[2], links[0]]);
+  expect(await preferReadable([...links, { ...links[2], title: "Earlier title" }], now + 25 * 3600_000)).toEqual(links);
+  const { requests, deps } = fakeDeps();
+  const report = await findRelatedReading(lead, [], async () => candidates, deps);
+  expect(requests).toEqual([links[3].url]);
+  expect(report?.source).toBe(links[3].source);
 });
 
 test("旧标签页只保留最近一天的分组线索，不存正文或摘要", () => {
