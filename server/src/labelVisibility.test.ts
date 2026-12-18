@@ -31,24 +31,25 @@ describe("手机端国家标签可见性", () => {
 
   test("只在正面显示：背面与球边外隐藏", () => {
     expect(labelVisibility({ facing: -0.5, marginPx: 40, collides: false, isSelected: false }).visible).toBe(false);
-    expect(labelVisibility({ facing: 0.1, marginPx: 40, collides: false, isSelected: false }).reason).toBe("back");
+    expect(labelVisibility({ facing: 0.05, marginPx: 40, collides: false, isSelected: false }).reason).toBe("back");
     const limb = labelVisibility({ facing: 0.3, marginPx: 40, collides: false, isSelected: false });
     expect(limb.opacity).toBeGreaterThan(0.02);
-    expect(limb.opacity).toBeLessThan(0.5);
+    expect(limb.opacity).toBeLessThan(0.65); // 临边放宽后比旧口径亮，但仍渐淡
   });
 
   test("画布边距不足渐淡、已被裁切时隐藏，不显示半截名称", () => {
     const clipped = labelVisibility({ facing: 0.9, marginPx: -10, collides: false, isSelected: false });
     expect(clipped.opacity).toBe(0);
     expect(clipped.visible).toBe(false);
-    const near = labelVisibility({ facing: 0.9, marginPx: 3, collides: false, isSelected: false });
+    const near = labelVisibility({ facing: 0.9, marginPx: 0, collides: false, isSelected: false });
     expect(near.opacity).toBeCloseTo(0.5, 5);
     expect(near.reason).toBe("faint");
   });
 
-  test("碰撞压淡、选中除外；窄屏碰撞间距收紧", () => {
+  test("碰撞直接隐藏不叠幽灵字、选中除外；窄屏碰撞间距收紧", () => {
     const hit = labelVisibility({ facing: 0.9, marginPx: 40, collides: true, isSelected: false });
-    expect(hit.opacity).toBeCloseTo(0.08, 5);
+    expect(hit.opacity).toBe(0);
+    expect(hit.visible).toBe(false);
     expect(hit.reason).toBe("collision");
     const sel = labelVisibility({ facing: 0.9, marginPx: 40, collides: true, isSelected: true });
     expect(sel.opacity).toBe(1);

@@ -55,21 +55,22 @@ export type LabelVisibility = {
 };
 
 /**
- * 标签不透明度：朝向 0.1 以下不可见、0.6 以上全清晰（只正面显示）；
- * 画布边距不足时渐淡，边距 ≤-6px 完全隐藏（宁可不显示，不裁切名称）；
- * 碰撞时压到 0.08（选中除外，由调用方保证选中优先保留）。
+ * 标签不透明度：朝向 0.05 以下不可见、0.5 以上全清晰（只正面显示，
+ * 临边不过早变淡）；画布边距不足时渐淡，边距 ≤-6px 完全隐藏
+ * （宁可不显示，不裁切名称）；碰撞时直接隐藏而非 0.08 幽灵叠字
+ * （2026-12-18 欧洲标签复核：桌面 1 对、手机 4 对碰撞叠字），
+ * 选中除外，由调用方保证选中优先保留；标记仍在，放大/选中即显。
  */
 export function labelVisibility(input: LabelVisibilityInput): LabelVisibility {
   const { facing, marginPx, collides, isSelected } = input;
-  if (facing <= 0.1) return { opacity: 0, visible: false, reason: "back" };
-  const t = Math.min(1, Math.max(0, (facing - 0.1) / 0.5));
+  if (facing <= 0.05) return { opacity: 0, visible: false, reason: "back" };
+  const t = Math.min(1, Math.max(0, (facing - 0.05) / 0.45));
   const smooth = t * t * (3 - 2 * t);
-  const canvas = Math.min(1, Math.max(0, (marginPx + 6) / 18));
+  const canvas = Math.min(1, Math.max(0, (marginPx + 6) / 12));
   let opacity = smooth * canvas;
   let reason: LabelVisibility["reason"] = null;
   if (collides && !isSelected) {
-    opacity *= 0.08;
-    reason = "collision";
+    return { opacity: 0, visible: false, reason: "collision" };
   } else if (canvas < 0.5) {
     reason = "canvas-edge";
   } else if (opacity <= 0.5) {

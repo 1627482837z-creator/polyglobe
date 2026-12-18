@@ -217,11 +217,16 @@ function makeLabelTexture(text: string, highlight: boolean): THREE.CanvasTexture
   const ctx = c.getContext("2d")!;
   ctx.font = font;
   ctx.textBaseline = "middle";
-  // 描边保证在亮/暗背景上都可读
-  ctx.lineWidth = 6;
-  ctx.strokeStyle = "rgba(2,6,23,0.85)";
+  // 深色底衬 + 描边保证在亮/暗背景上都可读（浅色主题下白字压亮地球
+  // 对比度不足，2026-12-18 复核后加半透明底衬）。
+  ctx.fillStyle = "rgba(2,6,23,0.42)";
+  ctx.beginPath();
+  ctx.roundRect(2, 6, w - 4, 52, 14);
+  ctx.fill();
+  ctx.lineWidth = 7;
+  ctx.strokeStyle = "rgba(2,6,23,0.9)";
   ctx.strokeText(text, 14, 34);
-  ctx.fillStyle = highlight ? "#f0abfc" : "#e2e8f0";
+  ctx.fillStyle = highlight ? "#f0abfc" : "#f1f5f9";
   ctx.fillText(text, 14, 34);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace=THREE.SRGBColorSpace;
@@ -2018,7 +2023,9 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       // 沙特/印度/泰国/越南等）标签再小一档（0.12），给碰撞淡出留出空间；
       // 选中频道不受影响。
       const inAsiaDense = ch.lat >= 5 && ch.lat <= 55 && ch.lon >= 60 && ch.lon <= 145;
-      const labelH = inAsiaDense && !isSel ? 0.12 : 0.15;
+      // 欧洲密集区同理小一档（2026-12-18 复核：英法德波兰等在初始距离
+      // 仍互相碰撞），给碰撞隐藏留出空间，选中不受影响。
+      const labelH = (inAsiaDense || isEuropeCluster(ch.lat, ch.lon)) && !isSel ? 0.12 : 0.15;
       const aspect = labelTex.image.width / 64;
       const baseW = labelH * aspect;
       const baseH = labelH;
