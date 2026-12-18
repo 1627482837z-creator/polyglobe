@@ -239,6 +239,34 @@ function checkLayout(host:string, publisher:string, markup:string, overrides:Par
   return assess({url_key:normalizeUrl(link),title,source:publisher,claim:""},a);
 }
 
+test("Premium Times retains section headings and rejects clipped or unrecognized blocks",()=>{
+  const check = (s:string) => checkLayout("premiumtimesng.com","Premium Times Nigeria",
+    '<div class="entry-content"><div class="content-inner">'+s+'</div></div>');
+  const heading = "<h3>Opening season</h3>";
+  const share = '<div class="sharedaddy sd-sharing-enabled"><div class="sd-sharing">Share this:<div class="sd-content"><a class="sd-button" data-shared="sharing-twitter-1">Share on X</a></div></div></div>';
+  expect(publishedText(check(heading+blocks+share))).toEqual(["Opening season "+paragraphs[0],...paragraphs.slice(1)]);
+  expect(check(blocks+share.replace("Share this:","Share this: Extra text.")).reason).not.toBe("pass");
+  expect(check(blocks+'<div class="premi-content-7">Unexpected paragraph.</div>').reason).not.toBe("pass");
+  expect(check(blocks+heading).reason).not.toBe("pass");
+  expect(check(blocks+"<p>The article was cut off…</p>").reason).not.toBe("pass");
+  expect(check(blocks+'<p hidden>Hidden ending.</p>').reason).not.toBe("pass");
+  expect(check(blocks+'<div data-paywall="true"></div>').reason).not.toBe("pass");
+});
+
+test("Ukrinform preserves lead, rejects hidden text and requires a distinct editorial body",()=>{
+  const lead="The local gardening group has published its first report on the project.";
+  const wrap=(body:string)=>'<article class="news"><h1 class="newsTitle">'+title+'</h1><div class="newsText"><div class="newsHeading">'+lead+'</div><div>'+body+'</div></div></article>';
+  const check=(s:string)=>checkLayout("ukrinform.net","Ukrinform",s);
+  const related='<section class="read"><b>Read also: </b><a href="/rubric-local/123">Earlier coverage</a></section>';
+  const ad='<div class="afterNewItemMobileBanner mobileBanner" style="display:none"><div data-name="after_news_item_mobile"></div></div>';
+  expect(publishedText(check(wrap(blocks+related+ad)))).toEqual([lead,...paragraphs]);
+  expect(check(wrap(blocks+ad.replace("</div>","Extra text.</div>"))).reason).not.toBe("pass");
+  expect(check(wrap(blocks+related.replace("</section>","More text.</section>"))).reason).not.toBe("pass");
+  expect(check(wrap(blocks)+wrap(blocks)).reason).not.toBe("pass");
+  expect(check(wrap(blocks).replace(lead,"Clipped…")).reason).not.toBe("pass");
+  expect(check(wrap(blocks).replace(title,"Unrelated news about an election")).reason).not.toBe("pass");
+});
+
 test("Global News keeps article paragraphs and rejects ambiguous widgets and clipped text",()=>{
   const wrap = (body:string) => '<article class="l-article__text js-story-text">'+body+'</article>';
   const ad = '<div class="c-ad l-article__ad"><span class="c-ad__label">Story continues below advertisement</span></div>';

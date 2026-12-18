@@ -410,7 +410,18 @@ export function extractDomContainer(
   }
   const region = publisherBody(document, publisherHost(finalUrl) ?? "");
   if (region && "main" in region) {
-    const blocks = [...region.main.querySelectorAll("p,h2,h3")].map(el => el.textContent ?? "");
+    const blocks: string[] = [];
+    let heading = "";
+    for (const el of region.main.querySelectorAll("p,h2,h3")) {
+      // Keep a section title with its first paragraph. The gate still compares
+      // the reader with every character in the independent, ungrouped DOM.
+      if (region.publisher === "Premium Times Nigeria" && el.matches("h3")) {
+        heading = (el.textContent ?? "").trim() + " ";
+        continue;
+      }
+      blocks.push(heading + (el.textContent ?? ""));
+      heading = "";
+    }
     const paragraphs = cleanTextParagraphs(blocks, title, { preserveShort: true });
     return { paragraphs, strategy: region.strategy, pollutionRate: assessPollution(paragraphs) };
   }

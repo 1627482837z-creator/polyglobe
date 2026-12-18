@@ -5,6 +5,8 @@ import { parseHTML } from "linkedom";
 // Only the extractor splits paragraphs. The gate compares ALL remaining text.
 const layouts = new Map([
   ...editionLayouts,
+  ["ukrinform.net", ["Ukrinform", "article.news > .newsText"]],
+  ["premiumtimesng.com", ["Premium Times Nigeria", ".entry-content > .content-inner"]],
   ["globalnews.ca", ["Global News", "article.l-article__text.js-story-text"]],
   ["chinanews.com.cn", ["中国新闻网", ".left_zw"]],
   ["aa.com.tr", ["Anadolu Ajansı", ".embed-responsive.prose"]],
@@ -45,6 +47,38 @@ function cctvBody(doc: Document): Region | undefined {
   return {main,publisher:"央视网",strategy:"dom-publisher:news.cctv.com"};
 }
 
+function preparePremiumTimes(main: Element): boolean {
+  const widgets = new Map([
+    ["premi-before-content","Add us on Google"],
+    ["premi-content-6","Join the Premium Times WhatsApp Community For Quick Access To News and Happenings Around You. Open in WhatsApp"],
+    ["premi-content-7","Stay Ahead with Premium Times Follow us on Google News and never miss breaking stories, investigations, and in-depth reporting. Add as a preferred source on Google"],
+    ["premi-after-content","Discover more from Premium Times Nigeria Subscribe to get the latest posts sent to your email. Type your email… Subscribe"],
+  ]);
+  for (const el of [...main.children]) {
+    const label = text(el);
+    if (el.matches("p")) continue;
+    if (el.matches("h3")) {
+      const link = el.querySelector('strong > a[href^="https://www.premiumtimesng.com/"]');
+      if (link && text(link) && label === "READ ALSO: " + text(link)) el.remove();
+      else if (!label || /^read also/i.test(label) || !el.nextElementSibling?.matches("p")) return false;
+      continue;
+    }
+    if (el.matches("figure.wp-caption")) {
+      const caption = el.querySelector("figcaption");
+      if (!caption || !el.querySelector("img") || el.querySelector("p") || label !== text(caption)) return false;
+    } else if (el.matches("div.sharedaddy.sd-sharing-enabled")) {
+      const links = el.querySelectorAll(".sd-sharing .sd-content a.sd-button[data-shared]");
+      if (!links.length || el.querySelector("p,blockquote")) return false;
+      links.forEach(link=>link.remove());
+      if (text(el) !== "Share this:") return false;
+    } else if (el.matches("div")) {
+      if (label && ![...widgets].some(([cls,value])=>el.classList.contains(cls) && label===value)) return false;
+    } else return false;
+    el.remove();
+  }
+  return true;
+}
+
 export function publisherBody(doc: Document, host: string): Region | undefined {
   if (host === "news.cctv.com") return cctvBody(doc);
   const layout = host === "yna.co.kr" && doc.querySelector(".story-news")
@@ -57,6 +91,35 @@ export function publisherBody(doc: Document, host: string): Region | undefined {
   const main = regions[0];
   if (!main) return invalid;
   let lead: string | undefined;
+  if (host === "ukrinform.net") {
+    const intro = main.firstElementChild;
+    const body = main.lastElementChild;
+    if (doc.querySelectorAll("article.news").length !== 1 ||
+        main.children.length !== 2 || !intro?.matches("div.newsHeading") ||
+        !body?.matches("div") || !text(intro) || intro.children.length || intro.attributes.length !== 1 ||
+        doc.querySelectorAll("article.news h1.newsTitle").length !== 1) return invalid;
+    lead = text(intro);
+    intro.remove();
+    for (const el of [...body.children]) {
+      if (el.matches("div.afterNewItemMobileBanner.mobileBanner") && !text(el) &&
+          el.children.length === 1 && el.firstElementChild?.matches('div[data-name="after_news_item_mobile"]')) {
+        el.remove();
+      } else if (el.matches("section.read")) {
+        const link = el.querySelector('a[href^="/rubric-"]');
+        if (!link || !text(link) || el.children.length !== 2 || !el.firstElementChild?.matches("b") ||
+            text(el) !== "Read also: " + text(link) || el.querySelector("p,blockquote")) return invalid;
+        el.remove();
+      } else if (el.matches("p") && !text(el) && el.children.length === 1 &&
+          el.firstElementChild?.matches('iframe[src^="https://www.facebook.com/plugins/post.php?href="]:not([srcdoc])')) {
+        el.remove();
+      }
+    }
+    const tail = [...body.querySelectorAll("p")].at(-1);
+    if (tail?.children.length === 1 && tail.firstElementChild?.matches("em") &&
+        text(tail) === text(tail.firstElementChild) && /^Photo: [A-Z]{2,8}$/.test(text(tail)) &&
+        main.parentElement?.querySelector('img[src^="https://static.ukrinform.com/photos/"]')) tail.remove();
+  }
+  if (host === "premiumtimesng.com" && !preparePremiumTimes(main)) return invalid;
   if (host === "globalnews.ca") {
     for (const other of doc.querySelectorAll("article")) {
       if (other !== main && (!other.matches(".sidebar-widget__card") ||

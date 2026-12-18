@@ -98,6 +98,9 @@ export type DirectRssSourceConfig = {
 };
 
 export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
+  ua: [
+    { id: "ukrinform-en-rss", name: "Ukrinform", url: "https://www.ukrinform.net/rss/block-lastnews", language: "en", priority: 1 },
+  ],
   ca: [
     { id: "global-news-ca-rss", name: "Global News", url: "https://globalnews.ca/feed/", language: "en", priority: 1 },
   ],
