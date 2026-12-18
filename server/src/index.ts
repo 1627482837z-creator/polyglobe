@@ -492,7 +492,10 @@ const server = Bun.serve({
         return json(await getCurrentsShadowComparison(db));
       }
       if (pathname === "/api/health" && req.method === "GET") {
-        return json({ ok: true, db: dbFileExists(), time: new Date().toISOString() });
+        // 构建版本标记（2026-12-18 压测建议）：Railway 注入 commit SHA，
+        // 只暴露短哈希方便对齐线上版本；本地无注入时如实 unknown。
+        const commit = (process.env.RAILWAY_GIT_COMMIT_SHA ?? process.env.GIT_COMMIT_SHA ?? "").slice(0, 7);
+        return json({ ok: true, db: dbFileExists(), time: new Date().toISOString(), build: commit || "unknown" });
       }
 
       // ---- 静态前端 ----

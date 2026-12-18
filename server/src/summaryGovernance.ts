@@ -17,7 +17,8 @@ export type SummaryQualification =
         | "too-short"
         | "title-echo"
         | "title-mismatch"
-        | "source-mismatch";
+        | "source-mismatch"
+        | "live-promo";
     };
 
 /** 归一化：小写、去标点/空白，只留字母数字与 CJK，便于回声比对。 */
@@ -90,6 +91,20 @@ export function isTitleEchoSummary(
   return false;
 }
 
+/**
+ * 直播宣传语摘要（2026-12-18 压测报告：ABC News LIVE 页摘要为
+ * “24/7 coverage of breaking news and live events”）。这类样板不含
+ * 本条新闻信息，不算摘要。只拦明确宣传句式，不误伤含 live 的真摘要。
+ */
+const LIVE_PROMO_RE =
+  /(24\/7\s+(coverage|live|news)|coverage of breaking news|watch\s+(live|the latest)|streaming live|live coverage (of|from)|全天候(报道|直播)|24小时(滚动)?(报道|直播))/i;
+export function isLivePromoSummary(
+  summary: string | null | undefined,
+): boolean {
+  const text = (summary ?? "").trim();
+  return text.length > 0 && text.length <= 160 && LIVE_PROMO_RE.test(text);
+}
+
 /** 标题一致性（摘要核对用）：归一化相等/包含，或 bigram Dice>=0.45
  * （与既有 titlesMatch 同阈值，本批不调整冻结阈值）。 */
 export function summaryTitlesConsistent(
@@ -139,6 +154,7 @@ export function qualifySummary(input: {
   const text = input.paragraphs.join(" ").trim();
   if (!text) return { qualified: false, reason: "empty" };
   if (text.length < 30) return { qualified: false, reason: "too-short" };
+  if (isLivePromoSummary(text)) return { qualified: false, reason: "live-promo" };
   const titleForEcho = input.expectedTitle || input.storedTitle;
   const sourceForEcho = input.expectedSource || input.storedSource;
   if (isTitleEchoSummary(text, titleForEcho, sourceForEcho)) {

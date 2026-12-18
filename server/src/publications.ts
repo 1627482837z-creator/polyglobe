@@ -6,6 +6,7 @@ import { CHANNELS } from "./channels";
 import { cleanFeedSummary, normalizeUrl } from "./rss";
 import { publisherLink } from "./publicationGate";
 import { isPublisherOnly } from "./domainAliases";
+import { isLivePromoSummary } from "./summaryGovernance";
 import { assess, DAY, digest, fingerprint, POLICY, type Candidate } from "./publicationGate";
 import { currentEditionProof } from "./publisherIdentity";
 import type { NewsItem } from "./schema";
@@ -205,7 +206,7 @@ export function publicChannels(now=Date.now(), includeLinks=false) {
     const expires = Math.min(r.expires,r.seen+DAY);
     const item: NewsItem = {
       rank:m.rank, title:r.title, source:r.source, url:r.url_key, id:r.id, publicationId:r.id, storyId:r.fingerprint,
-      originalUrl:r.url_key,canonicalUrl:r.url_key,sourceDomain:new URL(r.url_key).hostname,
+      canonicalUrl:r.url_key,sourceDomain:new URL(r.url_key).hostname,
       publishedAt:m.publishedAt,publishedAtKind:m.publishedAtKind,publishedAtPrecision:m.publishedAtPrecision,
       urlStatus:"resolved",urlSource:m.urlSource, readerState:"verified-full",readable:true, articleReadable:true,
       articleVerdict:"verified-readable",articleCheckedAt:new Date(r.checked).toISOString(),
@@ -229,13 +230,14 @@ export function publicChannels(now=Date.now(), includeLinks=false) {
       const historical = r.seen <= now-DAY;
       if (historical && r.reason && r.reason !== "pass") continue;
       const linkOnly = historical || isPublisherOnly(url);
+      const summary = linkOnly || isLivePromoSummary(m.summary) ? undefined : m.summary;
       groups.get(r.channel)?.push({
         rank:m.rank, title:r.title, source:r.source, storyId:r.fingerprint,
-        url, originalUrl:url, canonicalUrl:url, sourceDomain:new URL(url).hostname,
+        url, canonicalUrl:url, sourceDomain:new URL(url).hostname,
         publishedAt:m.publishedAt,publishedAtKind:m.publishedAtKind,publishedAtPrecision:m.publishedAtPrecision,
         urlStatus:"resolved", urlSource:m.urlSource, readable:false, articleReadable:false,
-        readerState:linkOnly ? "publisher-only" : limited ? (m.summary ? "summary-only" : "verified-failed") : "unverified",
-        summary:linkOnly ? undefined : m.summary, summaryKind:linkOnly ? undefined : m.summaryKind,
+        readerState:linkOnly ? "publisher-only" : limited ? (summary ? "summary-only" : "verified-failed") : "unverified",
+        summary, summaryKind:summary ? m.summaryKind : undefined,
         historical, lastSeenAt:new Date(r.seen).toISOString(),
         previewExpiresAt:new Date(historical ? r.seen+HISTORY_WINDOW :
           Math.min(r.seen+DAY,limited ? r.retry_at : Infinity)).toISOString(),

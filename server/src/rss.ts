@@ -4,7 +4,7 @@ import { parseHTML } from "linkedom";
 import { decodeEntities } from "./decodeEntities";
 import { normalizeHtmlText } from "./htmlNormalize";
 import { classifyPublishedTime } from "./publishedTime";
-import { isTitleEchoSummary } from "./summaryGovernance";
+import { isTitleEchoSummary, isLivePromoSummary } from "./summaryGovernance";
 import { readBodyCapped } from "./limits";
 import {
   ProxyTunnelError,
@@ -208,6 +208,7 @@ export function cleanFeedSummary(
   // 阶段1.3第三批：标题回声（标题+媒体名/样板尾巴）不入库、不下发，
   // 避免 SUCCESS_SUMMARY 虚高；纠正虚假指标，非摘要能力退步。
   if (isTitleEchoSummary(text, title, source)) return undefined;
+  if (isLivePromoSummary(text)) return undefined;
   if (/^(相关阅读|推荐阅读|related)/i.test(text)) return undefined;
   return text.slice(0, 2000);
 }

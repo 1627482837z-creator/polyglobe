@@ -337,3 +337,20 @@ describe("P0.1 关键路径：替代入口与摘要降级", () => {
     } finally { m.restore(); }
   });
 });
+
+describe("ArticleError 对外状态码分类（2026-12-18 稳定性批）", () => {
+  test("抓取失败不再一律 502，真上游问题保留 502", async () => {
+    const { ArticleError, articleErrorStatus } = await import("./article");
+    expect(new ArticleError(502, "x", "timeout").status).toBe(504);
+    expect(new ArticleError(502, "x", "blocked").status).toBe(403);
+    expect(new ArticleError(502, "x", "paywall").status).toBe(402);
+    expect(new ArticleError(502, "x", "not-found").status).toBe(404);
+    expect(new ArticleError(502, "x", "rate-limited").status).toBe(429);
+    expect(new ArticleError(502, "x", "no-content").status).toBe(422);
+    expect(new ArticleError(502, "x", "title-mismatch").status).toBe(422);
+    expect(new ArticleError(502, "x", "server-error").status).toBe(502);
+    expect(new ArticleError(502, "x", "network").status).toBe(502);
+    expect(articleErrorStatus(409, "no-content")).toBe(409);
+    expect(articleErrorStatus(422, "no-content")).toBe(422);
+  });
+});

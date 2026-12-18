@@ -96,6 +96,28 @@ export type ArticleResult = {
 // Only the worker receives the independent page evidence. Never serialize HTML.
 export const verificationPages = new WeakMap<ArticleResult, { html: string; landing: string }>();
 
+/**
+ * 对外状态码按失败分类诚实映射（2026-12-18 稳定性批）：抓取失败不再
+ * 一律 502 冒充网关故障。502 只留给原文站 5xx/网络/解析类真上游问题；
+ * 超时 504、限流 429、拒绝 403、付费 402、不存在 404、无正文/标题
+ * 不符/需 JS 422、链接无效 400。非 502 的显式状态（如 409/422）不变。
+ */
+export function articleErrorStatus(status: number, code?: UrlFailureCode): number {
+  if (status !== 502) return status;
+  switch (code) {
+    case "timeout": return 504;
+    case "rate-limited": return 429;
+    case "blocked": return 403;
+    case "paywall": return 402;
+    case "not-found": return 404;
+    case "invalid-url": return 400;
+    case "no-content":
+    case "title-mismatch":
+    case "js-required": return 422;
+    default: return 502;
+  }
+}
+
 export class ArticleError extends Error {
   status: number;
   code?: UrlFailureCode;
@@ -122,7 +144,7 @@ export class ArticleError extends Error {
     },
   ) {
     super(message);
-    this.status = status;
+    this.status = articleErrorStatus(status, code);
     this.code = code;
     this.httpStatus = extra?.httpStatus;
     this.category = classifyArticleFailure(code, extra?.httpStatus);

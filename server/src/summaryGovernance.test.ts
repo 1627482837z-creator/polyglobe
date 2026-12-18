@@ -128,3 +128,17 @@ describe("summary-only 派生（永不计全文）", () => {
       .toBe("verified-failed");
   });
 });
+
+describe("直播宣传语摘要过滤（2026-12-18 压测）", () => {
+  test("ABC LIVE 宣传语不合格，真摘要不受影响", async () => {
+    const { isLivePromoSummary } = await import("./summaryGovernance");
+    expect(isLivePromoSummary("24/7 coverage of breaking news and live events")).toBe(true);
+    expect(isLivePromoSummary("Bodies of 6 more miners recovered, toll goes up to 42 as rescue continues")).toBe(false);
+    const q = qualifySummary({
+      paragraphs: ["24/7 coverage of breaking news and live events"],
+      storedTitle: "LIVE: ABC News Live", storedSource: "ABC News",
+      expectedTitle: "LIVE: ABC News Live", expectedSource: "ABC News",
+    });
+    expect(q).toEqual({ qualified: false, reason: "live-promo" });
+  });
+});
