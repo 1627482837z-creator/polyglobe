@@ -1,4 +1,5 @@
-import { digest } from "./publicationGate";
+import { digest, publisherLink } from "./publicationGate";
+import { hostOf, domainConsistency } from "./domainAliases";
 import { stage, publicChannels } from "./publications";
 import { eq } from "drizzle-orm";
 import { existsSync, readFileSync } from "node:fs";
@@ -116,7 +117,7 @@ export function refreshState(): { refreshing: boolean; startedAt: number } {
   return { refreshing: refreshInFlight !== null, startedAt: refreshStartedAt };
 }
 
-export type ChannelSource = "google-news" | "gdelt";
+export type ChannelSource = "google-news" | "gdelt" | "publisher";
 
 export type ChannelPayload = {
   id: string;
@@ -172,10 +173,10 @@ function parseNewUrls(raw: unknown): string[] {
   }
 }
 
-/** 频道来源派生：items[0] 的 urlSource 是 gdelt 即备用源，否则一律算主源
- *（无快照、旧快照、直连补充在后都不影响第一条的判断）。 */
+/** 完全由媒体订阅源组成的频道单独标注，不受全文优先排序影响。 */
 export function deriveChannelSource(items: NewsItem[]): ChannelSource {
-  return items[0]?.urlSource === "gdelt" ? "gdelt" : "google-news";
+  if (items.length && items.every(i=>i.urlSource && !["google-news","gdelt"].includes(i.urlSource))) return "publisher";
+  return items.some(i=>i.urlSource==="gdelt") ? "gdelt" : "google-news";
 }
 
 /** 刷新近空保护：旧快照充足时，新结果骤降到不足三成则保留旧快照。 */
@@ -316,7 +317,7 @@ export type TitleMatchKind = "exact" | "prefix";
 /**
  * 给一条 Google News 条目在直连候选里找同一篇文章（纯函数，供单元测试）：
  * - 严格档：归一化后标题完全相同（标点/空白/全半角/末尾来源后缀不同都算相同）。
- *   同一标题多家转载时取候选顺序第一家。
+ *   同题转载也必须匹配媒体名称及已声明的来源域名。
  * - 前缀档：同源、归一化后较短一方 ≥20 字、且是较长一方的精确前缀；
  *   歧义（多家候选都前缀匹配）时返回 null，宁缺毋滥。
  * 只处理 urlStatus='google-news-unresolvable' 的条目；直连/GDELT 条目原样返回 null。
@@ -329,14 +330,18 @@ export function matchDirectLink(
   if (item.urlStatus !== "google-news-unresolvable") return null;
   const n = normalizeTitleForMatch(item.title);
   if (!n) return null;
-  const exact = candidates.find(
-    (c) => normalizeTitleForMatch(c.item.title) === n,
-  );
+  const src = item.source.trim().toLowerCase();
+  const samePublisher = (c: DirectCandidate) => {
+    if (!src || src !== c.item.source.trim().toLowerCase()) return false;
+    if (!item.claimedPublisherUrl) return true;
+    return ["consistent","alias"].includes(domainConsistency(hostOf(item.claimedPublisherUrl),
+      hostOf(c.item.canonicalUrl ?? c.item.url)));
+  };
+  const exact = candidates.find(c=>samePublisher(c) && normalizeTitleForMatch(c.item.title) === n);
   if (exact) return { candidate: exact.item, kind: "exact" };
   if (n.length < 20) return null;
-  const src = item.source.trim().toLowerCase();
   const prefixHits = candidates.filter((c) => {
-    if (c.item.source.trim().toLowerCase() !== src) return false;
+    if (!samePublisher(c)) return false;
     const cn = normalizeTitleForMatch(c.item.title);
     if (cn.length < 20) return false;
     return cn.startsWith(n) || n.startsWith(cn);
@@ -419,12 +424,19 @@ export function mergeSupplements(
   ).length;
   const directFirst = Boolean(opts.directFirst) && usableDirect >= 6;
   const base = directFirst ? out.slice(0, 5) : out;
+  // A match below the retained discovery rows must not consume its direct link.
+  if (directFirst) {
+    usedUrls.clear();
+    for (const row of base) if (row.urlStatus==="title-matched" && row.originalUrl)
+      usedUrls.add(normalizeUrl(row.originalUrl));
+  }
   const perSourceCap = directFirst ? 6 : MAX_PER_SOURCE;
   const supplementCap = directFirst ? 12 : MAX_SUPPLEMENT_PER_CHANNEL;
   const totalCap = directFirst ? 17 : 22;
   const seenUrls = new Set(base.map((i) => normalizeUrl(i.url)));
   const seenTitles = new Set(
-    base.map((i) => normalizeTitleForMatch(i.title)).filter((t) => t.length > 0),
+    base.filter(i=>i.urlStatus!=="google-news-unresolvable")
+      .map((i) => normalizeTitleForMatch(i.title)).filter((t) => t.length > 0),
   );
   const perSourceCount = new Map<string, number>();
   let appended = 0;
@@ -432,8 +444,9 @@ export function mergeSupplements(
   // 两轮追加：首轮每源封顶保多样性；直连优先时次轮放开单源封顶补满
   // supplementCap——某源在生产出口被拦（如 Guardian/NPR 对机房 IP 403）
   // 降为单源时，可读率仍能达标，而不是卡在 55%。
+  const ordered = directFirst ? interleavePublishers(candidates) : candidates;
   for (const cap of directFirst ? [perSourceCap, supplementCap] : [perSourceCap]) {
-    for (const c of candidates) {
+    for (const c of ordered) {
       if (result.length >= totalCap) break;
       if (appended >= supplementCap) break;
       if (usedUrls.has(normalizeUrl(c.item.url))) continue;
@@ -450,6 +463,42 @@ export function mergeSupplements(
     }
   }
   return result;
+}
+
+// Keep feed order within each source. A third official feed gets a slot
+// even if the first two could fill the whole channel by themselves.
+function interleavePublishers(candidates: DirectCandidate[]) {
+  const counts = new Map<string,number>();
+  return candidates.map(c=>{
+    const position=counts.get(c.sourceLabel) ?? 0;
+    counts.set(c.sourceLabel,position+1);
+    return {c,position};
+  }).sort((a,b)=>Number(!!a.c.staleFeed)-Number(!!b.c.staleFeed) || a.position-b.position).map(row=>row.c);
+}
+
+export async function fetchChannelPool(ch:ChannelDef, deadline:number,
+  deps:ChannelFetchDeps & {fetchDirect?:typeof fetchDirectCandidates} = {}) {
+  if (Date.now() >= deadline) throw new Error("刷新预算已用完");
+  // Each input is requested once per channel. Both paths keep their existing
+  // concurrency, timeout, circuit and freshness controls.
+  const [discovery,official] = await Promise.allSettled([
+    fetchChannelItemsWithFallback(ch,deadline,deps),
+    Promise.resolve().then(()=>(deps.fetchDirect ?? fetchDirectCandidates)(ch.id)),
+  ]);
+  const candidates = official.status==="fulfilled" ? official.value.filter(({item})=>{
+    const url=item.canonicalUrl || item.originalUrl || item.url;
+    return !!publisherLink({url_key:normalizeUrl(url),title:item.title,source:item.source,
+      claim:item.claimedPublisherUrl ?? ""},url);
+  }) : [];
+  if (official.status==="rejected") console.warn("[news] 直连源暂不可用",ch.id,official.reason);
+  const base = discovery.status==="fulfilled" ? discovery.value.items : [];
+  // 新接单源频道保留完整的聚合列表，仅在聚合不可用时扩大直供占比。
+  const supplementOnly = ["ca", "ng", "ar"].includes(ch.id);
+  const items = mergeSupplements(base, candidates, {
+    directFirst: !base.length || (hasDirectRssConfig(ch.id) && !supplementOnly),
+  });
+  if (!items.length) throw discovery.status==="rejected" ? discovery.reason : new Error("没有可用来源");
+  return {items,candidates};
 }
 
 /**
@@ -498,12 +547,11 @@ export type ChannelFetchDeps = {
 };
 
 /**
- * “一个主来源 + 一个备用来源”的单频道拉取（refreshNewsInner 的唯一拉取入口，
+ * 聚合来源的单频道拉取（与媒体直供并行，
  * 导出供单元测试用 mock 验证 failover，生产代码不为此硬造失败）：
  * 先调主源 Google News RSS；只有主源抛错（其内部 3 次重试已用完）或
  * 返回 0 条有效新闻时，才走备用 GDELT。备用成功（>=1 条）才替换；
- * 备用也失败/0 条、或刷新总预算已用完还没轮到备用时抛错，调用方记 failed、
- * 保留旧快照，绝不编造数据。平时主源正常时绝不调备用。
+ * 备用也失败或预算用尽时抛错，由 fetchChannelPool 检查媒体直供是否可用。
  */
 export async function fetchChannelItemsWithFallback(
   ch: ChannelDef,
@@ -584,23 +632,8 @@ async function refreshNewsInner(startedAt: number): Promise<{
       }
       const ch = queue.shift()!;
       try {
-        // 主备切换：主源正常时只用主源；主源失败（抛错/0 条）时才走 GDELT 备用。
-        // 备用也失败时这里抛错，记入 failed、保留旧快照。
-        let { items } = await fetchChannelItemsWithFallback(ch, deadline);
-        // 直连源补充：先用完整候选池做标题匹配补链（Google 前 10 条有同篇
-        // 文章时补上原文链接变可读），再把没匹配上的按旧规则追加到频道末尾。
-        // 匹配率实测（2026-12-10 23:30 线上数据）：完整池严格 3/30、前缀 1/30；
-        // 只拿每源前 5 条时严格 0/30。单个源失败不影响频道；主源、备用源
-        // 都走同一套补充逻辑。
-        let candidates: DirectCandidate[] = [];
-        try {
-          candidates = await fetchDirectCandidates(ch.id);
-          items = mergeSupplements(items, candidates, { directFirst: hasDirectRssConfig(ch.id) });
-        } catch (err) {
-          console.warn(
-            `[news] ${ch.id} 直连源补充失败（不影响 Google News 条目）：${(err as Error).message}`,
-          );
-        }
+        const { items: initialItems, candidates } = await fetchChannelPool(ch,deadline);
+        let items = initialItems;
         // Google News 签名解析（2026-12-12）：标题补链后仍未解出的条目
         // 批量解析真实 URL（缓存优先、全局并发上限、受刷新预算约束）；
         // 成功标可读，失败保留原链接+失败原因，绝不虚标。解析层任何

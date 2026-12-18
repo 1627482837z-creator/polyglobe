@@ -190,7 +190,7 @@ export function publicChannels(now=Date.now(), includeLinks=false) {
         rank:m.rank, title:r.title, source:r.source, storyId:r.fingerprint,
         url, originalUrl:url, canonicalUrl:url, sourceDomain:new URL(url).hostname,
         publishedAt:m.publishedAt,publishedAtKind:m.publishedAtKind,publishedAtPrecision:m.publishedAtPrecision,
-        urlStatus:"resolved", readable:false, articleReadable:false,
+        urlStatus:"resolved", urlSource:m.urlSource, readable:false, articleReadable:false,
         readerState:limited ? (m.summary ? "summary-only" : "verified-failed") : "unverified",
         summary:m.summary, summaryKind:m.summaryKind,
         previewExpiresAt:new Date(Math.min(r.seen+DAY,limited ? r.retry_at : Infinity)).toISOString(),

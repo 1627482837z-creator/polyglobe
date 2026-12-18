@@ -89,8 +89,8 @@ export type Channel = {
   newUrls: string[];
   /** 未读新内容条数。 */
   newCount: number;
-  /** 本频道头条来源：google-news=主源，gdelt=备用源（服务端从 items[0] 派生）。 */
-  source: "google-news" | "gdelt";
+  /** 频道也可在聚合服务不可用时完全由媒体订阅源提供。 */
+  source: "google-news" | "gdelt" | "publisher";
   /** 来源供给受限说明（如蒙古英语源更新慢）；非故障，前端灰色明示。 */
   supplyLimited?: string;
   items: NewsItem[];

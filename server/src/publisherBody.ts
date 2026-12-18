@@ -5,6 +5,7 @@ import { parseHTML } from "linkedom";
 // Only the extractor splits paragraphs. The gate compares ALL remaining text.
 const layouts = new Map([
   ...editionLayouts,
+  ["globalnews.ca", ["Global News", "article.l-article__text.js-story-text"]],
   ["chinanews.com.cn", ["中国新闻网", ".left_zw"]],
   ["aa.com.tr", ["Anadolu Ajansı", ".embed-responsive.prose"]],
   ["franceinfo.fr", ["franceinfo", "article#js--content .c-body"]],
@@ -56,6 +57,27 @@ export function publisherBody(doc: Document, host: string): Region | undefined {
   const main = regions[0];
   if (!main) return invalid;
   let lead: string | undefined;
+  if (host === "globalnews.ca") {
+    for (const other of doc.querySelectorAll("article")) {
+      if (other !== main && (!other.matches(".sidebar-widget__card") ||
+          other.querySelector("p,[itemprop=articleBody]"))) return invalid;
+    }
+    for (const box of [...main.children]) {
+      if (box.matches("p,img")) continue;
+      if (box.querySelector("p,article,blockquote,[itemprop=articleBody]")) return invalid;
+      const label = text(box);
+      const ad = box.matches("div.c-ad.l-article__ad") &&
+        label === "Story continues below advertisement" && box.querySelector(".c-ad__label");
+      const signup = box.matches("div.c-inlineSignup") && /^Get breaking /.test(label) &&
+        box.querySelector(".c-inlineSignup__content form");
+      const tabs = box.matches("div.c-tabs") && /^More on /.test(label) &&
+        box.querySelector(".c-tabs__tabContainer") && box.querySelector(".c-tabs__contentContainer");
+      const video = box.matches("div.l-article__part") && (!label ||
+        (label.startsWith("Related Videos") && box.querySelector(".l-inlineStories--video")));
+      if (!ad && !signup && !tabs && !video) return invalid;
+      box.remove();
+    }
+  }
   if (host === "franceinfo.fr") {
     const intros = doc.querySelectorAll("article#js--content p.c-chapo");
     if (doc.querySelectorAll("article#js--content").length !== 1 ||

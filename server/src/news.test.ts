@@ -5,6 +5,8 @@ import {
   isNewMarkedChannel,
   matchDirectLink,
   mergeSupplements,
+  fetchChannelPool,
+  deriveChannelSource,
   normalizeTitleForMatch,
   refreshNews,
   candidateSnapshot,
@@ -172,6 +174,63 @@ describe("标题匹配补原文链接（2026-12-10）", () => {
     expect(normalizeTitleForMatch("   ")).toBe("");
   });
 
+  test("两路聚合均失败时仍独立接收可核对的媒体链接",async()=>{
+    const ch=CHANNELS.find(c=>c.id==="us")!;
+    let calls=0;
+    const deps={
+      fetchPrimary:async()=>{throw Error("primary offline")},
+      fetchBackup:async()=>{throw Error("backup offline")},
+      fetchDirect:async()=>{calls++;return [
+        candidate("Independent report","https://www.pbs.org/newshour/test","PBS NewsHour","pbs"),
+        candidate("False attribution","https://other.example.org/news","PBS NewsHour","pbs"),
+      ]},
+    };
+    const pool=await fetchChannelPool(ch,Date.now()+5000,deps);
+    expect(pool.items.map(i=>i.title)).toEqual(["Independent report"]);
+    expect(deriveChannelSource(pool.items)).toBe("publisher");
+    expect(calls).toBe(1);
+    await expect(fetchChannelPool(ch,Date.now()-1,deps)).rejects.toThrow();
+    expect(calls).toBe(1);
+    await expect(fetchChannelPool(ch,Date.now()+5000,{...deps,fetchDirect:async()=>[]})).rejects.toThrow("backup offline");
+  });
+
+  test("新接单源频道保留聚合头条，直供失败也不丢主源",async()=>{
+    const ch = CHANNELS.find(c=>c.id==="ca")!;
+    const primary = Array.from({length:10},(_,i)=>googleItem("News "+i,"CBC","https://news.google.com/rss/articles/"+i));
+    const direct = Array.from({length:10},(_,i)=>candidate("Report "+i,"https://globalnews.ca/news/"+i+"/report/","Global News","global-news-ca-rss"));
+    const deps = {fetchPrimary:async()=>primary,fetchDirect:async()=>direct};
+    const pool = await fetchChannelPool(ch,Date.now()+5000,deps);
+    expect(pool.items.slice(0,10).map(i=>i.url)).toEqual(primary.map(i=>i.url));
+    expect(pool.items.length).toBe(15);
+    const fallback = await fetchChannelPool(ch,Date.now()+5000,{...deps,fetchDirect:async()=>{throw Error("offline")}});
+    expect(fallback.items.map(i=>i.url)).toEqual(primary.map(i=>i.url));
+  });
+
+  test("相同标题不能把其他媒体的链接挂到聚合标题下",()=>{
+    const title="Same story reported by two separate publishers";
+    const row={...googleItem(title,"BBC"),claimedPublisherUrl:"https://www.bbc.com"};
+    const other=candidate(title,"https://www.theguardian.com/story","The Guardian","guardian");
+    const good=candidate(title,"https://www.bbc.com/story","BBC","bbc");
+    expect(matchDirectLink(row,[other])).toBeNull();
+    expect(matchDirectLink(row,[other,good])?.candidate.url).toBe(good.item.url);
+    expect(matchDirectLink(row,[{...other,item:{...other.item,source:"BBC"}}])).toBeNull();
+    const separate=mergeSupplements([row],[other]);
+    expect(separate[1].source).toBe("The Guardian");
+    expect(separate[0].urlStatus).toBe("google-news-unresolvable");
+  });
+
+  test("直连优先轮换来源，保留第五名后匹配的真实链接，陈旧来源排后",()=>{
+    const rows=Array.from({length:6},(_,j)=>googleItem("Discovery "+j,"BBC"));
+    const pool=["a","b","c","d"].flatMap(label=>Array.from({length:8},(_,j)=>({
+      ...candidate(label==="a"&&j===0?"Discovery 5":"News "+label+" "+j,
+        "https://www.bbc.com/"+label+"/"+j,"BBC",label),staleFeed:label==="d",
+    })));
+    const out=mergeSupplements(rows,pool,{directFirst:true});
+    expect(out.slice(5,8).map(i=>i.url)).toEqual(["https://www.bbc.com/a/0","https://www.bbc.com/b/0","https://www.bbc.com/c/0"]);
+    expect(out.some(i=>i.url.includes("/d/"))).toBe(false);
+    expect(out).toHaveLength(17);
+  });
+
   test("标题完全相同补链成功：只填原文链接，其余字段不动", () => {
     const g = googleItem("坚定信心、攻坚克难 推动经济持续向新向优向好发展");
     const c = candidate(
@@ -196,7 +255,7 @@ describe("标题匹配补原文链接（2026-12-10）", () => {
   });
 
   test("标点不同但归一化后相同补链成功", () => {
-    const g = googleItem("川渝构筑“十五五”生态环境协同共治框架体系");
+    const g = googleItem("川渝构筑“十五五”生态环境协同共治框架体系","中国新闻网");
     const c = candidate(
       "川渝构筑十五五生态环境协同共治框架体系",
       "https://www.chinanews.com.cn/gn/2026/12-10/10746437.shtml",

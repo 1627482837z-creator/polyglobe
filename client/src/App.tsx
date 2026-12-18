@@ -1813,6 +1813,9 @@ export default function App() {
                   {renderDetailChannel.source === "gdelt" && (
                     <span className="detail-sub"> · 备用源 · GDELT</span>
                   )}
+                  {renderDetailChannel.source === "publisher" && (
+                    <span className="detail-sub"> · 媒体直供</span>
+                  )}
                 </h2>
                 <div className="detail-meta">
                   {renderDetailChannel.fetchedAt && <>更新于 {fmtTime(renderDetailChannel.fetchedAt)} · </>}{renderDetailChannel.en}

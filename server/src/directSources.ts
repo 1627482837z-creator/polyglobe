@@ -98,6 +98,15 @@ export type DirectRssSourceConfig = {
 };
 
 export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
+  ca: [
+    { id: "global-news-ca-rss", name: "Global News", url: "https://globalnews.ca/feed/", language: "en", priority: 1 },
+  ],
+  ng: [
+    { id: "premium-times-rss", name: "Premium Times Nigeria", url: "https://www.premiumtimesng.com/feed", language: "en", priority: 1 },
+  ],
+  ar: [
+    { id: "la-nacion-rss", name: "La Nación", url: "https://www.lanacion.com.ar/arc/outboundfeeds/rss/", language: "es", priority: 1 },
+  ],
   kr: [
     { id: "yonhap-rss", name: "Yonhap", url: "https://www.yna.co.kr/rss/news.xml", language: "ko", priority: 1 },
     // Hankyoreh feed 无 pubDate，发布时间以抓取时间近似，新鲜度靠条目数/正文成功率监控
@@ -676,6 +685,7 @@ const SUPPLEMENTS: Record<string, SupplementSpec[]> = {
 
 export type DirectCandidate = {
   item: DirectItem;
+  staleFeed?: boolean;
   /** Refresh-only. Never spread into a NewsItem or channel snapshot. */
   encodedContent?: string;
   /** 候选来自哪个补充源（追加时按源封顶用，与旧行为一致） */
@@ -817,7 +827,8 @@ export async function fetchCandidatesFromSpecs(
   const out: DirectCandidate[] = [];
   for (const g of groups) {
     for (const { encodedContent, ...item } of g.items) {
-      out.push({ item, sourceLabel: g.spec.label, ...(encodedContent ? { encodedContent } : {}) });
+      out.push({ item, sourceLabel: g.spec.label, ...(g.tier==="stale" ? {staleFeed:true} : {}),
+        ...(encodedContent ? { encodedContent } : {}) });
     }
   }
   const seen = new Set<string>();

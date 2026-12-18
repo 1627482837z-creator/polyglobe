@@ -239,6 +239,20 @@ function checkLayout(host:string, publisher:string, markup:string, overrides:Par
   return assess({url_key:normalizeUrl(link),title,source:publisher,claim:""},a);
 }
 
+test("Global News keeps article paragraphs and rejects ambiguous widgets and clipped text",()=>{
+  const wrap = (body:string) => '<article class="l-article__text js-story-text">'+body+'</article>';
+  const ad = '<div class="c-ad l-article__ad"><span class="c-ad__label">Story continues below advertisement</span></div>';
+  const check = (body:string) => checkLayout("globalnews.ca","Global News",wrap(body));
+  expect(publishedText(check(blocks+ad))).toEqual(paragraphs);
+  expect(check(blocks+ad.replace("</div>","<p>More reporting.</p></div>")).reason).not.toBe("pass");
+  expect(check(blocks+"<div>Additional text.</div>").reason).not.toBe("pass");
+  expect(check(blocks+"<p>The ending was clipped…</p>").reason).not.toBe("pass");
+  expect(check(blocks+wrap(blocks)).reason).not.toBe("pass");
+  const side = '<article class="sidebar-widget__card">Related</article>';
+  expect(checkLayout("globalnews.ca","Global News",wrap(blocks)+side).reason).toBe("pass");
+  expect(checkLayout("globalnews.ca","Global News",wrap(blocks)+side.replace("Related",blocks)).reason).not.toBe("pass");
+});
+
 test("Xinhua short dispatch needs matching wire and editor boundaries",()=>{
   const markup='<div id="detail"><span id="detailContent"><p>新华社北京12月17日电（记者张三）市图书馆今天宣布，下个月将开放面向社区居民的新阅览室，提供图书借阅、电子资料查询以及青少年课后阅读等多项服务，每周六和周日也将按工作日时间正常开放。</p>'+
     '<p>工作人员表示，新阅览室将在开放前完成图书上架和设备调试，并根据读者反馈调整开放时间和馆藏范围。周边学校可以提前联系，预约参加由图书馆工作人员组织的阅读活动。</p></span>'+
