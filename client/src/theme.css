@@ -733,6 +733,24 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
 
 /* 阶段3.1 筛选条：桌面多行、手机横滚 chips，不撑破详情卡/侧栏 */
 .detail-filters { display: flex; flex-direction: column; gap: 6px; margin-top: var(--space-2); max-width: 100%; }
+/* 移动端筛选默认折叠（2026-12-18 续修）：桌面始终展开、无折叠按钮；
+   窄屏只留一行“筛选”开关，展开后才显示三排按钮。 */
+.detail-filters-toggle { display: none; }
+@media (max-width: 960px) {
+  .detail-filters-toggle {
+    display: inline-flex; align-items: center; margin-top: var(--space-2);
+    min-height: 36px; padding: 4px 12px; font-size: var(--fs-control);
+  }
+  .detail-filters { display: none; }
+  .detail-filters.open { display: flex; }
+}
+/* 未验证提示小徽章（2026-12-18 续修）：挂标题区 byline，不占正文整行 */
+.reader-unverified-badge {
+  display: inline-flex; align-items: center; padding: 1px 8px;
+  border-radius: 999px; font-size: var(--fs-meta); line-height: 1.6;
+  background: rgba(234, 179, 8, 0.16); border: 1px solid rgba(234, 179, 8, 0.45);
+  white-space: nowrap;
+}
 .filter-row {
   display: flex; gap: 6px; align-items: center; overflow-x: auto; max-width: 100%;
   padding-bottom: 2px; scrollbar-width: thin; -webkit-overflow-scrolling: touch;

@@ -242,11 +242,14 @@ export default function App() {
   // 最后一次的内容，退出动画期间仍按它渲染。
   const lastDetailChannelRef = useRef<Channel | null>(null);
   const lastReaderRef = useRef<typeof reader>(null);
-  // 手机返回键/浏览器后退关闭阅读器：打开时 pushState 一条历史，
-  // popstate 时只关阅读器不退站；UI 关闭时 history.back() 同步并抑制
-  // 自己触发的那次 popstate，避免行为错乱。
-  const readerHistoryPushedRef = useRef(false);
-  const suppressReaderPopRef = useRef(false);
+  // 手机返回键/浏览器后退逐层关闭（2026-12-18 续修）：抽屉、频道详情、
+  // 阅读器共用一个历史层栈，每打开一层 pushState 一条；popstate 只关
+  // 栈顶层（阅读→详情→地球→退出）；UI 关闭时 history.back() 同步并
+  // 抑制自己触发的那次 popstate；层间直达（如抽屉进详情、阅读进频道）
+  // 用 replaceState 换栈顶，不多压历史。重复打开同层不重复 push。
+  type HistoryLayer = "drawer" | "detail" | "reader";
+  const layerStackRef = useRef<HistoryLayer[]>([]);
+  const suppressPopRef = useRef(0);
   const readerOpenRef = useRef(false);
   const [query, setQuery] = useState("");
   const [folded, setFolded] = useState<Record<string, boolean>>({});
@@ -263,6 +266,9 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [mobileLeftOpen, setMobileLeftOpen] = useState(false);
   const [mobileRightOpen, setMobileRightOpen] = useState(false);
+  // 移动端详情筛选默认折叠（2026-12-18 续修）：三排按钮太占屏，
+  // 点“筛选”展开；桌面端 CSS 始终展开、按钮隐藏。
+  const [detailFiltersOpen, setDetailFiltersOpen] = useState(false);
   const desktop = useDesktopLayout();
   const [feed, setFeed] = useState<Feed>("headlines");
   const showRightPanel = !prefs.rightCollapsed || mobileRightOpen;
@@ -282,6 +288,32 @@ export default function App() {
   // 关抽屉瞬间卸载、遮罩突然消失，而抽屉本身滑出要 240ms，视觉脱节。
   // 保留挂载 180ms 播 pg-fade-out 再卸载，与抽屉滑出对齐。
   const drawerBackdrop = useDelayedUnmount(mobileLeftOpen || mobileRightOpen, 180);
+  // 历史层栈操作（见上方注释）：push/replace/pop 三件套统一管理。
+  const pushLayer = useCallback((layer: HistoryLayer) => {
+    const stack = layerStackRef.current;
+    if (stack[stack.length - 1] === layer) return;
+    try {
+      window.history.pushState({ polyglobeLayer: layer }, "", window.location.href);
+      stack.push(layer);
+    } catch { /* 历史不可用时不阻塞界面 */ }
+  }, []);
+  const replaceTopLayer = useCallback((layer: HistoryLayer) => {
+    const stack = layerStackRef.current;
+    if (stack.length === 0) { pushLayer(layer); return; }
+    if (stack[stack.length - 1] === layer) return;
+    try {
+      window.history.replaceState({ polyglobeLayer: layer }, "", window.location.href);
+      stack[stack.length - 1] = layer;
+    } catch { /* 同上 */ }
+  }, [pushLayer]);
+  // UI 主动关闭栈顶层：同步退一条历史并抑制随之而来的 popstate。
+  const popLayerFromUi = useCallback((layer: HistoryLayer) => {
+    const stack = layerStackRef.current;
+    if (stack[stack.length - 1] !== layer) return;
+    stack.pop();
+    suppressPopRef.current += 1;
+    try { window.history.back(); } catch { suppressPopRef.current -= 1; }
+  }, []);
   // 桌面悬停迷你对照：国家 id + 标记屏幕坐标（Globe 节流上报，移开传 null）
   const [hover, setHover] = useState<{ id: string; x: number; y: number } | null>(null);
   // 屏闪阶段 A：详情卡/阅读弹窗玻璃改为 frozen（首帧快照冻结复用），不再随
@@ -417,11 +449,12 @@ export default function App() {
       if (typeof window !== "undefined" && window.innerWidth <= 960) {
         setMobileLeftOpen(false);
         setMobileRightOpen(false);
+        popLayerFromUi("drawer");
       }
       updatePrefs({ selectedId: id });
       setFocus({ id, nonce: Date.now() });
     },
-    [updatePrefs],
+    [updatePrefs, popLayerFromUi],
   );
 
   // 移动端抽屉的“收起”：应关闭抽屉，而不是把抽屉折成桌面版 44px 窄条
@@ -430,7 +463,17 @@ export default function App() {
   const closeMobileDrawers = useCallback(() => {
     setMobileLeftOpen(false);
     setMobileRightOpen(false);
-  }, []);
+    popLayerFromUi("drawer");
+  }, [popLayerFromUi]);
+  // 顶栏抽屉开关：打开压一层历史（返回键先关抽屉），关闭同步退历史；
+  // 左右抽屉互斥切换不重复 push（栈顶已是 drawer）。
+  const toggleMobileDrawer = useCallback((side: "left" | "right") => {
+    const open = side === "left" ? mobileLeftOpen : mobileRightOpen;
+    if (open) { closeMobileDrawers(); return; }
+    setMobileLeftOpen(side === "left");
+    setMobileRightOpen(side === "right");
+    pushLayer("drawer");
+  }, [mobileLeftOpen, mobileRightOpen, closeMobileDrawers, pushLayer]);
   const isMobileViewport = () =>
     typeof window !== "undefined" && window.innerWidth <= 960;
 
@@ -444,10 +487,19 @@ export default function App() {
       // NEW 只给全球新闻：非 global 频道打开时不拍快照，详情里不标“新”
       const ch = channels.find((c) => c.id === id);
       setDetailNewUrls(new Set(id === "global" ? ch?.newUrls ?? [] : []));
+      // 历史层：从抽屉直达详情换栈顶（返回关详情回地球，不回抽屉）；
+      // 已在详情层（切换频道/阅读进频道预换）不重复 push；其余压一层。
+      const stack = layerStackRef.current;
+      if (stack[stack.length - 1] === "drawer") replaceTopLayer("detail");
+      else pushLayer("detail");
       setDetailId(id);
-      // 移动端卡死修复：打开详情自动关抽屉，不让抽屉留在详情卡下面堆叠
-      setMobileLeftOpen(false);
-      setMobileRightOpen(false);
+      // 移动端卡死修复：打开详情自动关抽屉，不让抽屉留在详情卡下面堆叠；
+      // 例外：抽屉是历史层栈中详情的下一层（阅读进频道）时保留抽屉，
+      // 返回关详情后逐层回到抽屉，不留一层看不见的历史。
+      if (!layerStackRef.current.includes("drawer")) {
+        setMobileLeftOpen(false);
+        setMobileRightOpen(false);
+      }
       // 打开详情卡也是手动选台：只改选中频道与聚焦，不再有播报轮换打断阅读。
       updatePrefs({ selectedId: id });
       setFocus({ id, nonce: Date.now() });
@@ -459,14 +511,16 @@ export default function App() {
         /* 标记清除失败不阻塞阅读 */
       }
     },
-    [channels, queryClient, updatePrefs],
+    [channels, queryClient, updatePrefs, pushLayer, replaceTopLayer],
   );
 
-  // 关闭详情卡（同时丢弃本次阅读的新内容快照）
+  // 关闭详情卡（同时丢弃本次阅读的新内容快照）；UI 关闭同步退历史层，
+  // 返回键关闭走 popstate，不经这里。
   const closeDetail = useCallback(() => {
     setDetailId(null);
     setDetailNewUrls(new Set());
-  }, []);
+    popLayerFromUi("detail");
+  }, [popLayerFromUi]);
 
   // ---------- 站内阅读 ----------
   const articleRequest = useRef(0);
@@ -491,12 +545,9 @@ export default function App() {
       if (!item.publicationId && item.storyId && item.readerState==="unverified") {
         void fetch("/api/reading-priority?story="+encodeURIComponent(item.storyId),{method:"POST"}).catch(()=>{});
       }
-      if (!readerOpenRef.current && typeof window !== "undefined") {
-        try {
-          window.history.pushState({ polyglobeReader: true }, "", window.location.href);
-          readerHistoryPushedRef.current = true;
-        } catch { /* 历史不可用时不阻塞阅读 */ }
-      }
+      // 阅读层压在详情/抽屉之上；已在阅读层内切换文章不重复 push。
+      // 从抽屉（全球流）直达阅读同样压层，返回先关阅读回抽屉。
+      if (!readerOpenRef.current) pushLayer("reader");
       readerOpenRef.current = true;
       setReader({ item, channelId, status: "loading" });
       fetchArticle(item, opts)
@@ -517,27 +568,33 @@ export default function App() {
           void queryClient.invalidateQueries({ queryKey: ["globe"] });
         });
     },
-    [channels, queryClient],
+    [channels, queryClient, pushLayer],
   );
 
   const closeReader = useCallback(() => {
     articleRequest.current++;
     readerOpenRef.current = false;
     setReader(null);
-    if (readerHistoryPushedRef.current) {
-      readerHistoryPushedRef.current = false;
-      suppressReaderPopRef.current = true;
-      try { window.history.back(); } catch { suppressReaderPopRef.current = false; }
-    }
-  }, []);
+    popLayerFromUi("reader");
+  }, [popLayerFromUi]);
+  // 返回键/浏览器后退：只关栈顶一层。阅读→（详情/抽屉）→地球→退出；
+  // UI 主动关闭触发的 popstate 由 suppressPopRef 抑制，不重复关层。
   useEffect(() => {
     const onPop = () => {
-      if (suppressReaderPopRef.current) { suppressReaderPopRef.current = false; return; }
-      if (!readerOpenRef.current) return;
-      readerHistoryPushedRef.current = false;
-      readerOpenRef.current = false;
-      articleRequest.current++;
-      setReader(null);
+      if (suppressPopRef.current > 0) { suppressPopRef.current -= 1; return; }
+      const layer = layerStackRef.current.pop();
+      if (!layer) return;
+      if (layer === "reader") {
+        readerOpenRef.current = false;
+        articleRequest.current++;
+        setReader(null);
+      } else if (layer === "detail") {
+        setDetailId(null);
+        setDetailNewUrls(new Set());
+      } else {
+        setMobileLeftOpen(false);
+        setMobileRightOpen(false);
+      }
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
@@ -556,9 +613,18 @@ export default function App() {
     const r = reader ?? lastReaderRef.current;
     if (!r?.channelId) return;
     setHighlight({ channelId: r.channelId, url: r.item.url });
-    closeReader();
+    if (layerStackRef.current.includes("detail")) {
+      // 详情已在阅读下一层：关阅读即回详情，不多压历史。
+      closeReader();
+    } else {
+      // 阅读直达详情：换栈顶 reader→detail，避免 back+push 竞态多一层。
+      articleRequest.current++;
+      readerOpenRef.current = false;
+      setReader(null);
+      replaceTopLayer("detail");
+    }
     void openDetail(r.channelId);
-  }, [reader, closeReader, openDetail]);
+  }, [reader, closeReader, openDetail, replaceTopLayer]);
 
   // ---------- 阅读弹窗正文翻译（2026-12-10 收窄新增） ----------
   // targetLang 在这里先声明：下面的 handleTranslateArticle 要用，
@@ -724,9 +790,11 @@ export default function App() {
       articleRequest.current++;
       readerRequest.current++;
       lastReaderRef.current=null;
+      readerOpenRef.current=false;
       setReader(null);
+      popLayerFromUi("reader");
     }
-  },[data,reader,renderReader]);
+  },[data,reader,renderReader,popLayerFromUi]);
   // 阶段3.1 筛选：纯前端展示过滤，偏好持久化；不改变翻译队列
   // （翻译仍按频道全量可见标题）、未读与浏览上报。
   const newsFilter = useMemo(()=>({...prefs.filter,states:[],linkKind:"all" as const}),[prefs.filter]);
@@ -1377,7 +1445,7 @@ export default function App() {
         <div className="brand">
           <button
             className="icon-btn mobile-only"
-            onClick={() => setMobileLeftOpen((v) => !v)}
+            onClick={() => toggleMobileDrawer("left")}
             aria-label={mobileLeftOpen ? "关闭频道栏" : "打开频道栏"}
             aria-expanded={mobileLeftOpen}
           >
@@ -1429,7 +1497,7 @@ export default function App() {
           </button>
           <button
             className="icon-btn mobile-only"
-            onClick={() => setMobileRightOpen((v) => !v)}
+            onClick={() => toggleMobileDrawer("right")}
             aria-label={mobileRightOpen ? "关闭全球头条流" : "打开全球头条流"}
             aria-expanded={mobileRightOpen}
           >
@@ -1475,10 +1543,7 @@ export default function App() {
         <button
           className={`drawer-backdrop${drawerBackdrop.exiting ? " drawer-backdrop-out" : ""}`}
           aria-label="关闭抽屉"
-          onClick={() => {
-            setMobileLeftOpen(false);
-            setMobileRightOpen(false);
-          }}
+          onClick={closeMobileDrawers}
         />
       )}
 
@@ -1855,7 +1920,12 @@ export default function App() {
                     来源供给受限 · {renderDetailChannel.supplyLimited}
                   </div>
                 )}
-                <div className="detail-filters">
+                <button type="button" className="chip detail-filters-toggle"
+                  aria-expanded={detailFiltersOpen}
+                  onClick={() => setDetailFiltersOpen((v) => !v)}>
+                  筛选{isFilterActive(newsFilter) ? " · 已筛选" : ""} {detailFiltersOpen ? "▴" : "▾"}
+                </button>
+                <div className={`detail-filters${detailFiltersOpen ? " open" : ""}`}>
                   <div className="filter-row" role="group" aria-label="排序">
                     {([["readable", "全文优先"], ["rank", "按排名"], ["latest", "最新"]] as const).map(([v, label]) => (
                       <button key={v} type="button" className={`chip ${newsFilter.sort === v ? "active" : ""}`}
@@ -2007,6 +2077,11 @@ export default function App() {
                 <div className="reader-byline">
                   <bdi>{renderReader.item.source}</bdi>
                   <span>{fmtItemTime(renderReader.item)}</span>
+                  {renderReader.article?.unverified && (
+                    <span className="reader-unverified-badge" role="status">
+                      {renderReader.article.summaryOnly ? "未验证摘要，可能不完整" : "未验证全文，可能不完整"}
+                    </span>
+                  )}
                   {renderReader.channelId && (
                     <button type="button" className="btn small" onClick={viewInChannel}>在频道中查看</button>
                   )}
@@ -2070,9 +2145,6 @@ export default function App() {
                 )}
                 {renderReader.status === "ready" && renderReader.article && (
                   <>
-                    {renderReader.article.unverified && (
-                      <div className="notice" role="status">未验证全文，可能不完整</div>
-                    )}
                     {renderReader.article.images.length > 0 && (
                       <img
                         className="reader-img"
