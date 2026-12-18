@@ -267,9 +267,9 @@ export function readPublished(id:string,now=Date.now()) {
   return {...JSON.parse(r.body) as ArticleResult,fetchAttempts:["verified-cache"]};
 }
 
-export function exposure(page:string,id:string) {
+export function exposure(page:string,id:string,now=Date.now()) {
   if (!/^[a-z0-9-]{12,64}$/i.test(page)) return false;
-  return sql.run("INSERT OR IGNORE INTO vf_exposure VALUES(?,?,?)",[page,id,Date.now()]).changes === 1;
+  return sql.run("INSERT OR IGNORE INTO vf_exposure VALUES(?,?,?)",[page,id,now]).changes === 1;
 }
 export function publicationStats(now=Date.now()) {
   const collected = sql.query("SELECT DISTINCT c.fingerprint,c.reason,c.url_key" + members + "WHERE m.seen>?").all(now-DAY) as Row[];

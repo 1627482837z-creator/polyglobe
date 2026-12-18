@@ -159,6 +159,8 @@ export type GlobeData =
       refreshing: boolean;
       /** R-12：库里是否已有快照；false = 还没有任何数据，前端显示骨架而非 0 条 */
       pending: boolean;
+      /** 断供冻结：非 null 时为最后完整快照，数据截至 snapshotAsOf。 */
+      frozen?: { snapshotAsOf: string; frozenSince: string } | null;
       channels: Channel[];
     }
   | { unchanged: true; version: string; refreshing?: boolean };

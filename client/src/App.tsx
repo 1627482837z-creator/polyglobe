@@ -1491,6 +1491,7 @@ export default function App() {
               "加载中…"
             )}
             {!desktop && data?.refreshing && <span> · 刷新中…</span>}
+            {data?.frozen && <span> · 数据截至 {fmtTime(data.frozen.snapshotAsOf)}，刷新失败中，显示最后快照</span>}
           </span>
         </div>
         <div className="topbar-actions">

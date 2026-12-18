@@ -21,6 +21,7 @@ import { generateExplanation, persistExplanation } from "./explainGenerate";
 import { computeObjectiveSignals } from "./explainSignals";
 
 import { getGlobeData, loadSeedSnapshot, refreshNews, hasAnySnapshot, isRefreshing, maybeRefreshOnEntry, recoveryPlan } from "./news";
+import { effectiveNow, freezeMarker, isFrozen } from "./freeze";
 import { normalizeUrl } from "./rss";
 import { scanVerifyQueue, setVerifySnapshotProvider, startVerifyQueue, verifyQueue } from "./verifyQueue";
 import { describeProxy, resolveProxyConfig } from "./rss";
@@ -263,7 +264,7 @@ const server = Bun.serve({
         let stillMember: () => boolean;
         if (id) {
           if (!member(id)) return unavailable();
-          article = readPublished(id);
+          article = readPublished(id, effectiveNow());
           if (!article || article.finalUrl!==body.url) return unavailable();
           stillMember = () => !!member(id);
         } else {
@@ -317,7 +318,7 @@ const server = Bun.serve({
         const id = url.searchParams.get("id");
         if (id) {
           if (!member(id)) return unavailable();
-          const article = readPublished(id);
+          const article = readPublished(id, effectiveNow());
           // 阅读层限长：验证判定已看完整原文，下发时直播/超长截断并标注
           return article ? json({...article,
             ...truncateForReading(article.finalUrl, article.paragraphs),
@@ -353,12 +354,12 @@ const server = Bun.serve({
           throw err;
         }
       }
-      if (pathname === "/api/publication-stats" && req.method === "GET") return json({...publicationStats(),recovery:recoveryState});
+      if (pathname === "/api/publication-stats" && req.method === "GET") return json({...publicationStats(effectiveNow()),frozen:freezeMarker(),recovery:recoveryState});
       if (pathname === "/api/exposure" && req.method === "POST") {
         const {page,ids} = await req.json() as {page:string;ids:string[]};
         if (typeof page!=="string" || !Array.isArray(ids) || ids.length>100) return json({ok:false},400);
         const live = new Set(snapshot().channels.flatMap(c=>c.items.map(i=>i.publicationId)));
-        for(const id of ids) if(typeof id==="string" && live.has(id)) exposure(page,id);
+        for(const id of ids) if(typeof id==="string" && live.has(id)) exposure(page,id,effectiveNow());
         return json({ok:true});
       }
       if (pathname === "/api/hot-topics" && req.method === "GET") {
@@ -472,7 +473,7 @@ const server = Bun.serve({
       }
       // 阶段3.3 只读观察摘要：五态快照与 verified-full 进出事件（只读诊断）。
       if (pathname === "/api/reader-observation" && req.method === "GET") {
-        return json(publicationStats());
+        return json({...publicationStats(effectiveNow()),frozen:freezeMarker()});
       }
       // P0.2-2 后台验证队列只读状态：不进 UI、不返回 URL/标题/域名列表、
       // 无写入控制；轻量限速（同 IP 2 秒一次，内存计数不落库）。
@@ -495,7 +496,7 @@ const server = Bun.serve({
         // 构建版本标记（2026-12-18 压测建议）：Railway 注入 commit SHA，
         // 只暴露短哈希方便对齐线上版本；本地无注入时如实 unknown。
         const commit = (process.env.RAILWAY_GIT_COMMIT_SHA ?? process.env.GIT_COMMIT_SHA ?? "").slice(0, 7);
-        return json({ ok: true, db: dbFileExists(), time: new Date().toISOString(), build: commit || "unknown" });
+        return json({ ok: true, db: dbFileExists(), time: new Date().toISOString(), build: commit || "unknown", frozen: freezeMarker() });
       }
 
       // ---- 静态前端 ----
@@ -531,9 +532,12 @@ const server = Bun.serve({
   }
   // P0.2-2 队列接线：开关默认关，关闭期间扫描/派发零执行
   restorePool();
-  prunePublications();
-  setInterval(()=>{ prunePublications(); auditBodies(); },15*60_000).unref();
+  // 冻结期按快照时刻清理：已验证正文不因真实时间流逝被过期删除。
+  prunePublications(effectiveNow());
+  setInterval(()=>{ prunePublications(effectiveNow()); auditBodies(effectiveNow()); },15*60_000).unref();
   setVerifySnapshotProvider(async () => {
+    // 冻结期暂停新派发：不拿旧条目消耗验证预算，恢复后照常扫描。
+    if (isFrozen()) return {channels:[],hotKeys:[]};
     const channels = queueChannels();
     const topics = enrichHotTopics(await getHotTopics(db,Date.now()),channels);
     return {channels,hotKeys:topics.flatMap(t=>t.representative?.realUrl ? [normalizeUrl(t.representative.realUrl)] : [])};

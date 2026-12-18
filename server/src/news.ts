@@ -31,6 +31,7 @@ import { summarySourcesConsistent } from "./summaryGovernance";
 import { clusterChannels } from "./events";
 import { recordReaderObservation } from "./readerObservation";
 import { rememberGroups } from "./readerCoverage";
+import { effectiveNow, freezeMarker, recordRefreshOutcome } from "./freeze";
 
 /** R-02：单次刷新总超时预算 120 秒（服务端 idleTimeout 也是 120 秒）。 */
 export const REFRESH_BUDGET_MS = 110_000;
@@ -160,6 +161,8 @@ export type GlobeData =
       refreshing: boolean;
       /** R-12：库里是否已有快照。false = 还没有任何数据，前端显示骨架而非 0 条。 */
       pending: boolean;
+      /** 断供冻结标记：非 null 时 channels 为最后完整快照，数据截至 snapshotAsOf。 */
+      frozen: { snapshotAsOf: string; frozenSince: string } | null;
       channels: ChannelPayload[];
     }
   | { unchanged: true; version: string };
@@ -219,11 +222,17 @@ export function retainRecentLinks(incoming:NewsItem[],previous:NewsItem[],previo
 // another connection, clock rollback or the first article expiry.
 let projection: {stamp:string; version:string; at:number; until:number; rows:ReturnType<typeof publicChannels>} | undefined;
 export function getGlobeData(since?:string,now=Date.now()):GlobeData {
-  const stamp = JSON.stringify(sqliteDb.query("SELECT total_changes(),data_version FROM pragma_data_version").get());
-  if (!projection || stamp!==projection.stamp || now<projection.at || now>=projection.until) {
-    const rows = publicChannels(now,true);
+  // 断供冻结期：有效时间固定在快照时刻，租约按当时计算，条目不被清掉；
+  // serverTime 仍报真实时间，frozen 标记诚实标注数据时刻。
+  const eff = effectiveNow(now);
+  const frozen = freezeMarker();
+  const stamp = JSON.stringify(sqliteDb.query("SELECT total_changes(),data_version FROM pragma_data_version").get())
+    + (frozen ? `:frozen:${frozen.snapshotAsOf}` : "");
+  if (!projection || stamp!==projection.stamp || eff<projection.at || eff>=projection.until) {
+    const rows = publicChannels(eff,true);
     const dates = rows.flatMap(c=>c.items.map(i=>Date.parse(i.articleVerdictExpiresAt ?? i.previewExpiresAt!))).filter(Number.isFinite);
-    projection = {stamp,rows,at:now,until:dates.length?Math.min(...dates):now+60_000,version:digest(JSON.stringify(rows))};
+    projection = {stamp,rows,at:eff,until:dates.length?Math.min(...dates):eff+60_000,
+      version:digest(JSON.stringify(rows)+(frozen?`:frozen:${frozen.snapshotAsOf}`:""))};
   }
   const {rows,version} = projection;
   if (version === since) return { unchanged:true,version };
@@ -233,8 +242,9 @@ export function getGlobeData(since?:string,now=Date.now()):GlobeData {
     return {id,name,en,kind,lat,lon,lang,supplyLimited,fetchedAt,items,newUrls,
       newCount:newUrls.length, hasNew:!!newUrls.length,source:deriveChannelSource(items)};
   });
-  return { unchanged:false,version,channels,serverTime:now,
-    asOf:channels.map(c=>c.fetchedAt).sort().at(-1) || new Date(now).toISOString(),
+  return { unchanged:false,version,channels,serverTime:now,frozen,
+    asOf:frozen ? frozen.snapshotAsOf
+      : channels.map(c=>c.fetchedAt).sort().at(-1) || new Date(now).toISOString(),
     hasData:channels.some(c=>c.items.length>0),refreshing:isRefreshing(),pending:false };
 }
 
@@ -297,6 +307,7 @@ export async function candidateSnapshot(since?: string, opts: { observe?: boolea
     unchanged: false,
     version,
     asOf,
+    frozen: freezeMarker(),
     hasData: rows.length > 0,
     refreshing: isRefreshing(),
     pending: rows.length === 0,
@@ -559,6 +570,13 @@ export async function refreshNews(retryIds?: ReadonlySet<string>): Promise<{
   refreshInFlight = run;
   try {
     const r = await run;
+    // 断供冻结状态机：全量轮次计数、部分重试只解冻不计数（见 freeze.ts）。
+    recordRefreshOutcome({
+      scope: retryIds ? "partial" : "full",
+      updated: r.updated.length,
+      total: retryIds ? retryIds.size : CHANNELS.length,
+      fetchedAt: Date.parse(r.fetchedAt),
+    });
     // Currents 影子源并行测试（2026-12-15）：主刷新完成后顺手影子拉取
     // cn/global/tech 记对比数据。不 await、不参与展示；无 key 静默跳过，
     // 失败只记 error 行（runCurrentsShadow 内部永不抛错），绝不拖慢或
