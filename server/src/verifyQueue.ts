@@ -55,6 +55,10 @@ export type QueueCandidate = {
   source: string;
   tier: 1 | 2 | 3;
   channelIds: string[];
+  /** 主频道（决定公平轮转计数）：候选首次/最优档所在频道 */
+  primaryChannelId?: string;
+  /** 主频道当前 verified-full 占比（频道公平分配，2026-12-18） */
+  channelVerifiedRatio?: number;
   /** 档内排序键：越小越先（P1 热点序/global 序，P2 轮转位，P3 时间序） */
   sortKey: number;
   /** 近窗口域名失败率高：本档内排后，只降权不跳过 */
@@ -159,6 +163,14 @@ export function buildCandidates(
     return Boolean(st && st.failed >= 2 && st.failed / st.total >= 0.5);
   };
 
+  // 频道公平分配（2026-12-18 Ethan 拍板）：先算每频道 verified-full
+  // 占比，候选带主频道占比进排序——零已验证频道优先，其次低覆盖。
+  const channelRatio = new Map(channels.map((ch) => {
+    const total = ch.items.length;
+    const full = ch.items.filter((i) => i.readerState === "verified-full").length;
+    return [ch.id, total ? full / total : 0] as const;
+  }));
+
   channels.forEach((ch, chIdx) => {
     ch.items.forEach((item, idx) => {
       total++;
@@ -189,7 +201,8 @@ export function buildCandidates(
       if (!existing) {
         byKey.set(key, {
           key, url, title: item.title, source: item.source, fingerprint: item.fingerprint,
-          tier, channelIds: [ch.id], sortKey,
+          tier, channelIds: [ch.id], primaryChannelId: ch.id,
+          channelVerifiedRatio: channelRatio.get(ch.id) ?? 0, sortKey,
           demoted: demotedFor(url), enqueuedAt: now,
         });
         return;
@@ -219,6 +232,8 @@ export class VerifyQueue {
   private queue = new Map<string, QueueCandidate>();
   private inFlight = new Map<string, QueueCandidate>();
   private domainLastDispatch = new Map<string, number>();
+  /** 本进程每频道已派发数（公平轮转：同覆盖档内派得少的频道先） */
+  private channelDispatches = new Map<string, number>();
   private dispatchStamps: number[] = [];
   private budgetLoaded = false;
   private pumping = false;
@@ -314,6 +329,8 @@ export class VerifyQueue {
             existing.tier = c.tier;
             existing.sortKey = c.sortKey;
           }
+          existing.primaryChannelId = c.primaryChannelId;
+          existing.channelVerifiedRatio = c.channelVerifiedRatio;
         }
         continue;
       }
@@ -342,11 +359,25 @@ export class VerifyQueue {
     return now - c.enqueuedAt > VERIFY_QUEUE_PARAMS.agingMs
       ? Math.max(1, c.tier - 1) : c.tier;
   }
+  /** 覆盖档：0=零已验证，1=<5%，2=<15%，3=其余。 */
+  private coverageBucket(c: QueueCandidate, now: number): number {
+    // aging 防饿死：等待 >2h 升入最高公平档，不被零覆盖频道无限压后
+    if (now - c.enqueuedAt > VERIFY_QUEUE_PARAMS.agingMs) return 0;
+    const r = c.channelVerifiedRatio ?? 0;
+    return r <= 0 ? 0 : r < 0.05 ? 1 : r < 0.15 ? 2 : 3;
+  }
   private sorted(now: number): QueueCandidate[] {
     const aged = (c: QueueCandidate) =>
       now - c.enqueuedAt > VERIFY_QUEUE_PARAMS.agingMs;
+    const dispatched = (c: QueueCandidate) =>
+      this.channelDispatches.get(c.primaryChannelId ?? c.channelIds[0] ?? "") ?? 0;
     return [...this.queue.values()].sort((a, b) =>
       Number(!!b.requested) - Number(!!a.requested) ||
+      // 频道公平（2026-12-18）：零已验证频道先、低覆盖次之；同档内
+      // 按本进程已派发数轮转，防少数频道吃掉预算。预算/限速参数不变，
+      // 同频道内仍走原 tier/demoted/aging/sortKey 优先级。
+      this.coverageBucket(a, now) - this.coverageBucket(b, now) ||
+      dispatched(a) - dispatched(b) ||
       this.effectiveTier(a, now) - this.effectiveTier(b, now) ||
       Number(a.demoted) - Number(b.demoted) ||
       // aging 升档者档内按入队时间优先于未升档者（防饿死）
@@ -412,6 +443,8 @@ export class VerifyQueue {
     this.queue.delete(c.key);
     this.inFlight.set(c.key, c);
     this.domainLastDispatch.set(hostOf(c.url), now);
+    const pc = c.primaryChannelId ?? c.channelIds[0];
+    if (pc) this.channelDispatches.set(pc, (this.channelDispatches.get(pc) ?? 0) + 1);
     this.lastDispatchAt = now;
     this.counters.dispatched++;
     // 预算预扣：结果分类后 cache/负缓存/熔断退还

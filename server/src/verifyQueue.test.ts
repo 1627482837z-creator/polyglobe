@@ -470,3 +470,47 @@ describe("P0.2-2 真路径集成与迁移", () => {
     mem.close();
   });
 });
+
+describe("频道公平分配（2026-12-18 Ethan 拍板）", () => {
+  test("零已验证频道优先于高覆盖 global，同档频道轮转不独占", async () => {
+    const h = harness();
+    const mk = (chId: string, n: number) =>
+      Array.from({ length: n }, (_, i) => item(`https://${chId}${i}.example.com/a`));
+    const globalItems = [
+      ...Array.from({ length: 5 }, (_, i) =>
+        item(`https://gv${i}.example.com/a`, { readerState: "verified-full" })),
+      ...mk("g", 5),
+    ];
+    await h.q.scan([
+      ch("global", globalItems),
+      ch("aa", mk("aa", 5)),
+      ch("bb", mk("bb", 5)),
+    ], []);
+    await tick(30);
+    const first10 = h.state.dispatched.slice(0, 10);
+    // 前 10 个派发全来自零已验证频道 aa/bb，global 一个不占
+    expect(first10.every((u) => u.includes("aa") || u.includes("bb"))).toBe(true);
+    expect(first10.filter((u) => u.includes("aa")).length).toBe(5);
+    expect(first10.filter((u) => u.includes("bb")).length).toBe(5);
+    // 轮转：前 4 个里两频道都出现，不是 aa 连派 5 个
+    expect(new Set(first10.slice(0, 4).map((u) => u.slice(8, 10))).size).toBe(2);
+    // 之后才轮到 global
+    expect(h.state.dispatched.slice(10).every((u) => u.includes("://g"))).toBe(true);
+  });
+
+  test("buildCandidates 带主频道 verified-full 占比", () => {
+    const { candidates } = buildCandidates([
+      ch("global", [
+        item("https://gv.example.com/a", { readerState: "verified-full" }),
+        item("https://g1.example.com/a"),
+      ]),
+      ch("aa", [item("https://aa1.example.com/a")]),
+    ], [], new Map(), Date.now());
+    const g = candidates.find((c) => c.url.includes("g1"))!;
+    const a = candidates.find((c) => c.url.includes("aa1"))!;
+    expect(g.channelVerifiedRatio).toBe(0.5);
+    expect(g.primaryChannelId).toBe("global");
+    expect(a.channelVerifiedRatio).toBe(0);
+    expect(a.primaryChannelId).toBe("aa");
+  });
+});
