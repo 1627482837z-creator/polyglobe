@@ -346,6 +346,11 @@ export type Article = {
   fullTextFailure?: string;
   /** 折中方案：未验证实时抓取正文，前端顶部提示可能不完整 */
   unverified?: boolean;
+  /** 阅读层限长：直播/超长正文只下发前段，末尾诚实提示 */
+  truncated?: boolean;
+  liveBlog?: boolean;
+  originalParagraphCount?: number;
+  originalCharCount?: number;
 };
 
 export type RelatedReading = {

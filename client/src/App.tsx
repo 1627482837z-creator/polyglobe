@@ -2162,6 +2162,14 @@ export default function App() {
                           : renderReader.article.paragraphs
                       }
                     />
+                    {renderReader.article.truncated && (
+                      <div className="notice" role="status">
+                        {renderReader.article.liveBlog
+                          ? `原文为滚动直播，仅显示最新部分（共 ${renderReader.article.originalParagraphCount ?? renderReader.article.paragraphs.length} 段）。`
+                          : `正文过长，仅显示前 ${renderReader.article.paragraphs.length} 段（共 ${renderReader.article.originalParagraphCount ?? renderReader.article.paragraphs.length} 段）。`}
+                        完整内容见下方原文链接。
+                      </div>
+                    )}
                     <div className="reader-foot">
                       原文来源 ·{" "}
                       <a href={renderReader.article.finalUrl} target="_blank" rel="noreferrer">

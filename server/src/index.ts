@@ -2,6 +2,7 @@ import { auditBodies, readPublished, exposure, publicationStats, restorePool, pr
 import { SUPPORTED_LANGS, UnsupportedLanguageError, translateArticle, translateTitles } from "./translate";
 import { getSourceHealth } from "./directSources";
 import { fetchArticle, ArticleError } from "./article";
+import { truncateForReading } from "./readerTruncate";
 import type { ChannelPayload } from "./news";
 
 import { existsSync } from "node:fs";
@@ -287,7 +288,9 @@ const server = Bun.serve({
             .some(i=>i.url===item.url);
         }
         try {
-          const result = await translateArticle(article.finalUrl,article.paragraphs,body.targetLang,body.sourceLang ?? "en");
+          // 翻译只翻阅读显示部分：直播/超长截断与 /api/article 同口径
+          const reading = truncateForReading(article.finalUrl, article.paragraphs);
+          const result = await translateArticle(article.finalUrl,reading.paragraphs,body.targetLang,body.sourceLang ?? "en");
           return stillMember() ? json(result) : unavailable();
         } catch (err) {
           if (err instanceof UnsupportedLanguageError) {
@@ -315,7 +318,10 @@ const server = Bun.serve({
         if (id) {
           if (!member(id)) return unavailable();
           const article = readPublished(id);
-          return article ? json({...article,publicationId:id}) : unavailable();
+          // 阅读层限长：验证判定已看完整原文，下发时直播/超长截断并标注
+          return article ? json({...article,
+            ...truncateForReading(article.finalUrl, article.paragraphs),
+            publicationId:id}) : unavailable();
         }
         // 折中方案（2026-12-18 Ethan 拍板）：解开阅读锁。未验证条目点开
         // 实时抓取正文，发布门只管徽章不管阅读；正文带 unverified 标记，
@@ -335,7 +341,10 @@ const server = Bun.serve({
           recordUserVerification(
             [item.url, item.originalUrl ?? "", item.canonicalUrl ?? "", article.finalUrl],
             item.title, item.source, article);
-          return json({...article, unverified:true});
+          // 截断在验证判定之后、只作用于本次阅读响应
+          return json({...article,
+            ...truncateForReading(article.finalUrl, article.paragraphs),
+            unverified:true});
         } catch (err) {
           if (err instanceof ArticleError) {
             return json({error:err.message, code:err.code, category:err.category,
