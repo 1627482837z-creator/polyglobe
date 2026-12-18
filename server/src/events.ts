@@ -61,6 +61,8 @@ const STATE_RANK: Record<string, number> = {
 
 /** L1 保留优先级：已验证全文 > 仅摘要 > 待验证 > 失败；国家频道 > global；rank 小者。 */
 function keepScore(channelId: string, item: NewsItem): number {
+  // An expired membership must never displace a current link to the same story.
+  if (item.historical) return 100000 + (channelId === "global" ? 1000 : 0) + item.rank;
   const state = STATE_RANK[item.readerState ?? "unverified"] ?? 2;
   return state * 10000 + (channelId === "global" ? 1000 : 0) + item.rank;
 }

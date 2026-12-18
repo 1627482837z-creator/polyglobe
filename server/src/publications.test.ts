@@ -48,6 +48,37 @@ test("iKon links cannot enter verification, expose summaries or count as pending
   expect(publicationStats()).toMatchObject({collected:1,publisherOnly:1,pending:0,publishable:0});
 });
 
+test("current global link wins over an expired country copy, preserving attribution",()=>{
+  const now=Date.now();
+  stage("ca",[item],now-25*3600000);
+  stage("global",[item],now);
+  expect(feed(now)).toHaveLength(1);
+  expect(feed(now)[0]).toMatchObject({historical:false,readerState:"unverified",alsoIn:["ca"]});
+  expect(publicChannels(now,true).flatMap(c=>c.items)).toHaveLength(1);
+  expect(queued()).toHaveLength(1);
+});
+
+test("shared full text is listed once and falls back to history after current membership ends",async()=>{
+  const start=Date.now();
+  stage("global",[{...item,summary:paragraphs[0],summaryKind:"rss-description"}],start-25*3600000);
+  stage("ca",[item],start);
+  await verifyCandidate(queued()[0],async()=>result());
+  const now=Date.now();
+  const canada=publicChannels(now,true).find(c=>c.channelId==="ca")!.items;
+  expect(canada).toHaveLength(1);
+  expect(canada[0].readerState).toBe("verified-full");
+  expect(canada[0].alsoIn).toEqual(["global"]);
+  expect(feed(now)).toHaveLength(0);
+  stage("ca",[],now);
+  expect(readPublished(canada[0].publicationId!,now)).toBeNull();
+  const old=feed(now)[0];
+  expect(old).toMatchObject({historical:true,readerState:"publisher-only",readable:false});
+  expect(old.publicationId).toBeUndefined();
+  expect(old.summary).toBeUndefined();
+  expect(publicationStats(now).channelHealth.find(c=>c.channelId==="global")?.status).toBe("history-only");
+  expect(feed(start+47*3600000)).toHaveLength(0);
+});
+
 test("preview links require publisher alignment and cannot inherit a legacy full verdict",()=>{
   const now=Date.now();
   stage("global",[

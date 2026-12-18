@@ -183,10 +183,12 @@ export function publicChannels(now=Date.now(), includeLinks=false) {
     if (r.channel === "global" && r.unread) unread.add(r.id);
   }
   if (includeLinks) {
-    const ready = new Set(rows.map(r=>r.fingerprint));
+    // A shared body can be current in one channel and historical in another.
+    const membership = (r: Member) => r.channel + ":" + r.fingerprint;
+    const ready = new Set(rows.map(membership));
     const candidates = sql.query("SELECT c.*,m.*"+members+"WHERE m.seen>? AND m.seen<=? ORDER BY m.rowid").all(now-HISTORY_WINDOW,now) as Member[];
     for (const r of candidates) {
-      if (ready.has(r.fingerprint) || r.fingerprint !== fingerprint(r) ||
+      if (ready.has(membership(r)) || r.fingerprint !== fingerprint(r) ||
           /mismatch|conflict|unresolved|integrity|not-found|unsafe|invalid-url|foreign-text/.test(r.reason ?? "")) continue;
       const m = JSON.parse(r.metadata);
       const url = publisherLink(r,m.canonicalUrl || m.originalUrl || m.url);
