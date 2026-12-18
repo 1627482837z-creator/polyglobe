@@ -10,11 +10,12 @@ const layouts = new Map([
 ]);
 const text = (node: Element) => (node.textContent ?? "").trim().replace(/\s+/gu, " ");
 
-type Region = { main: Element; publisher: string; strategy: string; lead?: string }
+type Region = { main: Element; publisher: string; strategy: string; lead?: string; signedKorean?: boolean }
   | { reason: "ambiguous-body" | "hidden-body" };
 
 export function publisherBody(doc: Document, host: string): Region | undefined {
-  const layout = layouts.get(host);
+  const layout = host === "yna.co.kr" && doc.querySelector(".story-news")
+    ? ["Yonhap", ".story-news"] : layouts.get(host);
   if (!layout) return;
   const [publisher, selector] = layout;
   const invalid = { reason: "ambiguous-body" } as const;

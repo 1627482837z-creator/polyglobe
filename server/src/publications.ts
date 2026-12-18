@@ -58,6 +58,8 @@ function valid(r: Publication) {
       p.full === true && /^[a-f0-9]{64}$/.test(p.completeTextHash) &&
       p.landing && p.title && p.publisher && p.strategy && p.score >= .82 &&
       ((p.paragraphs >= 3 && p.chars >= 220) ||
+        (r.source === "新华网" && p.strategy === "dom-site:#detail" &&
+         p.shortDispatch === "xinhua-editor-v1" && p.paragraphs >= 2 && p.chars >= 150) ||
         (r.source === "中国新闻网" && p.strategy === "dom-publisher:chinanews.com.cn" &&
          p.shortDispatch === "chinanews-editor-v1" && p.paragraphs >= 2 && p.chars >= 95)) &&
       p.pollution === 0 && p.hash?.length === 64 &&

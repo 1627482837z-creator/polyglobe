@@ -169,6 +169,31 @@ test("Hankyoreh excludes only linked author credits and evidenced image captions
   expect(check(blocks.replace(paragraphs[0],"한국어 기사 冬.")).reason).toBe("incomplete");
 });
 
+test("Yonhap removes only bounded metadata and keeps the complete report",()=>{
+  const link="https://www.yna.co.kr/view/test";
+  const story={"@type":"NewsArticle",mainEntityOfPage:link,publisher:{"@type":"NewsMediaOrganization",name:"연합뉴스"}};
+  const writer='<div id="newsWriterCarousel01" class="writer-zone01"><a data-stat-code="article_writer" href="https://www.yna.co.kr/reporter/list?id=1">김기자기자 구독 구독중 이전 다음</a></div>';
+  const footer='<p class="txt-copyright adrs">제보는 카카오톡 okjebo &lt;저작권자(c) 연합뉴스, 무단 전재-재배포, AI 학습 및 활용 금지&gt; 2026/12/17 13:55 송고 2026년12월17일 13시55분 송고</p>';
+  const body=writer+blocks.replace("<p>","<p>(서울=연합뉴스) 김기자 기자 = ")+'<aside class="aside-box004"></aside><p>reporter@yna.co.kr</p>'+footer;
+  const check=(markup:string)=>editionPage("Yonhap",link,"연합뉴스",story,s=>s.replace("<article>",'<article class="article-wrap01">').replace(blocks,'<div class="story-news article">'+markup+'</div>'));
+  expect(check(body).reason).toBe("pass");
+  expect(check(body.replace("</aside>","Lost paragraph.</aside>")).reason).not.toBe("pass");
+  expect(check(body.replace(footer,"")).reason).not.toBe("pass");
+  expect(check(body.replace("@yna.co.kr","@example.org")).reason).not.toBe("pass");
+  expect(check(body.replace("</div>","<p>Unseen text</p></div>")).reason).not.toBe("pass");
+});
+
+test("signed Korean briefs require a real byline and complete prose in every paragraph",()=>{
+  const check = (s:string)=>scopedPage("Hankyoreh","www.hani.co.kr","한겨레",'<div class="article-text">'+s+'</div>');
+  const author = '<p class="text">기자명 기자 <a href="mailto:test@hani.co.kr">test@hani.co.kr</a></p>';
+  const body = ["첫째","둘째","셋째","넷째"].map(word=>"<p>"+word+" 지역 주민들은 주말에 함께 모여 정원에 새로운 나무를 심고 어린이들이 안전하게 다닐 수 있는 산책로를 정비했다. 다음 달부터는 도서관에서 주민들을 위한 교육 프로그램도 주말마다 정기적으로 진행할 계획이다.</p>").join("");
+  expect(check(body+author).reason).toBe("pass");
+  expect(check(body).reason).toBe("incomplete");
+  expect(check(body+author.replace("mailto:test","mailto:other")).reason).toBe("incomplete");
+  expect(check(body.replace("계획이다.","계획…")+author).reason).not.toBe("pass");
+  expect(check(body+"<div>Missing sentence.</div>"+author).reason).not.toBe("pass");
+});
+
 test("Tuoi Tre keeps a distinct lead but never counts it toward body quality",()=>{
   const lead = "The garden project enters its tenth year this summer.";
   const check = (s:string, intro=lead)=>scopedPage("Tuổi Trẻ","tuoitre.vn","TUOI TRE ONLINE",
@@ -193,6 +218,24 @@ function checkLayout(host:string, publisher:string, markup:string, overrides:Par
   const a = result({url:link,finalUrl:link,source:publisher,paragraphs:body,extraction,...overrides},page,link);
   return assess({url_key:normalizeUrl(link),title,source:publisher,claim:""},a);
 }
+
+test("Xinhua short dispatch needs matching wire and editor boundaries",()=>{
+  const markup='<div id="detail"><span id="detailContent"><p>新华社北京12月17日电（记者张三）市图书馆今天宣布，下个月将开放面向社区居民的新阅览室，提供图书借阅、电子资料查询以及青少年课后阅读等多项服务，每周六和周日也将按工作日时间正常开放。</p>'+
+    '<p>工作人员表示，新阅览室将在开放前完成图书上架和设备调试，并根据读者反馈调整开放时间和馆藏范围。周边学校可以提前联系，预约参加由图书馆工作人员组织的阅读活动。</p></span>'+
+    '<div id="articleEdit"><span class="editor">【责任编辑:李四】</span></div></div>';
+  const check=(body:string)=>{
+    const link="https://www.xinhuanet.com/test";
+    const page="<html><body><h1>"+title+"</h1>"+body+"</body></html>";
+    const {paragraphs,...extraction}=extractDomContainer(page,link,title);
+    const a=result({url:link,finalUrl:link,source:"新华网",paragraphs,extraction},page,link);
+    return assess({url_key:normalizeUrl(link),title,source:"新华网",claim:""},a);
+  };
+  expect(check(markup).reason).toBe("pass");
+  expect(check(markup.replace("每周六和周日也将按工作日时间正常开放。","周末也将正常开放。")).reason).toBe("incomplete");
+  expect(check(markup.replace("责任编辑","其他")).reason).not.toBe("pass");
+  expect(check(markup.replace("新华社北京","消息")).reason).not.toBe("pass");
+  expect(check(markup.replace("活动。","活动…")).reason).not.toBe("pass");
+});
 
 test("China News keeps the entire dispatch, excluding only evidenced labels",()=>{
   const wrap = (body:string) => '<div class="content_maincontent_content"><div class="left_zw">'+body+'</div></div>';

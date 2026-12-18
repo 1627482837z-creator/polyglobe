@@ -13,7 +13,52 @@ export const editionLayouts: [string, [string, string]][] = [
   ["en.tengrinews.kz", ["Tengrinews", ".content_main_text"]],
 ];
 
-export function prepareEdition(host: string, main: Element): { lead?: string } | null {
+// Only remove known non-story blocks. The gate still compares every remaining
+// character, including subheadings and text outside paragraph elements.
+function yonhap(main: Element) {
+  if (!main.matches("article.article-wrap01 > div.story-news.article") ||
+      main.closest(".d-none") || main.querySelector("iframe,form,[hidden],.d-none")) return null;
+  const writer = main.firstElementChild;
+  const footer = main.lastElementChild;
+  if (!writer?.matches("div#newsWriterCarousel01.writer-zone01") ||
+      !writer.querySelector('a[data-stat-code="article_writer"][href^="https://www.yna.co.kr/reporter/list?"]') ||
+      writer.querySelector("p") || !/^(?:[가-힣]{2,6}기자 구독 구독중 ){1,3}이전 다음$/u.test(text(writer)) ||
+      !footer?.matches("p.txt-copyright.adrs") ||
+      !/^제보는 카카오톡 okjebo <저작권자\(c\) 연합뉴스, 무단 전재-재배포, AI 학습 및 활용 금지> \d{4}\/\d\d\/\d\d \d\d:\d\d 송고 \d{4}년\d\d월\d\d일 \d\d시\d\d분 송고$/u.test(text(footer))) return null;
+  writer.remove();
+  footer.remove();
+  for (const box of [...main.children]) {
+    if (box.matches("aside") && /^aside-box\d{3}$/.test(box.className) && !text(box) && !box.querySelector("p")) box.remove();
+    if (box.matches("div.comp-box.photo-group")) {
+      const caption = only(box,"figure.image-zone01 > figcaption.desc-con");
+      if (!caption || !box.querySelector("figure.image-zone01 img") ||
+          box.querySelectorAll("p").length !== caption.querySelectorAll("p.txt-desc").length) return null;
+      caption.remove();
+      if (text(box) !== "이미지 확대") return null;
+      box.remove();
+    }
+    if (box.matches("div.related-zone.rel")) {
+      if (box.querySelector("p") || !box.querySelector("li a")) return null;
+      for (const link of box.querySelectorAll('li > a[data-stat-code="mapping_related"]')) {
+        if (!/^https:\/\/www\.yna\.co\.kr\/view\/AKR\d+$/.test(link.getAttribute("href") ?? "") ||
+            link.children.length || text(link).length > 180) return null;
+        link.remove();
+      }
+      if (text(box) !== "관련 뉴스") return null;
+      box.remove();
+    }
+  }
+  const email = main.lastElementChild;
+  if (!email?.matches("p") || !/^[\w.-]+@yna\.co\.kr$/u.test(text(email))) return null;
+  email.remove();
+  const first = [...main.children].find(el=>el.matches("p"));
+  if (!first || !/^\([가-힣]{2,8}=연합뉴스\) (?:[가-힣]{2,6} ){1,3}기자 = /u.test(text(first))) return null;
+  return { signedKorean:true };
+}
+
+export function prepareEdition(host: string, main: Element): { lead?: string; signedKorean?: boolean } | null {
+  if (host === "yna.co.kr") return yonhap(main);
+  let signedKorean = false;
   if (!editionLayouts.some(([domain]) => domain === host)) return {};
   if (main.closest(".d-none") || main.querySelector("iframe,form,aside,nav,footer,[hidden],[aria-hidden=true],button")) return null;
   if (host === "tribune.com.pk") {
@@ -43,9 +88,14 @@ export function prepareEdition(host: string, main: Element): { lead?: string } |
           !box.querySelector("p") && /^(광고\s*){1,2}$/.test(text(box))) box.remove();
     }
     const last = main.lastElementChild;
-    const mail = last && only(last, "a");
-    if (last?.matches("p.text") && mail && mail.getAttribute("href") === "mailto:" + text(mail) &&
-        /^[가-힣]{2,6} (?:선임)?기자 [\w.-]+@hani\.co\.kr$/u.test(text(last))) last.remove();
+    const mails = last ? [...last.querySelectorAll("a")] : [];
+    if (last?.matches("p.text") && mails.length >= 1 && mails.length <= 2 &&
+        mails.every(a=>a.getAttribute("href") === "mailto:"+text(a)) &&
+        /^(?:[가-힣]{2,6} (?:선임)?기자 [\w.-]+@hani\.co\.kr ){1,2}$/u.test(text(last)+" ") &&
+        text(last).match(/[\w.-]+@hani\.co\.kr/g)?.join(" ") === mails.map(text).join(" ")) {
+      signedKorean = true;
+      last.remove();
+    }
   }
   if (host === "hani.co.kr" || host === "tuoitre.vn") {
     for (const photo of [...main.children]) {
@@ -103,5 +153,5 @@ export function prepareEdition(host: string, main: Element): { lead?: string } |
         (!vn && lead.querySelectorAll("p").length !== 1)) return null;
     return { lead: text(lead) };
   }
-  return {};
+  return { signedKorean };
 }

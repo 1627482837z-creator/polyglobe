@@ -133,13 +133,21 @@ export function assess(c: Candidate, a: ArticleResult) {
     }
   }
   doc.querySelectorAll("script,style,template,noscript").forEach(el => el.remove());
-  if (paywall.test(doc.body?.textContent ?? "")) return {reason:"paywall"} as const;
+  // Some wire pages omit the body tag. Inspect their full document as well.
+  if (paywall.test((actual === "xinhuanet.com" ? doc.documentElement : doc.body)?.textContent ?? "")) return {reason:"paywall"} as const;
   // Record the end marker before the publisher parser removes the editor credit.
   const editor = actual === "chinanews.com.cn" &&
     doc.querySelector(".content_maincontent_content > .left_zw > div.adEditor");
   const signed = !!editor && !!editor.querySelector(".left_name > span") &&
     (!editor.nextElementSibling || editor.nextElementSibling.matches("div#function_code_page:empty:last-child")) &&
     /^【编辑[:：]\p{Script=Han}{2,6}】$/u.test(editor.textContent?.trim() ?? "");
+  const wire = actual === "xinhuanet.com" && c.source === "新华网"
+    ? doc.querySelector("span#detailContent") : null;
+  const wireEditor = wire?.nextElementSibling;
+  const signedWire = wire && wireEditor?.matches("div#articleEdit") &&
+    /^【责任编辑[:：]\p{Script=Han}{2,6}】$/u.test(wireEditor.querySelector("span.editor")?.textContent?.trim() ?? "") &&
+    !wire.closest("[hidden],[aria-hidden=true],[style]") &&
+    [...wire.children].every(el=>el.matches("p") && !el.children.length && !el.attributes.length);
   const region = publisherBody(doc, actual);
   if (region && "reason" in region) return region;
   if (region && region.publisher !== c.source) return {reason:"publisher-conflict"} as const;
@@ -181,6 +189,8 @@ export function assess(c: Candidate, a: ArticleResult) {
   // It cannot contribute characters or punctuation to a short article.
   let prose = text;
   if (region?.publisher === "中国新闻网") prose = prose.replace(/[(（]完[）)]$/u,"").trimEnd();
+  if (signed && region?.publisher === "中国新闻网")
+    prose = prose.replace(/\n\(总台央视记者 [\p{Script=Han}]{2,4}(?: [\p{Script=Han}]{2,4}){0,2}\)$/u,"");
   if (embedded) prose = prose.replace(/（总台记者 [\p{Script=Han} ]{2,18}）$/u,"");
   if (scoped?.[0] === "新华网") {
     const credit = /^据([\p{Script=Han}]{2,16})消息/u.exec(text)?.[1];
@@ -188,13 +198,22 @@ export function assess(c: Candidate, a: ArticleResult) {
   }
   const normalized = paragraphs.map(compact);
   const body = compact(visible);
-  const chars = compact(prose).length;
+  // A subheading is retained in the reader, but does not qualify a short report.
+  const koreanBody = region?.signedKorean && edition
+    ? [...main.children].filter(el=>el.matches("p")).map(el=>el.textContent?.trim() ?? "") : [];
+  const chars = compact(koreanBody.length ? koreanBody.join("") : prose).length;
+  const signedReport = koreanBody.length >= 4 && chars >= 320 &&
+    (koreanBody.join("").match(/[가-힣]/gu) ?? []).length >= 300 &&
+    koreanBody.every(p=>p.endsWith("다.") && compact(p).length >= 20);
   // A single Han character in a Korean article must not trigger the Chinese minimum.
-  const shortDispatch = signed && region?.publisher === "中国新闻网" &&
+  const wireDispatch = signedWire && main === wire && a.extraction.strategy === "dom-site:#detail" &&
+    /^新华社[\p{Script=Han}]{2,8}\d{1,2}月\d{1,2}日电（记者[\p{Script=Han}]{2,5}(?:\s+[\p{Script=Han}]{2,5})?）/u.test(prose) &&
+    chars >= 150 && wire.children.length === paragraphs.length;
+  const shortDispatch = (wireDispatch || (signed && region?.publisher === "中国新闻网")) &&
     paragraphs.length >= 2 && (paragraphs.length < 3 || chars < 220) &&
     chars >= 95 && (prose.match(/\p{Script=Han}/gu) ?? []).length >= 75 &&
     paragraphs.every(p => /[。！？](?:[”’]|[(（]完[）)])?$/u.test(p) && compact(p).length >= 20);
-  if ((!shortDispatch && (paragraphs.length < 3 || chars < (!edition && /\p{Script=Han}/u.test(prose) ? 220 : 540))) ||
+  if ((!shortDispatch && !signedReport && (paragraphs.length < 3 || chars < (!edition && /\p{Script=Han}/u.test(prose) ? 220 : 540))) ||
       !/[。！？.!?।؟]["'’”）)]?$/.test(prose) || /(?:…|\.\.\.)["'’”]?$/.test(prose) ||
       chars < body.length * .65 || chars > 60000 || paragraphs.length > 60) return { reason: "incomplete" } as const;
   let offset = 0;
@@ -225,7 +244,8 @@ export function assess(c: Candidate, a: ArticleResult) {
   const article = { ...a, paragraphs, title, source: c.source, images: [] };
   return { reason: "pass", article, proof: {
     ...(edition ? { editionProof: EDITION_PROOF } : {}),
-    ...(shortDispatch ? { shortDispatch: "chinanews-editor-v1" } : {}),
+    ...(shortDispatch ? { shortDispatch: wireDispatch ? "xinhua-editor-v1" : "chinanews-editor-v1" } : {}),
+    ...(signedReport ? { signedReport:"ko-reporter-v1" } : {}),
     landing: page.landing, publisher: site ?? c.source, title, score, strategy: a.extraction.strategy,
     chars, paragraphs: paragraphs.length, pollution: 0, full: true, completeTextHash: digest(exact(lead ?? "") + sourceText),
   }} as const;
