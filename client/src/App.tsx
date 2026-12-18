@@ -639,7 +639,6 @@ export default function App() {
         queryClient.invalidateQueries({queryKey:["globe"]}),
         queryClient.invalidateQueries({queryKey:["hot-topics"]}),
       ]);
-      showToast("已提交后台采集，全文验证通过后会自动更新。","success");
     } catch (err) {
       showToast(`刷新失败：${(err as Error).message}`, "error");
     } finally {
