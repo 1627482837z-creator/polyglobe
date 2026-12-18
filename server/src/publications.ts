@@ -14,6 +14,7 @@ import type { QueueCandidate } from "./verifyQueue";
 type Row = Candidate & { fingerprint: string; generation: number; retry_at: number; reason: string | null };
 type Member = Row & { channel: string; metadata: string; seen: number };
 type Publication = Member & { id: string; checked: number; expires: number; proof: string; unread: number };
+export const HISTORY_WINDOW = 3 * DAY;
 
 export function stage(channel: string, items: NewsItem[], seen: number) {
   sql.transaction(() => {
@@ -29,8 +30,10 @@ export function stage(channel: string, items: NewsItem[], seen: number) {
       const { rank, url, publishedAt, publishedAtKind, publishedAtPrecision, urlSource, canonicalUrl, originalUrl } = item;
       const summary = !isPublisherOnly(c.url_key) && (item.summaryKind === "rss-description" || item.summaryKind === "rss-content") &&
         cleanFeedSummary(item.summary ?? null, item.title, item.source);
+      const previous = Date.parse(item.lastSeenAt ?? "");
+      const observed = Number.isFinite(previous) ? Math.min(previous,seen) : seen;
       link.run(channel,fp,JSON.stringify({ rank,url,publishedAt,publishedAtKind,publishedAtPrecision,urlSource,canonicalUrl,originalUrl,
-        summary:summary || undefined,summaryKind:summary ? item.summaryKind : undefined }),seen);
+        summary:summary || undefined,summaryKind:summary ? item.summaryKind : undefined }),observed);
     }
   })();
 }
@@ -174,14 +177,14 @@ export function publicChannels(now=Date.now(), includeLinks=false) {
       publishedAt:m.publishedAt,publishedAtKind:m.publishedAtKind,publishedAtPrecision:m.publishedAtPrecision,
       urlStatus:"resolved",urlSource:m.urlSource, readerState:"verified-full",readable:true, articleReadable:true,
       articleVerdict:"verified-readable",articleCheckedAt:new Date(r.checked).toISOString(),
-      articleVerdictExpiresAt:new Date(expires).toISOString(),
+      articleVerdictExpiresAt:new Date(expires).toISOString(),lastSeenAt:new Date(r.seen).toISOString(),
     };
     groups.get(r.channel)?.push(item);
     if (r.channel === "global" && r.unread) unread.add(r.id);
   }
   if (includeLinks) {
     const ready = new Set(rows.map(r=>r.fingerprint));
-    const candidates = sql.query("SELECT c.*,m.*"+members+"WHERE m.seen>? ORDER BY m.rowid").all(now-DAY) as Member[];
+    const candidates = sql.query("SELECT c.*,m.*"+members+"WHERE m.seen>? AND m.seen<=? ORDER BY m.rowid").all(now-HISTORY_WINDOW,now) as Member[];
     for (const r of candidates) {
       if (ready.has(r.fingerprint) || r.fingerprint !== fingerprint(r) ||
           /mismatch|conflict|unresolved|integrity|not-found|unsafe|invalid-url|foreign-text/.test(r.reason ?? "")) continue;
@@ -189,7 +192,9 @@ export function publicChannels(now=Date.now(), includeLinks=false) {
       const url = publisherLink(r,m.canonicalUrl || m.originalUrl || m.url);
       if (!url) continue;
       const limited = r.retry_at > now;
-      const linkOnly = isPublisherOnly(url);
+      const historical = r.seen <= now-DAY;
+      if (historical && r.reason && r.reason !== "pass") continue;
+      const linkOnly = historical || isPublisherOnly(url);
       groups.get(r.channel)?.push({
         rank:m.rank, title:r.title, source:r.source, storyId:r.fingerprint,
         url, originalUrl:url, canonicalUrl:url, sourceDomain:new URL(url).hostname,
@@ -197,10 +202,12 @@ export function publicChannels(now=Date.now(), includeLinks=false) {
         urlStatus:"resolved", urlSource:m.urlSource, readable:false, articleReadable:false,
         readerState:linkOnly ? "publisher-only" : limited ? (m.summary ? "summary-only" : "verified-failed") : "unverified",
         summary:linkOnly ? undefined : m.summary, summaryKind:linkOnly ? undefined : m.summaryKind,
-        previewExpiresAt:new Date(Math.min(r.seen+DAY,limited ? r.retry_at : Infinity)).toISOString(),
+        historical, lastSeenAt:new Date(r.seen).toISOString(),
+        previewExpiresAt:new Date(historical ? r.seen+HISTORY_WINDOW :
+          Math.min(r.seen+DAY,limited ? r.retry_at : Infinity)).toISOString(),
       });
     }
-    const tier = (i:NewsItem) => i.publicationId ? 0 : i.readerState==="unverified" ? 1 : 2;
+    const tier = (i:NewsItem) => i.historical ? 3 : i.publicationId ? 0 : i.readerState==="unverified" ? 1 : 2;
     for (const items of groups.values()) items.sort((a,b)=>tier(a)-tier(b)||a.rank-b.rank);
   }
   const clustered = clusterChannels(Array.from(groups,([channelId,items])=>({channelId,items})));
@@ -234,11 +241,20 @@ export function publicationStats(now=Date.now()) {
   const failures:Record<string,number> = {};
   for(const r of rows) if(r.reason && r.reason!=="pass") failures[r.reason]=(failures[r.reason]??0)+1;
   const live = new Set(eligible(now).map(r=>r.fingerprint));
-  const all = publicChannels(now,true).flatMap(c=>c.items);
+  const channels = publicChannels(now,true);
+  const all = channels.flatMap(c=>c.items);
   const listed = all.filter(i=>i.publicationId);
+  const history = all.filter(i=>i.historical).length;
+  const degraded = channels.map(({channelId,items})=>{
+    const current = items.filter(i=>!i.historical).length;
+    const lastSeenAt = items.map(i=>i.lastSeenAt!).sort().at(-1) ?? null;
+    return {channelId,current,history:items.length-current,lastSeenAt,
+      status:!items.length ? "empty" : !current ? "history-only" : current<5 ? "low" : "ok"};
+  });
   const exposed = new Set((sql.query("SELECT DISTINCT publication FROM vf_exposure WHERE seen>?").all(now-DAY) as {publication:string}[]).map(r=>r.publication));
   const aggregate = sql.query("SELECT COUNT(*) AS discovered,COUNT(DISTINCT url_key) AS distinctUrls FROM vf_candidates").get();
-  return {policy:POLICY,scope:"active-24h",aggregate,headlines:all.length,originalLinks:all.length-listed.length,
+  return {policy:POLICY,scope:"active-24h",aggregate,headlines:all.length-history,originalLinks:all.length-history-listed.length,
+    historyLinks:history,visibleWithHistory:all.length,channelHealth:degraded,
     unresolved:rows.filter(r=>r.reason==="unresolved").length,
     pending:rows.filter(r=>!r.reason).length,stale:rows.filter(r=>r.reason==="pass" && !live.has(r.fingerprint)).length,
     collected:collected.length,publisherOnly:collected.length-rows.length,checked:rows.filter(r=>r.reason && r.reason!=="unresolved").length,

@@ -99,15 +99,19 @@ export type DirectRssSourceConfig = {
 export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
   mn: [
     { id: "ikon-mn-rss", name: "iKon.mn", url: "https://ikon.mn/rss", language: "mn", priority: 1 },
+    { id: "mnb-rss", name: "МҮОНРТ", url: "https://www.mnb.mn/rss.xml", language: "mn", priority: 2 },
   ],
   za: [
     { id: "sanews-rss", name: "SAnews", url: "https://www.sanews.gov.za/rss.xml", language: "en", priority: 1 },
+    { id: "techcentral-rss", name: "TechCentral", url: "https://techcentral.co.za/feed/", language: "en", priority: 2 },
   ],
   ke: [
     { id: "kbc-ke-rss", name: "KBC Digital", url: "https://www.kbc.co.ke/feed/", language: "en", priority: 1 },
+    { id: "nairobi-wire-rss", name: "Nairobi Wire", url: "https://nairobiwire.com/feed", language: "en", priority: 2 },
   ],
   cl: [
     { id: "uchile-rss", name: "Diario y Radio Universidad Chile", url: "https://radio.uchile.cl/feed/", language: "es", priority: 1 },
+    { id: "ciper-rss", name: "CIPER Chile", url: "https://www.ciperchile.cl/feed/", language: "es", priority: 2 },
   ],
   ua: [
     { id: "ukrinform-en-rss", name: "Ukrinform", url: "https://www.ukrinform.net/rss/block-lastnews", language: "en", priority: 1 },

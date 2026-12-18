@@ -63,7 +63,24 @@ test("preview links require publisher alignment and cannot inherit a legacy full
   expect(preview.summary).toBeUndefined();
   expect(preview.readable).toBe(false);
   expect(readPublished(preview.storyId!)).toBeNull();
-  expect(feed(now+DAY)).toHaveLength(0);
+  expect(feed(now+DAY)).toHaveLength(1);
+  expect(feed(now+DAY)[0]).toMatchObject({readerState:"publisher-only",historical:true,readable:false});
+  expect(feed(now+3*DAY)).toHaveLength(0);
+});
+
+test("history links cannot refresh old leases, requeue, leak summaries or outrank current links",()=>{
+  const now=Date.now();
+  const seen=new Date(now-2*DAY).toISOString();
+  stage("global",[{...item,lastSeenAt:seen,summary:paragraphs[0],summaryKind:"rss-description"},
+    {...item,title:"Current garden update",url:url+"-new",canonicalUrl:url+"-new",rank:2}],now);
+  const rows=feed(now);
+  expect(rows.map(i=>i.historical)).toEqual([false,true]);
+  expect(rows[1].summary).toBeUndefined();
+  expect(rows[1].lastSeenAt).toBe(seen);
+  expect(queued().map(c=>c.url)).toEqual([url+"-new"]);
+  expect(publicationStats(now)).toMatchObject({historyLinks:1,headlines:1,visibleWithHistory:2});
+  expect(publicChannels(now,false).flatMap(c=>c.items)).toHaveLength(0);
+  expect(feed(now+DAY).map(i=>i.title)).toEqual(["Current garden update"]);
 });
 
 test("network failure keeps the original link and persists the two-hour queue floor",async()=>{

@@ -181,6 +181,7 @@ function fullReadHint(item: NewsItem) {
   return "正文已验证并缓存 · " + fmtTime(item.articleCheckedAt);
 }
 function ReaderStateBadge({item}: {item:NewsItem}) {
+  if (item.historical) return <span className="badge-summary">历史原文 · 上次采集 {fmtTime(item.lastSeenAt)}</span>;
   if (!item.publicationId) return <span className={item.readerState==="unverified" ? "badge-pending" : "badge-summary"} title={fullReadHint(item)}>
     {item.readerState==="unverified" ? "待验证" : item.summary ? "摘要与原文" : "原文阅读"}
   </span>;
@@ -1230,6 +1231,7 @@ export default function App() {
   const issPos = useMemo(()=>iss?.available ? { lat: iss.lat, lon: iss.lon } : null,[iss]);
 
   const totalItems = channels.reduce((n, c) => n + c.items.length, 0);
+  const historyCount = channels.reduce((n,c)=>n+c.items.filter(i=>i.historical).length,0);
   const fullCount = channels.reduce((n,c)=>n+c.items.filter(i=>i.publicationId).length,0);
 
   // ---------- 悬停迷你对照：保守同题匹配（不做全量聚类）----------
@@ -1362,6 +1364,7 @@ export default function App() {
             {data ? (
               <>
                 <CountUp value={channels.length} /> 个频道 · <CountUp value={totalItems} /> 条头条 · {fullCount} 篇站内全文
+                {historyCount>0 && <> · 含 {historyCount} 条历史原文</>}
               </>
             ) : (
               "加载中…"
@@ -1459,7 +1462,7 @@ export default function App() {
         <GlassCard {...panelGlass} className={`sidebar left rounded-panel ${prefs.leftCollapsed && !mobileLeftOpen ? "collapsed" : ""} ${mobileLeftOpen ? "mobile-open" : ""}`} role="complementary" aria-label="频道与图层">
           <div className="sidebar-head">
             <span>{desktop ? "国家频道" : "频道与图层"}</span>
-            {!desktop && <small>{totalItems} 条 · {fullCount} 篇站内全文</small>}
+            {!desktop && <small>{totalItems} 条 · {fullCount} 篇站内全文{historyCount>0 && <><br/>含 {historyCount} 条历史原文</>}</small>}
             <button
               className="icon-btn"
               onClick={() =>
@@ -2072,7 +2075,9 @@ export default function App() {
                 )}
                 {(renderReader.status==="preview" || renderReader.status==="error") && <section className="reader-preview">
                   {renderReader.item.summary && <><strong>媒体摘要</strong><p dir="auto">{renderReader.item.summary}</p></>}
-                  <p role="status">{renderReader.item.readerState==="publisher-only"
+                  <p role="status">{renderReader.item.historical
+                    ? "历史报道 · 上次采集于 "+fmtTime(renderReader.item.lastSeenAt)+"。更新已超时，仅提供媒体原文链接。"
+                    : renderReader.item.readerState==="publisher-only"
                     ? "这篇报道仅提供原文链接，请前往媒体网站阅读。"
                     : renderReader.item.readerState==="unverified"
                     ? renderReader.queued ? "已优先排队。全文验证通过后将在这里显示。" : "全文待验证，可先前往媒体网站阅读。"

@@ -18,7 +18,7 @@ import { explainEnabled, judgeEligibility, selectFocusEvents } from "./explain";
 import { generateExplanation, persistExplanation } from "./explainGenerate";
 import { computeObjectiveSignals } from "./explainSignals";
 
-import { getGlobeData, loadSeedSnapshot, refreshNews, hasAnySnapshot, isRefreshing, maybeRefreshOnEntry } from "./news";
+import { getGlobeData, loadSeedSnapshot, refreshNews, hasAnySnapshot, isRefreshing, maybeRefreshOnEntry, recoveryPlan } from "./news";
 import { normalizeUrl } from "./rss";
 import { scanVerifyQueue, setVerifySnapshotProvider, startVerifyQueue, verifyQueue } from "./verifyQueue";
 import { describeProxy, resolveProxyConfig } from "./rss";
@@ -121,6 +121,26 @@ function publicationStream() {
     cancel(){ watchers.delete(handle); },
   }), {headers:{"Content-Type":"text/event-stream","Cache-Control":"no-store","X-Accel-Buffering":"no"}});
 }
+let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+let recoveryState: {channels:string[];attempt:number;nextAt:string|null} | null = null;
+function afterRefresh(result: Awaited<ReturnType<typeof refreshNews>>, attempt=0) {
+  if (result.shared) return;
+  clearTimeout(recoveryTimer);
+  void scanVerifyQueue().catch(console.error);
+  const plan = recoveryPlan(result.failed,attempt);
+  recoveryState = result.failed.length ? {channels:result.failed.map(f=>f.id),attempt,
+    nextAt:plan ? new Date(Date.now()+plan.delayMs).toISOString() : null} : null;
+  if (!plan || process.env.NODE_ENV==="test" || process.env.ENTRY_REFRESH==="off") {
+    if (recoveryState) recoveryState.nextAt=null;
+    return;
+  }
+  console.warn("[news] 失败频道待重试",recoveryState);
+  recoveryTimer=setTimeout(()=>{
+    if (isRefreshing()) return;
+    void refreshNews(plan.ids).then(r=>afterRefresh(r,attempt+1)).catch(console.error);
+  },plan.delayMs);
+  recoveryTimer.unref();
+}
 let revision = "", sent = 0;
 setInterval(()=>{
   if (!watchers.size) return;
@@ -169,13 +189,13 @@ const server = Bun.serve({
         const since = url.searchParams.get("since") ?? undefined;
         if (!since) {
           const refresh = maybeRefreshOnEntry();
-          if (refresh) void refresh.then(()=>scanVerifyQueue()).catch(console.error);
+          if (refresh) void refresh.then(r=>afterRefresh(r)).catch(console.error);
         }
         const data = getGlobeData(since);
         return json(data.unchanged ? {...data,refreshing:isRefreshing()} : data);
       }
       if (pathname === "/api/refresh-news" && req.method === "POST") {
-        if (!isRefreshing()) void refreshNews().then(()=>scanVerifyQueue()).catch(console.error);
+        if (!isRefreshing()) void refreshNews().then(r=>afterRefresh(r)).catch(console.error);
         return json({queued:true,updated:[],failed:[]},202);
       }
       if (pathname === "/api/mark-channel-read" && req.method === "POST") {
@@ -266,7 +286,7 @@ const server = Bun.serve({
         const article = readPublished(id);
         return article ? json({...article,publicationId:id}) : unavailable();
       }
-      if (pathname === "/api/publication-stats" && req.method === "GET") return json(publicationStats());
+      if (pathname === "/api/publication-stats" && req.method === "GET") return json({...publicationStats(),recovery:recoveryState});
       if (pathname === "/api/exposure" && req.method === "POST") {
         const {page,ids} = await req.json() as {page:string;ids:string[]};
         if (typeof page!=="string" || !Array.isArray(ids) || ids.length>100) return json({ok:false},400);
@@ -429,7 +449,7 @@ const server = Bun.serve({
   if (!seed.loaded && !(await hasAnySnapshot())) {
     console.log("[boot] snapshot 为空，立即拉取一次新闻…");
     const r = await refreshNews();
-    void scanVerifyQueue();
+    afterRefresh(r);
     console.log(
       `[boot] first refresh updated=${r.updated.length} failed=${r.failed.map((f) => `${f.id}:${f.error}`).join("; ") || "none"}`,
     );

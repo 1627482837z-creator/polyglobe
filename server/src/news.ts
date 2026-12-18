@@ -1,6 +1,6 @@
 import { digest, publisherLink } from "./publicationGate";
 import { hostOf, domainConsistency } from "./domainAliases";
-import { stage, publicChannels } from "./publications";
+import { stage, publicChannels, HISTORY_WINDOW } from "./publications";
 import { eq } from "drizzle-orm";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -44,6 +44,14 @@ export const REFRESH_BUDGET_MS = 110_000;
  * 并发首访由 refreshNews 的 singleflight 合并为一次。
  */
 export const ENTRY_REFRESH_MIN_INTERVAL_MS = 30 * 60 * 1000;
+
+// One bounded retry sequence per ordinary refresh. Success cancels remaining
+// work. There is no periodic refresh for healthy channels.
+export function recoveryPlan(failed: {id:string}[], attempt:number) {
+  const delay = [2, 8, 20][attempt];
+  const ids = new Set(failed.map(f=>f.id).filter(id=>CHANNEL_MAP[id]));
+  return ids.size && delay ? {ids,delayMs:delay*60_000} : null;
+}
 
 let lastEntryRefreshStartedAt = 0;
 
@@ -179,9 +187,32 @@ export function deriveChannelSource(items: NewsItem[]): ChannelSource {
   return items.some(i=>i.urlSource==="gdelt") ? "gdelt" : "google-news";
 }
 
-/** 刷新近空保护：旧快照充足时，新结果骤降到不足三成则保留旧快照。 */
+/** Trigger a bounded carry-over when usable publisher links fall by half. */
 export function shouldKeepOldSnapshot(oldCount: number, newCount: number): boolean {
-  return oldCount >= 10 && newCount < Math.max(3, oldCount * 0.3);
+  return (oldCount > 0 && newCount === 0) || (oldCount >= 6 && newCount <= oldCount / 2);
+}
+
+export function retainRecentLinks(incoming:NewsItem[],previous:NewsItem[],previousAt:number,now:number) {
+  const key = (i:NewsItem)=>normalizeUrl(i.canonicalUrl || i.originalUrl || i.url);
+  const usable = (i:NewsItem)=>publisherLink({url_key:key(i),title:i.title,source:i.source,
+    claim:i.claimedPublisherUrl ?? ""},i.canonicalUrl || i.originalUrl || i.url);
+  const old = previous.filter(usable);
+  const fresh = new Set(incoming.filter(usable).map(key)).size;
+  if (!shouldKeepOldSnapshot(old.length,fresh)) return incoming;
+  const merged = [...incoming], urls = new Set(incoming.map(key));
+  const titles = new Set(incoming.filter(usable).map(i=>normalizeTitleForMatch(i.title)));
+  const limit = Math.min(12,old.length)-fresh;
+  for (const item of old) {
+    if (merged.length>=22 || merged.length-incoming.length>=limit) break;
+    const seen = item.lastSeenAt ? Date.parse(item.lastSeenAt) : previousAt;
+    const title=normalizeTitleForMatch(item.title);
+    if (!Number.isFinite(seen) || seen>now || now-seen>=HISTORY_WINDOW ||
+        urls.has(key(item)) || titles.has(title)) continue;
+    urls.add(key(item));
+    titles.add(title);
+    merged.push({...item,rank:merged.length+1,lastSeenAt:new Date(seen).toISOString()});
+  }
+  return merged;
 }
 
 // Cache only the light projection. Invalidate on local writes, commits by
@@ -198,7 +229,7 @@ export function getGlobeData(since?:string,now=Date.now()):GlobeData {
   if (version === since) return { unchanged:true,version };
   const channels = rows.map(({channelId,items,newUrls}) => {
     const {id,name,en,kind,lat,lon,lang,supplyLimited} = CHANNEL_MAP[channelId];
-    const fetchedAt = items.map(i=>i.articleCheckedAt).filter(Boolean).sort().at(-1) ?? "";
+    const fetchedAt = items.map(i=>i.lastSeenAt).filter(Boolean).sort().at(-1) ?? "";
     return {id,name,en,kind,lat,lon,lang,supplyLimited,fetchedAt,items,newUrls,
       newCount:newUrls.length, hasNew:!!newUrls.length,source:deriveChannelSource(items)};
   });
@@ -512,7 +543,7 @@ export async function fetchChannelPool(ch:ChannelDef, deadline:number,
  * （返回结果带 `shared: true`），不再另起一次刷新；单次总预算 110 秒，
  * 超预算未开始的频道记 failed，不无限拖下去。
  */
-export async function refreshNews(): Promise<{
+export async function refreshNews(retryIds?: ReadonlySet<string>): Promise<{
   updated: string[];
   failed: { id: string; error: string }[];
   version: string;
@@ -524,7 +555,7 @@ export async function refreshNews(): Promise<{
     return { ...r, shared: true };
   }
   refreshStartedAt = Date.now();
-  const run = refreshNewsInner(refreshStartedAt);
+  const run = refreshNewsInner(refreshStartedAt,retryIds);
   refreshInFlight = run;
   try {
     const r = await run;
@@ -532,7 +563,7 @@ export async function refreshNews(): Promise<{
     // cn/global/tech 记对比数据。不 await、不参与展示；无 key 静默跳过，
     // 失败只记 error 行（runCurrentsShadow 内部永不抛错），绝不拖慢或
     // 影响主刷新结果。每日硬上限在 currents.ts 内防配额打爆。
-    void runCurrentsShadow(db).catch(() => undefined);
+    if (!retryIds) void runCurrentsShadow(db).catch(() => undefined);
     return { ...r, shared: false };
   } finally {
     refreshInFlight = null;
@@ -607,7 +638,7 @@ export async function fetchChannelItemsWithFallback(
   return { items: gdItems, source: "gdelt" };
 }
 
-async function refreshNewsInner(startedAt: number): Promise<{
+async function refreshNewsInner(startedAt: number,retryIds?:ReadonlySet<string>): Promise<{
   updated: string[];
   failed: { id: string; error: string }[];
   version: string;
@@ -619,7 +650,7 @@ async function refreshNewsInner(startedAt: number): Promise<{
   const failed: { id: string; error: string }[] = [];
 
   // 并发上限 6，避免同时打 34 个请求
-  const queue = [...CHANNELS];
+  const queue = CHANNELS.filter(ch=>!retryIds || retryIds.has(ch.id));
   const workers = Array.from({ length: 6 }, async () => {
     while (queue.length > 0) {
       // R-02：超预算就不再开新频道，已开的等它自己超时/完成
@@ -662,16 +693,13 @@ async function refreshNewsInner(startedAt: number): Promise<{
         const oldItems: NewsItem[] = oldRow
           ? (JSON.parse(oldRow.itemsJson) as NewsItem[])
           : [];
-        if (shouldKeepOldSnapshot(oldItems.length, items.length)) {
-          throw new Error(
-            `刷新结果近空（${items.length} 条，旧快照 ${oldItems.length} 条），保留旧快照不覆盖`,
-          );
-        }
+        const incoming = items;
+        if (oldRow) items = retainRecentLinks(incoming,oldItems,oldRow.fetchedAt,fetchedAt);
         // 粘住未读：上次未读且仍在当前 Top 10 里的，继续保留
         // NEW 只给全球新闻：非 global 频道不计算、不写入 newUrls
         const prevUnread = oldRow ? parseNewUrls(oldRow.newUrlsJson) : [];
         const newUrls = isNewMarkedChannel(ch.id)
-          ? computeNewUrls(prevUnread, oldItems, items, Boolean(oldRow))
+          ? computeNewUrls(prevUnread, oldItems, incoming, Boolean(oldRow))
           : [];
         const hasNew = newUrls.length > 0 ? 1 : 0;
         // Replacing the feed and retiring the previous candidates must commit together.
@@ -686,15 +714,15 @@ async function refreshNewsInner(startedAt: number): Promise<{
         if (oldRow) rememberGroups(oldItems, ch.id === "global", oldRow.fetchedAt);
         // Official RSS supplements are kept outside the public channel snapshot.
         try {
-          const extra = await supplementalFeed(items, deadline);
-          await storePublisherFeeds(items, [...candidates, ...extra], fetchedAt);
+          const extra = await supplementalFeed(incoming, deadline);
+          await storePublisherFeeds(incoming, [...candidates, ...extra], fetchedAt);
         } catch (err) {
           console.warn(`[news] ${ch.id} RSS补充内容落库失败（不影响快照）：${(err as Error).message}`);
         }
         // 热点发现 A 路：写快照成功后，把该频道 items 逐条记入历史
         // （无关键词的不记；历史写入失败不影响本频道已更新，记日志即可）。
         try {
-          await recordSnapshotHistory(db, ch.id, items.map(i=>({...i,url:i.canonicalUrl ?? i.originalUrl ?? i.url})), fetchedAt);
+          await recordSnapshotHistory(db, ch.id, incoming.map(i=>({...i,url:i.canonicalUrl ?? i.originalUrl ?? i.url})), fetchedAt);
         } catch (err) {
           console.warn(`[news] ${ch.id} 热点历史写入失败（不影响快照）：${(err as Error).message}`);
         }

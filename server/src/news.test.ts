@@ -13,6 +13,8 @@ import {
   shouldEntryRefresh,
 
   shouldKeepOldSnapshot,
+  retainRecentLinks,
+  recoveryPlan,
   ENTRY_REFRESH_MIN_INTERVAL_MS,
 } from "./news";
 import { runMigrations, sqliteDb } from "./db";
@@ -419,6 +421,9 @@ describe("refreshNews 互斥锁（R-02）", () => {
         expect(a.updated).toEqual(b.updated);
         expect(a.shared || b.shared).toBe(true);
         expect(a.shared && b.shared).toBe(false);
+          const retry = await Promise.all(Array.from({length:20},()=>refreshNews(new Set(["ke"]))));
+          expect(retry.filter(r=>!r.shared)).toHaveLength(1);
+          expect(retry.every(r=>r.updated.join()==="ke" && !r.failed.length)).toBe(true);
       } finally {
         globalThis.fetch = real;
         if (proxy === undefined) delete process.env.RSS_PROXY_URL;
@@ -448,9 +453,30 @@ describe("首访刷新节流 shouldEntryRefresh（2026-12-17 取消周期自动�
 });
 
 describe("近空保护（2026-12-18 列表无数据事故）", () => {
+  test("partial refresh retains distinct links without extending their original lease",()=>{
+    const now=Date.now(), hour=3600000;
+    const rows=Array.from({length:12},(_,i)=>({title:"Unique report "+i,rank:i+1,source:"BBC",
+      url:"https://www.bbc.com/news/articles/test"+i,publishedAt:null}));
+    const fresh=rows.slice(0,4);
+    const first=retainRecentLinks(fresh,rows,now,now+hour);
+    expect(first).toHaveLength(12);
+    expect(first.slice(0,4)).toEqual(fresh);
+    const second=retainRecentLinks(fresh,first,now+hour,now+48*hour);
+    expect(second[4].lastSeenAt).toBe(new Date(now).toISOString());
+    expect(retainRecentLinks(fresh,second,now+48*hour,now+72*hour)).toEqual(fresh);
+    expect(retainRecentLinks(rows.slice(0,9),first,now,now+hour)).toHaveLength(9);
+  });
+  test("only failed channels are retried, with a bounded backoff",()=>{
+    const failed=[{id:"ke"},{id:"ke"},{id:"unknown"}];
+    expect([...recoveryPlan(failed,0)!.ids]).toEqual(["ke"]);
+    expect([0,1,2].map(i=>recoveryPlan(failed,i)?.delayMs)).toEqual([120000,480000,1200000]);
+    expect(recoveryPlan(failed,3)).toBeNull();
+    expect(recoveryPlan([],1)).toBeNull();
+  });
   test("刷新结果骤降 → 保留旧快照", () => {
     expect(shouldKeepOldSnapshot(22, 2)).toBe(true);
     expect(shouldKeepOldSnapshot(22, 15)).toBe(false);
     expect(shouldKeepOldSnapshot(5, 1)).toBe(false);
+    expect(shouldKeepOldSnapshot(5, 0)).toBe(true);
   });
 });

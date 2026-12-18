@@ -192,6 +192,9 @@ export type NewsItem = {
   publicationId?: string;
   storyId?: string;
   previewExpiresAt?: string;
+  /** Last genuine observation, never reset when carrying a row forward. */
+  lastSeenAt?: string;
+  historical?: boolean;
   /** Google News groups are discovery metadata, never this article's text.
    * Kept in the server snapshot, removed before sending the globe list. */
   coverage?: CoverageLink[];
