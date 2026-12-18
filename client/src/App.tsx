@@ -242,6 +242,12 @@ export default function App() {
   // 最后一次的内容，退出动画期间仍按它渲染。
   const lastDetailChannelRef = useRef<Channel | null>(null);
   const lastReaderRef = useRef<typeof reader>(null);
+  // 手机返回键/浏览器后退关闭阅读器：打开时 pushState 一条历史，
+  // popstate 时只关阅读器不退站；UI 关闭时 history.back() 同步并抑制
+  // 自己触发的那次 popstate，避免行为错乱。
+  const readerHistoryPushedRef = useRef(false);
+  const suppressReaderPopRef = useRef(false);
+  const readerOpenRef = useRef(false);
   const [query, setQuery] = useState("");
   const [folded, setFolded] = useState<Record<string, boolean>>({});
   const [searchHistory, setSearchHistory] = useState<string[]>(() => {
@@ -485,6 +491,13 @@ export default function App() {
       if (!item.publicationId && item.storyId && item.readerState==="unverified") {
         void fetch("/api/reading-priority?story="+encodeURIComponent(item.storyId),{method:"POST"}).catch(()=>{});
       }
+      if (!readerOpenRef.current && typeof window !== "undefined") {
+        try {
+          window.history.pushState({ polyglobeReader: true }, "", window.location.href);
+          readerHistoryPushedRef.current = true;
+        } catch { /* 历史不可用时不阻塞阅读 */ }
+      }
+      readerOpenRef.current = true;
       setReader({ item, channelId, status: "loading" });
       fetchArticle(item, opts)
         .then((article) => {
@@ -509,7 +522,25 @@ export default function App() {
 
   const closeReader = useCallback(() => {
     articleRequest.current++;
+    readerOpenRef.current = false;
     setReader(null);
+    if (readerHistoryPushedRef.current) {
+      readerHistoryPushedRef.current = false;
+      suppressReaderPopRef.current = true;
+      try { window.history.back(); } catch { suppressReaderPopRef.current = false; }
+    }
+  }, []);
+  useEffect(() => {
+    const onPop = () => {
+      if (suppressReaderPopRef.current) { suppressReaderPopRef.current = false; return; }
+      if (!readerOpenRef.current) return;
+      readerHistoryPushedRef.current = false;
+      readerOpenRef.current = false;
+      articleRequest.current++;
+      setReader(null);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
   }, []);
   // 阶段3.3：详情打开后滚动定位并临时高亮原条目（全量渲染无虚拟滚动）。
   useEffect(() => {
@@ -575,6 +606,7 @@ export default function App() {
         targetLang,
         channelLangOf(r.item),
         r.item.publicationId,
+        [r.item.url, r.item.originalUrl, r.item.canonicalUrl].filter(Boolean) as string[],
       );
       if (request !== readerRequest.current) return;
       if (!res.ok) {
@@ -1932,7 +1964,7 @@ export default function App() {
                 {renderReader.channelId ? (channels.find(c => c.id === renderReader.channelId)?.name ?? renderReader.channelId) + "频道" : "站内阅读"}
               </span>
               <span role="status">
-                {renderReader.status==="preview" ? "原文阅读" : renderReader.status==="ready" ? "已验证全文" : renderReader.status==="error" ? "暂不可读" : "正在读取缓存"}
+                {renderReader.status==="preview" ? "原文阅读" : renderReader.status==="ready" ? (renderReader.article?.unverified ? (renderReader.article.summaryOnly ? "未验证摘要" : "未验证全文") : renderReader.article?.summaryOnly ? "仅摘要" : "已验证全文") : renderReader.status==="error" ? "暂不可读" : "正在读取原文"}
               </span>
               <button type="button" className="btn small reader-size" aria-pressed={largeText}
                 aria-label="大字阅读" title="大字阅读" onClick={() => setLargeText(v => !v)}>大字</button>

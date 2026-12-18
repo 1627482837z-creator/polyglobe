@@ -313,6 +313,7 @@ export async function translateArticle(
   targetLang: string,
   sourceLang?: string,
   publicationId?: string,
+  itemUrls?: string[],
 ): Promise<{
   translated: string[];
   fromCache: boolean;
@@ -323,7 +324,7 @@ export async function translateArticle(
   const res = await fetch("/api/translate-article", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url, publicationId, targetLang, sourceLang }),
+    body: JSON.stringify({ url, publicationId, itemUrls, targetLang, sourceLang }),
   });
   return toJson(res);
 }

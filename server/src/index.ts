@@ -254,12 +254,41 @@ const server = Bun.serve({
           return json({ error: "缺少 url" }, 400);
         if (!body.targetLang) return json({ error: "缺少 targetLang" }, 400);
         const id = (body as {publicationId?:string}).publicationId;
-        if (!id || !member(id)) return unavailable();
-        const article = readPublished(id);
-        if (!article || article.finalUrl!==body.url) return unavailable();
+        // 已验证走 publicationId；未验证（折中方案）只允许当前快照内条目：
+        // itemUrls 必须命中快照条目的 url/originalUrl/canonicalUrl，服务端
+        // 按快照链接取正文（命中打开时缓存）再翻译，不接受客户端段落、
+        // 不做开放代理。翻译链/质量校验/缓存沿用 translateArticle。
+        let article: {finalUrl:string; paragraphs:string[]} | null = null;
+        let stillMember: () => boolean;
+        if (id) {
+          if (!member(id)) return unavailable();
+          article = readPublished(id);
+          if (!article || article.finalUrl!==body.url) return unavailable();
+          stillMember = () => !!member(id);
+        } else {
+          const itemUrls = ((body as {itemUrls?:unknown}).itemUrls ?? []) as unknown;
+          const urls = Array.isArray(itemUrls) ? itemUrls.filter((u):u is string=>typeof u==="string") : [];
+          const item = snapshot().channels.flatMap(c=>c.items).find(i=>
+            urls.includes(i.url) || (!!i.originalUrl && urls.includes(i.originalUrl)) ||
+            (!!i.canonicalUrl && urls.includes(i.canonicalUrl)));
+          if (!item) return unavailable();
+          const readUrl = [item.canonicalUrl,item.originalUrl,item.url]
+            .find(u=>u && !u.includes("news.google.com"));
+          if (!readUrl) return unavailable();
+          try {
+            article = await fetchArticle(readUrl,{title:item.title,source:item.source},{origin:"user"});
+          } catch (err) {
+            if (err instanceof ArticleError)
+              return json({error:err.message,code:err.code,category:err.category},err.status);
+            throw err;
+          }
+          // 正文由服务端按快照链接取回，finalUrl 以服务端为准，不信客户端
+          stillMember = () => snapshot().channels.flatMap(c=>c.items)
+            .some(i=>i.url===item.url);
+        }
         try {
           const result = await translateArticle(article.finalUrl,article.paragraphs,body.targetLang,body.sourceLang ?? "en");
-          return member(id) ? json(result) : unavailable();
+          return stillMember() ? json(result) : unavailable();
         } catch (err) {
           if (err instanceof UnsupportedLanguageError) {
             return json({ error: err.message, supported: SUPPORTED_LANGS }, 400);
