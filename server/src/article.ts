@@ -18,6 +18,8 @@
  */
 import { Readability } from "@mozilla/readability";
 import { parseHTML } from "linkedom";
+import { publisherBody } from "./publisherBody";
+import { hostOf as publisherHost } from "./domainAliases";
 import { db } from "./db";
 import { decodeEntities } from "./decodeEntities";
 import { htmlToTextParagraphs, normalizeHtmlText } from "./htmlNormalize";
@@ -406,6 +408,12 @@ export function extractDomContainer(
   } catch {
     return { paragraphs: [], strategy: "dom-none", pollutionRate: 1 };
   }
+  const region = publisherBody(document, publisherHost(finalUrl) ?? "");
+  if (region && "main" in region) {
+    const blocks = [...region.main.querySelectorAll("p,h2,h3")].map(el => el.textContent ?? "");
+    const paragraphs = cleanTextParagraphs(blocks, title, { preserveShort: true });
+    return { paragraphs, strategy: region.strategy, pollutionRate: assessPollution(paragraphs) };
+  }
   precleanDocument(document);
   let host = "";
   try { host = new URL(finalUrl).hostname.toLowerCase(); } catch { /* ignore */ }
@@ -698,7 +706,7 @@ function extractContent(
     .map((c) => ({ ...c, chars: c.paras.join("").length }))
     .filter((c) => c.chars >= 60 && c.pollution <= 0.34)
     .sort((a, b) => b.chars * (1 - b.pollution) * b.weight - a.chars * (1 - a.pollution) * a.weight);
-  const chosen = cand.find(c => c.strategy === "dom-ap-body") ?? cand[0];
+  const chosen = cand.find(c => c.strategy === "dom-ap-body" || c.strategy.startsWith("dom-publisher:")) ?? cand[0];
   if (chosen) {
     const useR = chosen.strategy === "readability";
     let images = useR ? rImages : [];

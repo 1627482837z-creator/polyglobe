@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { parseHTML } from "linkedom";
-import { ARTICLE_PARSER_VERSION, verificationPages, type ArticleResult } from "./article";
+import { publisherBody } from "./publisherBody";
+import { editionIdentity, EDITION_PROOF } from "./publisherIdentity";
+import { ARTICLE_PARSER_VERSION, verificationPages, cleanTextParagraphs, assessPollution, type ArticleResult } from "./article";
 import { domainConsistency, hostOf } from "./domainAliases";
 import { DIRECT_RSS_SOURCES } from "./directSources";
 import { cleanReaderParagraphs } from "./readerText";
@@ -65,8 +67,10 @@ export function assess(c: Candidate, a: ArticleResult) {
   const actual = hostOf(page.landing)!;
   const identity = (s: string) => compact(s).replace(/(?:news|新闻|com)$/u, "");
   const knownVtv = actual === "vtv.vn" && c.source === "VTV" && site === "BAO DIEN TU VTV";
-  if ((!registered && !site) || (site && !knownVtv && (!identity(site) ||
-      (identity(site) !== identity(c.source) && compact(site) !== compact(actual))))) {
+  const edition = editionIdentity(doc, c.source, c.claim, c.url_key, page.landing, a.finalUrl, a.canonicalUrl);
+  const ordinaryMatch = (registered || site) && (!site || knownVtv || (identity(site) &&
+    (identity(site) === identity(c.source) || compact(site) === compact(actual))));
+  if (edition === undefined ? !ordinaryMatch : !edition || !registered || !site) {
     return { reason: "publisher-conflict" } as const;
   }
   const canonical = doc.querySelector('link[rel="canonical"]')?.getAttribute("href");
@@ -107,13 +111,17 @@ export function assess(c: Candidate, a: ArticleResult) {
   }
   doc.querySelectorAll("script,style,template,noscript").forEach(el => el.remove());
   if (paywall.test(doc.body?.textContent ?? "")) return {reason:"paywall"} as const;
+  const region = publisherBody(doc, actual);
+  if (region && "reason" in region) return region;
+  if (region && region.publisher !== c.source) return {reason:"publisher-conflict"} as const;
+  if (region && region.strategy !== a.extraction.strategy) return {reason:"missing-evidence"} as const;
   doc.querySelectorAll("nav,aside,footer,form,button,[hidden],[aria-hidden=true],[style*='display:none'],[style*='display: none']").forEach(el => el.remove());
   const layout = layouts.get(actual);
   const scoped = layout?.[0] === c.source ? layout : undefined;
   const selector = scoped?.[1] ?? '[itemprop="articleBody"],article,main,.article-body,#content_area,#content';
   const containers = doc.querySelectorAll(selector);
   if (scoped && containers.length !== 1) return {reason:"ambiguous-body"} as const;
-  const main = embedded ?? containers[0];
+  const main = region?.main ?? embedded ?? containers[0];
   if (!main) return { reason: "no-article-container" } as const;
   if (scoped?.[2]) main.querySelectorAll(scoped[2]).forEach(el=>el.remove());
   const visible = main.textContent ?? "";
@@ -143,6 +151,7 @@ export function assess(c: Candidate, a: ArticleResult) {
   // Keep the attribution in the exact comparison and the displayed text.
   // It cannot contribute characters or punctuation to a short article.
   let prose = text;
+  if (region?.publisher === "中国新闻网") prose = prose.replace(/[(（]完[）)]$/u,"").trimEnd();
   if (embedded) prose = prose.replace(/（总台记者 [\p{Script=Han} ]{2,18}）$/u,"");
   if (scoped?.[0] === "新华网") {
     const credit = /^据([\p{Script=Han}]{2,16})消息/u.exec(text)?.[1];
@@ -151,7 +160,8 @@ export function assess(c: Candidate, a: ArticleResult) {
   const normalized = paragraphs.map(compact);
   const body = compact(visible);
   const chars = compact(prose).length;
-  if (paragraphs.length < 3 || chars < (/\p{Script=Han}/u.test(prose) ? 220 : 540) ||
+  // A single Han character in a Korean article must not trigger the Chinese minimum.
+  if (paragraphs.length < 3 || chars < (!edition && /\p{Script=Han}/u.test(prose) ? 220 : 540) ||
       !/[。！？.!?।؟]["'’”）)]?$/.test(prose) || /(?:…|\.\.\.)["'’”]?$/.test(prose) ||
       chars < body.length * .65 || chars > 60000 || paragraphs.length > 60) return { reason: "incomplete" } as const;
   let offset = 0;
@@ -169,9 +179,20 @@ export function assess(c: Candidate, a: ArticleResult) {
   if (!sourceText || exact(text) !== sourceText) return {reason:"missing-paragraph"} as const;
   if (a.extraction.pollutionRate !== 0 || new Set(normalized).size !== normalized.length ||
       paragraphs.some(p => junk.test(p) || paywall.test(p))) return { reason: "pollution" } as const;
+  // A separate standfirst must never rescue a short or clipped body.
+  const lead = region?.lead;
+  if (lead) {
+    const cleaned = cleanReaderParagraphs(cleanTextParagraphs([lead],title),a.finalUrl);
+    if (paragraphs.length >= 60 || chars + compact(lead).length > 60000 ||
+        cleaned.length !== 1 || cleaned[0] !== lead || normalized.includes(compact(lead)) ||
+        junk.test(lead) || paywall.test(lead) || assessPollution(cleaned) !== 0 ||
+        !/[。！？.!?]["'’”）)]?$/.test(lead) || /(?:…|\.\.\.)["'’”]?$/.test(lead)) return {reason:"invalid-lead"} as const;
+    paragraphs.unshift(lead);
+  }
   const article = { ...a, paragraphs, title, source: c.source, images: [] };
   return { reason: "pass", article, proof: {
+    ...(edition ? { editionProof: EDITION_PROOF } : {}),
     landing: page.landing, publisher: site ?? c.source, title, score, strategy: a.extraction.strategy,
-    chars, paragraphs: paragraphs.length, pollution: 0, full: true, completeTextHash: digest(sourceText),
+    chars, paragraphs: paragraphs.length, pollution: 0, full: true, completeTextHash: digest(exact(lead ?? "") + sourceText),
   }} as const;
 }

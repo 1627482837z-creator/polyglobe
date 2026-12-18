@@ -2,7 +2,8 @@ import { beforeAll, afterEach, expect, test } from "bun:test";
 import { runMigrations, sqliteDb as sql } from "./db";
 import { auditBodies, restorePool, stage, publicationStats, readPublished, publicChannels, verifyCandidate, queueChannels, exposure, prunePublications } from "./publications";
 import { assess, DAY, POLICY } from "./publicationGate";
-import { verificationPages, ARTICLE_PARSER_VERSION, type ArticleResult } from "./article";
+import { currentEditionProof, EDITION_PROOF } from "./publisherIdentity";
+import { extractDomContainer, verificationPages, ARTICLE_PARSER_VERSION, type ArticleResult } from "./article";
 import { recordVerdict } from "./articleVerdicts";
 import { buildCandidates } from "./verifyQueue";
 import { getGlobeData } from "./news";
@@ -33,6 +34,163 @@ function result(overrides:Partial<ArticleResult>={},page=html,landing=url):Artic
   return a;
 }
 const queued = ()=>buildCandidates(queueChannels(),[],new Map(),Date.now()).candidates;
+
+const blocks = paragraphs.map(p => "<p>"+p+"</p>").join("");
+
+function editionPage(source:string, link:string, site:string, metadata:unknown, change=(s:string)=>s,
+    landing=link, claim="", overrides:Partial<ArticleResult>={}) {
+  const head = '<meta property="og:site_name" content="'+site+'"><meta property="og:url" content="'+link+
+    '"><link rel="canonical" href="'+link+'"><script type="application/ld+json">'+JSON.stringify(metadata)+'</script>';
+  const page = change("<html><head>"+head+"</head><body><article><h1>"+title+"</h1>"+blocks+"</article></body></html>");
+  const {paragraphs: extracted,...strategy} = extractDomContainer(page,link,title);
+  const scoped = strategy.strategy.startsWith("dom-publisher:") ? {paragraphs:extracted,extraction:strategy} : {};
+  const a = result({url:link,finalUrl:link,source,...scoped,...overrides},page,landing);
+  return assess({url_key:normalizeUrl(link),source,title,claim},a);
+}
+
+test("local masthead requires exact article and organization evidence across entry points",()=>{
+  const link = "https://www.yna.co.kr/view/test";
+  const story = {"@type":"NewsArticle",mainEntityOfPage:link,publisher:{"@type":"NewsMediaOrganization",name:"연합뉴스"}};
+  const check = (change?:(s:string)=>string, landing=link, claim="", overrides:Partial<ArticleResult>={}) =>
+    editionPage("Yonhap",link,"연합뉴스",story,change,landing,claim,overrides);
+  const good = check();
+  expect(good.reason).toBe("pass");
+  if (good.reason === "pass") expect(good.proof.editionProof).toBe(EDITION_PROOF);
+  expect(currentEditionProof("Yonhap","연합뉴스",undefined)).toBe(false);
+  expect(currentEditionProof("Yonhap","연합뉴스",EDITION_PROOF)).toBe(true);
+  expect(currentEditionProof("Yonhap","Other",EDITION_PROOF)).toBe(false);
+  for (const change of [
+    (s:string)=>s.replace("연합뉴스","Yonhap"),
+    (s:string)=>s.replace('"name":"연합뉴스"','"name":"Other"'),
+    (s:string)=>s.replace('og:url','og:image'),
+    (s:string)=>s.replace(link,link+"-other"),
+    (s:string)=>s.replace('href="'+link,'href="https://wrong.example'),
+    (s:string)=>s.replace("canonical","alternate"),
+    (s:string)=>s.replace("</head>",'<meta property="og:site_name" content="Other"></head>'),
+    (s:string)=>s.replace('{"@type"', '{invalid "@type"'),
+    (s:string)=>s.replace('mainEntityOfPage','unrelated'),
+  ]) expect(check(change).reason).toBe("publisher-conflict");
+  expect(check(undefined,link.replace("www.","other.")).reason).toBe("publisher-conflict");
+  expect(check(undefined,link.replace("https:","http:")).reason).toBe("publisher-conflict");
+  expect(check(undefined,link,"https://elsewhere.example").reason).toBe("source-mismatch");
+  expect(check(undefined,link,"",{title:"Unrelated market update"}).reason).toBe("title-mismatch");
+  expect(check(undefined,link,"",{paragraphs:paragraphs.slice(0,2)}).reason).toBe("incomplete");
+  expect(check(s=>s.replace("</article>","<p>Missing end.</p></article>")).reason).toBe("missing-paragraph");
+  expect(check(s=>s.replace("</article>",'<div class="paywall"></div></article>')).reason).toBe("restricted-or-paginated");
+  expect(check(undefined,link,"",{summaryOnly:true}).reason).toBe("summary");
+  expect(check(undefined,link,"",{truncated:true}).reason).toBe("missing-evidence");
+  expect(check(undefined,link,"",{extraction:{strategy:"dom",pollutionRate:0.1}}).reason).toBe("pollution");
+});
+
+test("Tengrinews requires a unique local organization referenced by the article",()=>{
+  const link = "https://en.tengrinews.kz/news/test";
+  const id = "https://en.tengrinews.kz/#organization";
+  const org = {"@id":id,"@type":"NewsMediaOrganization",name:"TengriNews"};
+  const story = {"@type":"NewsArticle",mainEntityOfPage:{"@id":link+"#webpage"},publisher:{"@id":id}};
+  const check = (...nodes:unknown[]) => editionPage("Tengrinews",link,"Главные новости Казахстана - Tengrinews.kz",{"@graph":nodes},
+    s=>s.replace(blocks,'<div class="content_main"><div class="content_main_desc"><p>The garden project enters its tenth year this summer.</p></div><div class="content_main_inner"><div class="content_main_text">'+blocks+'</div></div></div>')).reason;
+  expect(check(story,org)).toBe("pass");
+  expect(check(story,org,org)).toBe("publisher-conflict");
+  expect(check(story,org,story)).toBe("publisher-conflict");
+  expect(check(story,{...org,url:"https://other.example"})).toBe("publisher-conflict");
+  expect(check(story,{...org,"@id":id+"-other"})).toBe("publisher-conflict");
+});
+
+function scopedPage(source:string, host:string, site:string, body:string) {
+  const link = "https://"+host+"/story/42";
+  const story = {"@type":"NewsArticle",mainEntityOfPage:link,publisher:{"@type":"Organization",name:site}};
+  return editionPage(source,link,site,story,s=>s.replace(blocks,body));
+}
+
+test("Tribune keeps dateline, rejects embeds, ambiguous links and clipped tails",()=>{
+  const wrap = (s:string)=>'<div class="storypage"><span class="story-text">'+s+'</span></div>';
+  const check = (s:string)=>scopedPage("Express Tribune","tribune.com.pk","The Express Tribune",wrap(s));
+  const more = '<p><strong>Read</strong>: <a href="https://tribune.com.pk/story/424/other">Related item</a></p>';
+  expect(publishedText(check('<strong class="location-names">LAHORE:</strong>'+blocks+more)))
+    .toEqual(["LAHORE: "+paragraphs[0],...paragraphs.slice(1)]);
+  expect(check(blocks+more.replace("tribune.com.pk","other.example")).reason).not.toBe("pass");
+  expect(check(blocks+"<blockquote>Embedded post</blockquote>").reason).not.toBe("pass");
+  expect(check(blocks+'<p><a href="/other">Another story.</a></p>').reason).not.toBe("pass");
+  expect(check(blocks+'<p class="d-none">Hidden story.</p>').reason).not.toBe("pass");
+  expect(check(blocks+"<div>Lost tail.</div>").reason).toBe("missing-paragraph");
+  expect(check(blocks+"<p>"+"x".repeat(1999)+". More.</p>").reason).toBe("missing-paragraph");
+  expect(check(blocks+wrap(blocks)).reason).toBe("ambiguous-body");
+});
+
+test("Hankyoreh excludes only linked author credits and evidenced image captions",()=>{
+  const check = (s:string)=>scopedPage("Hankyoreh","www.hani.co.kr","한겨레",'<div class="article-text">'+s+'</div>');
+  const author = '<p class="text">기자명 기자 <a href="mailto:test@hani.co.kr">test@hani.co.kr</a></p>';
+  const photo = '<div class="ArticleDetailContent_imageContainer__test"><figure><img><figcaption>Caption</figcaption></figure></div>';
+  expect(publishedText(check(photo+blocks+'<div class="BaseAd_adWrapper__test">광고</div>'+author))).toEqual(paragraphs);
+  expect(check(photo.replace("<img>","")+blocks).reason).toBe("ambiguous-body");
+  expect(check(blocks+'<div class="BaseAd_adWrapper__test">Real content.</div>').reason).toBe("missing-paragraph");
+  expect(check(blocks.replace(paragraphs[0],"한국어 기사 冬.")).reason).toBe("incomplete");
+});
+
+test("Tuoi Tre keeps a distinct lead but never counts it toward body quality",()=>{
+  const lead = "The garden project enters its tenth year this summer.";
+  const check = (s:string, intro=lead)=>scopedPage("Tuổi Trẻ","tuoitre.vn","TUOI TRE ONLINE",
+    '<div class="detail__cmain"><p class="detail-sapo" itemprop="description">'+intro+
+    '</p><div class="detail-content afcbc-body" itemprop="articleBody">'+s+'</div></div>');
+  const related = '<div class="VCSortableInPreviewMode" type="RelatedNewsBox"><a href="https://tuoitre.vn/story">Other item</a></div>';
+  expect(publishedText(check(blocks+related))).toEqual([lead,...paragraphs]);
+  expect(check(blocks.replace(paragraphs[0],"Short."),lead.repeat(6)).reason).toBe("incomplete");
+  expect(check(blocks,paragraphs[1]).reason).toBe("invalid-lead");
+  expect(check(blocks+"<p hidden>Another paragraph.</p>").reason).not.toBe("pass");
+  expect(check(blocks+related.replace("</div>","<p>Additional reporting.</p></div>")).reason).toBe("ambiguous-body");
+  expect(check(blocks+"<p>Read more</p>").reason).not.toBe("pass");
+});
+function publishedText(verdict: ReturnType<typeof assess>) {
+  expect(verdict.reason).toBe("pass");
+  return verdict.reason === "pass" ? verdict.article.paragraphs : [];
+}
+function checkLayout(host:string, publisher:string, markup:string, overrides:Partial<ArticleResult>={}) {
+  const link = "https://www."+host+"/test";
+  const page = "<html><body><h1>"+title+"</h1>"+markup+"<main>"+blocks.repeat(3)+"</main></body></html>";
+  const { paragraphs: body, ...extraction } = extractDomContainer(page, link, title);
+  const a = result({url:link,finalUrl:link,source:publisher,paragraphs:body,extraction,...overrides},page,link);
+  return assess({url_key:normalizeUrl(link),title,source:publisher,claim:""},a);
+}
+
+test("China News keeps the entire dispatch, excluding only evidenced labels",()=>{
+  const wrap = (body:string) => '<div class="content_maincontent_content"><div class="left_zw">'+body+'</div></div>';
+  const check = (body:string) => checkLayout("chinanews.com.cn","中国新闻网",wrap(body));
+  const body = "<p><strong>视频丨"+title+"</strong></p>"+blocks.replace(/<\/p>$/, "(完)</p>")+
+    '<div><img src="photo"></div><div class="pictext">Photo caption</div>'+
+    '<div class="adEditor"><div class="left_name"><span>【编辑:张三】</span></div></div>';
+  expect(publishedText(check(body))).toEqual([...paragraphs.slice(0,2),paragraphs[2]+"(完)"]);
+  expect(check(body.replace(".(完)", "(完)")).reason).toBe("incomplete");
+  expect(check(body.replace("<img src=\"photo\">","")).reason).toBe("ambiguous-body");
+  expect(check(blocks+"<div>Additional text.</div>").reason).toBe("missing-paragraph");
+  expect(checkLayout("chinanews.com.cn","中国新闻网",wrap(blocks)+wrap(blocks)).reason).toBe("ambiguous-body");
+});
+
+test("Astana requires byline and rejects additional unrecognized posts and mixed captions",()=>{
+  const check = (body:string,tail="") => checkLayout("astanatimes.com","The Astana Times",
+    '<div class="eight columns"><p class="byline">Reporter</p><div class="post">'+body+'</div>'+tail+'</div>');
+  const caption = '<div class="wp-caption"><img><p class="wp-caption-text">Photo credit</p></div>';
+  expect(publishedText(check(caption+blocks))).toEqual(paragraphs);
+  expect(check(blocks,'<div class="post"><p>More text.</p></div>').reason).toBe("ambiguous-body");
+  expect(check(caption.replace("</div>","More.</div>")+blocks).reason).toBe("ambiguous-body");
+  expect(checkLayout("astanatimes.com","The Astana Times",'<div class="post">'+blocks+'</div>').reason).toBe("ambiguous-body");
+});
+
+test("Anadolu requires visible and complete primary evidence even with a longer generic main",()=>{
+  const wrap = (s:string) => '<div class="embed-responsive prose">'+s+'</div>';
+  const check = (s:string, a:Partial<ArticleResult>={}) => checkLayout("aa.com.tr","Anadolu Ajansı",s,a);
+  expect(publishedText(check(wrap(blocks)))).toEqual(paragraphs);
+  const long = Array.from({length:61},(_,i)=>"<p>"+i+" "+paragraphs[0]+"</p>").join("");
+  expect(check(wrap(long)).reason).toBe("missing-paragraph");
+  expect(check(wrap(blocks+"<p>Sign up for the newsletter.</p>")).reason).not.toBe("pass");
+  expect(check('<div hidden>'+wrap(blocks)+'</div>').reason).toBe("hidden-body");
+  expect(check(wrap(blocks)+wrap(blocks)).reason).toBe("ambiguous-body");
+  expect(check(wrap(blocks),{summaryOnly:true}).reason).toBe("summary");
+  expect(check(wrap(blocks),{title:"Completely different article"}).reason).toBe("title-mismatch");
+  expect(check(wrap(blocks)+'<div class="paywall"></div>').reason).toBe("restricted-or-paginated");
+  expect(check(wrap(blocks+"<p>Another sentence.</p>"),{paragraphs}).reason).toBe("missing-paragraph");
+  expect(check(wrap(blocks),{extraction:{strategy:"readability",pollutionRate:0}}).reason).toBe("missing-evidence");
+  expect(checkLayout("aa.com.tr","Reuters",wrap(blocks)).reason).toBe("source-mismatch");
+});
 
 test("whole-body proof detects omitted repeated and non-paragraph tails at any length",()=>{
   for (const tail of ["<p>1</p>", "<p>End.</p>", "<p>"+paragraphs[0]+"</p>", "<div>More.</div>", "<h2>Next</h2>"]) {

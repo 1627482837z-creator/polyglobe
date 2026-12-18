@@ -5,6 +5,7 @@ import { realUrlKey, clusterChannels } from "./events";
 import { CHANNELS } from "./channels";
 import { normalizeUrl } from "./rss";
 import { assess, DAY, digest, fingerprint, POLICY, type Candidate } from "./publicationGate";
+import { currentEditionProof } from "./publisherIdentity";
 import type { NewsItem } from "./schema";
 import type { QueueCandidate } from "./verifyQueue";
 
@@ -49,7 +50,8 @@ function valid(r: Publication) {
   if (r.fingerprint !== fingerprint(r) || r.id !== seal(r.fingerprint,r.checked,r.expires,r.proof)) return false;
   try {
     const p = JSON.parse(r.proof);
-    return p.full === true && /^[a-f0-9]{64}$/.test(p.completeTextHash) &&
+    return currentEditionProof(r.source,p.publisher,p.editionProof) &&
+      p.full === true && /^[a-f0-9]{64}$/.test(p.completeTextHash) &&
       p.landing && p.title && p.publisher && p.strategy && p.score >= .82 &&
       p.paragraphs >= 3 && p.chars >= 220 && p.pollution === 0 && p.hash?.length === 64 &&
       r.expires <= r.checked + DAY;
