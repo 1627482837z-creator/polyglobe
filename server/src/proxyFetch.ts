@@ -297,18 +297,35 @@ export function parseRetryAfterMs(raw: string | null, now = Date.now()): number 
 }
 
 /** chunked 传输编码解码，返回原始字节（charset 解码在 decodeBuffer 做）。 */
-function decodeChunked(body: Buffer): Buffer {
+export function decodeChunked(body: Buffer, capped = false): Buffer {
   const parts: Buffer[] = [];
   let rest = body;
   let guard = 0;
   for (;;) {
     const eol = rest.indexOf("\r\n");
-    if (eol === -1) break;
-    const size = parseInt(rest.subarray(0, eol).toString("latin1").trim(), 16);
-    if (!size) break;
-    parts.push(Buffer.from(rest.subarray(eol + 2, eol + 2 + size)));
-    rest = rest.subarray(eol + 2 + size + 2);
-    if (++guard > 100000) break;
+    if (eol === -1) {
+      if (capped) break;
+      throw new Error("代理分块响应缺少结束块");
+    }
+    const token = rest.subarray(0,eol).toString("latin1").split(";")[0].trim();
+    const size = parseInt(token,16);
+    if (!/^[\da-f]+$/i.test(token) || !Number.isSafeInteger(size)) throw new Error("代理响应分块长度无效");
+    if (!size) {
+      const trailers = rest.subarray(eol+2);
+      if (!capped && trailers.indexOf("\r\n") !== 0 && trailers.indexOf("\r\n\r\n") < 0)
+        throw new Error("代理分块响应尾部不完整");
+      break;
+    }
+    const end=eol+2+size;
+    if (capped && end+2>rest.length) {
+      parts.push(rest.subarray(eol+2,end));
+      break;
+    }
+    if (end+2>rest.length || rest[end]!==13 || rest[end+1]!==10)
+      throw new Error("代理响应分块提前中断");
+    parts.push(rest.subarray(eol+2,end));
+    rest = rest.subarray(end+2);
+    if (++guard > 100000) throw new Error("代理响应分块过多");
   }
   return Buffer.concat(parts);
 }
@@ -373,6 +390,8 @@ export function decompressCapped(
 
 export type ProxyFetchResult = {
   text: string;
+  finalUrl: string;
+  contentType: string | null;
   /** V2：读到上限即停，body 不完整 */
   truncated: boolean;
   /** 解压后保留字节数 */
@@ -424,6 +443,8 @@ export async function fetchTextViaProxyDetailed(
     compressedMaxBytes?: number;
     allowTruncate?: boolean;
     acceptEncoding?: boolean;
+    validateRedirect?: (url: string) => void;
+    article?: boolean;
   } = {},
 ): Promise<ProxyFetchResult> {
   const maxBodyBytes = opts.maxBodyBytes ?? MAX_BODY_BYTES;
@@ -534,7 +555,8 @@ export async function fetchTextViaProxyDetailed(
         `${method} ${path} HTTP/1.1\r\n` +
           `Host: ${targetHost}\r\n` +
           `User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36\r\n` +
-          `Accept: application/rss+xml, application/xml, text/xml, */*\r\n` +
+          (opts.article ? "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
+            : "Accept: application/rss+xml, application/xml, text/xml, */*\r\n") +
           (opts.acceptEncoding ? `Accept-Encoding: gzip, deflate, br\r\n` : "") +
           extraHeaders +
           (reqBody ? `Content-Length: ${reqBody.length}\r\n` : "") +
@@ -576,6 +598,7 @@ export async function fetchTextViaProxyDetailed(
         parseHeaders(text.slice(0, sep));
       if (method === "GET" && status >= 300 && status < 400 && location && hop < 3) {
         url = new URL(location, url).toString();
+        opts.validateRedirect?.(url);
         continue;
       }
       if (status < 200 || status >= 300) {
@@ -585,11 +608,13 @@ export async function fetchTextViaProxyDetailed(
         throw new ProxyHttpError(status, retryAfterMs, prefix);
       }
       let bodyBuf: Buffer = raw.subarray(sep + 4);
+      if (!rawTruncated && !chunked && contentLength !== null && bodyBuf.length < contentLength)
+        throw new Error("代理响应提前中断，未收到完整正文");
       if (!rawTruncated && contentLength !== null) {
         bodyBuf = bodyBuf.subarray(0, contentLength);
       }
       // chunked 解码（截断时 decodeChunked 只取完整/已有部分，不编造）
-      if (chunked) bodyBuf = decodeChunked(bodyBuf);
+      if (chunked) bodyBuf = decodeChunked(bodyBuf,rawTruncated);
       const encoded =
         contentEncoding && contentEncoding !== "identity"
           ? contentEncoding
@@ -623,6 +648,7 @@ export async function fetchTextViaProxyDetailed(
       // 走代理看 GBK/Shift_JIS 站必乱码（2026-12-11 修）。
       return {
         text: decodeBuffer(bodyBuf, contentType),
+        finalUrl: url, contentType,
         truncated,
         bytes: bodyBuf.length,
       };

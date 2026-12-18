@@ -54,6 +54,21 @@ test("preview links require publisher alignment and cannot inherit a legacy full
   expect(feed(now+DAY)).toHaveLength(0);
 });
 
+test("network failure keeps the original link and persists the two-hour queue floor",async()=>{
+  const link="https://journal.example.org/network-recovery";
+  const at=Date.now();
+  stage("global",[{...item,url:link,canonicalUrl:link}],at);
+  const candidate=queued()[0];
+  await expect(verifyCandidate(candidate,async()=>{
+    await recordVerdict([link],{verdict:"failed",category:"network",origin:"queue"});
+    throw new Error("offline");
+  })).rejects.toThrow();
+  const early=at+60*60_000;
+  expect(feed(early)[0].url).toBe(link);
+  expect(feed(early)[0].readerState).toBe("verified-failed");
+  expect(feed(at+121*60_000)[0].readerState).toBe("unverified");
+});
+
 test("mixed lists promote verified articles without discarding previews",async()=>{
   const id=await publish();
   const second={...item,url:url+"-two",canonicalUrl:url+"-two",title:"New report about local elections"};
@@ -204,6 +219,8 @@ test("Tuoi Tre keeps a distinct lead but never counts it toward body quality",()
     '</p><div class="detail-content afcbc-body" itemprop="articleBody">'+s+'</div></div>');
   const related = '<div class="VCSortableInPreviewMode" type="RelatedNewsBox"><a href="https://tuoitre.vn/story">Other item</a></div>';
   expect(publishedText(check(blocks+related))).toEqual([lead,...paragraphs]);
+  expect(publishedText(check(blocks+"<aside><p></p></aside>"))).toEqual([lead,...paragraphs]);
+  expect(check(blocks+"<aside><p>Additional reporting.</p></aside>").reason).toBe("ambiguous-body");
   expect(check(blocks.replace(paragraphs[0],"Short."),lead.repeat(6)).reason).toBe("incomplete");
   expect(check(blocks,paragraphs[1]).reason).toBe("invalid-lead");
   expect(check(blocks+"<p hidden>Another paragraph.</p>").reason).not.toBe("pass");
@@ -247,6 +264,8 @@ test("China News keeps the entire dispatch, excluding only evidenced labels",()=
     "<p>工作人员表示，恢复通行后，沿线公交车将按照原定线路运行，具体班次和停靠站点将在周末公布，市民可以通过车站查询。</p>";
   const credit='<div class="adEditor"><div class="left_name"><span>【编辑:张三】</span></div></div>';
   expect(check(brief+credit).reason).toBe("pass");
+  expect(check(brief.replace(/<\/p>$/,"(总台记者 王静修)</p>")+credit).reason).toBe("pass");
+  expect(check(brief.replace(/。<\/p>$/,"(总台记者 王静修)</p>")+credit).reason).not.toBe("pass");
   expect(check(brief).reason).toBe("incomplete");
   expect(check(brief+credit+"<p>未完成").reason).not.toBe("pass");
   const body = "<p><strong>视频丨"+title+"</strong></p>"+blocks.replace(/<\/p>$/, "(完)</p>")+

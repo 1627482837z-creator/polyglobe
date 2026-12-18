@@ -176,7 +176,7 @@ export function assess(c: Candidate, a: ArticleResult) {
   let prose = text;
   if (region?.publisher === "中国新闻网") prose = prose.replace(/[(（]完[）)]$/u,"").trimEnd();
   if (signed && region?.publisher === "中国新闻网")
-    prose = prose.replace(/\n\(总台央视记者 [\p{Script=Han}]{2,4}(?: [\p{Script=Han}]{2,4}){0,2}\)$/u,"");
+    prose = prose.replace(/(?:\n|(?<=[。！？]))\(总台(?:央视)?记者 [\p{Script=Han}]{2,4}(?: [\p{Script=Han}]{2,4}){0,2}\)$/u,"");
   if (embedded) prose = prose.replace(/（总台记者 [\p{Script=Han} ]{2,18}）$/u,"")
     .replace(/\n监制丨[\p{Script=Han}]{2,5}\n制片人丨[\p{Script=Han}]{2,5}\n编辑丨[\p{Script=Han}]{2,5}\n记者丨[\p{Script=Han} ]{2,18}$/u,"");
   if (scoped?.[0] === "新华网") {
@@ -199,7 +199,8 @@ export function assess(c: Candidate, a: ArticleResult) {
   const shortDispatch = (wireDispatch || (signed && region?.publisher === "中国新闻网")) &&
     paragraphs.length >= 2 && (paragraphs.length < 3 || chars < 220) &&
     chars >= 95 && (prose.match(/\p{Script=Han}/gu) ?? []).length >= 75 &&
-    paragraphs.every(p => /[。！？](?:[”’]|[(（]完[）)])?$/u.test(p) && compact(p).length >= 20);
+    prose.split("\n").every(p => /[。！？][”’]?$/u.test(p) && compact(p).length >= 20) &&
+    prose.split("\n").length >= 2;
   if ((!shortDispatch && !signedReport && (paragraphs.length < 3 || chars < (!edition && /\p{Script=Han}/u.test(prose) ? 220 : 540))) ||
       !/[。！？.!?।؟]["'’”）)]?$/.test(prose) || /(?:…|\.\.\.)["'’”]?$/.test(prose) ||
       chars < body.length * .65 || chars > 60000 || paragraphs.length > 60) return { reason: "incomplete" } as const;

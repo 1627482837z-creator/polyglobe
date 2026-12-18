@@ -170,7 +170,37 @@ expect(contentStatusForCategory("network")).toBe("SOURCE_UNAVAILABLE");
 });
 });
 
-import { shouldRetryFetch, retryBackoffMs } from "./resolveUrl";
+import { shouldRetryFetch, retryBackoffMs, resolveArticleUrl, validateArticleUrl } from "./resolveUrl";
+import { decodeChunked } from "./proxyFetch";
+
+test("article transport rejects premature chunk endings and malformed lengths",()=>{
+  expect(decodeChunked(Buffer.from("3;test=1\r\nabc\r\n0\r\n\r\n")).toString()).toBe("abc");
+  for(const data of ["4\r\nabc","3\r\nabc\r\n","3\r\nabc\r\n0\r\n","3z\r\nabc\r\n0\r\n\r\n"])
+    expect(()=>decodeChunked(Buffer.from(data))).toThrow();
+  expect(decodeChunked(Buffer.from("6\r\nabc"),true).toString()).toBe("abc");
+});
+
+test("article redirects retain the final path, respect Retry-After and reject embedded credentials",async()=>{
+  const original=globalThis.fetch;
+  const url="http://paper.example.org/old";
+  let calls=0;
+  try {
+    globalThis.fetch=(async (u:unknown)=>{
+      calls++;
+      return String(u)===url ? new Response(null,{status:301,headers:{location:"/new"}})
+        :new Response("<html><title>Report</title></html>",{headers:{"content-type":"text/html"}});
+    }) as typeof fetch;
+    const result=await resolveArticleUrl(url);
+    expect(result.status==="ok" && result.finalUrl).toBe("http://paper.example.org/new");
+    expect(calls).toBe(2);
+    expect(()=>validateArticleUrl("https://name:secret@paper.example.org/")).toThrow();
+    globalThis.fetch=(async ()=>{calls++;return new Response(null,{status:408,headers:{"Retry-After":"30"}})}) as unknown as typeof fetch;
+    const failed=await resolveArticleUrl(url);
+    expect(failed.status==="failed" && failed.failureCode).toBe("timeout");
+    expect(failed.status==="failed" && failed.retryAfterMs).toBe(30000);
+    expect(calls).toBe(3);
+  } finally {globalThis.fetch=original}
+});
 import { describe as d2, expect as e2, test as t2 } from "bun:test";
 d2("阶段3 重试策略", () => {
 t2("仅timeout/network/5xx且快速失败才重试，403/429永不", () => {

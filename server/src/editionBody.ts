@@ -60,6 +60,14 @@ export function prepareEdition(host: string, main: Element): { lead?: string; si
   if (host === "yna.co.kr") return yonhap(main);
   let signedKorean = false;
   if (!editionLayouts.some(([domain]) => domain === host)) return {};
+  if (host === "tuoitre.vn") {
+    // The mobile template can leave an empty paragraph in an empty aside.
+    for (const box of [...main.children]) {
+      if (box.matches("aside") && !box.attributes.length && box.children.length===1 &&
+          box.firstElementChild?.matches("p:empty") && !box.firstElementChild.attributes.length &&
+          !text(box)) box.remove();
+    }
+  }
   if (host === "hani.co.kr") {
     for (const button of main.querySelectorAll('figure > div > button[title="이미지 크게 보기"]')) {
       if (!button.closest('div[class^="ArticleDetailContent_imageContainer__"]') ||

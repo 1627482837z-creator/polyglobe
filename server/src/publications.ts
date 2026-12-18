@@ -1,6 +1,6 @@
 import { sqliteDb as sql } from "./db";
 import { ArticleError, fetchArticle, type ArticleResult } from "./article";
-import { getFreshVerdict } from "./articleVerdicts";
+import { getFreshVerdict, MIN_QUEUE_RETRY_MS, SHORT_TTL_CATEGORIES } from "./articleVerdicts";
 import { realUrlKey, clusterChannels } from "./events";
 import { CHANNELS } from "./channels";
 import { cleanFeedSummary, normalizeUrl } from "./rss";
@@ -111,7 +111,8 @@ export async function verifyCandidate(c: QueueCandidate, read = fetchArticle) {
   const checked = now;
   const expires = Math.min(now+DAY,verdict?.expiresAt ?? now+DAY);
   const retry = verdict?.verdict === "failed"
-    ? Math.max(verdict.expiresAt,verdict.retryAfterUntil ?? 0)
+    ? Math.max(verdict.expiresAt,verdict.retryAfterUntil ?? 0,
+        SHORT_TTL_CATEGORIES.has(verdict.category ?? "") ? verdict.checkedAt + MIN_QUEUE_RETRY_MS : 0)
     : now + (reason === "queue-error" || error ? 1 : 6)*3600000;
   const committed = sql.transaction(() => {
     const accepted = sql.run(`UPDATE vf_candidates SET reason=?,retry_at=? WHERE fingerprint=? AND generation=?

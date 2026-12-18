@@ -17,3 +17,6 @@ import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "polyglobe-test-"));
 process.env.DATABASE_PATH = join(dir, "app.db");
+// Disable proxy discovery before the first resolver call caches a transport.
+// The network tests replace global fetch and require the direct path.
+process.env.RSS_PROXY_URL = "";

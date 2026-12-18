@@ -182,6 +182,7 @@ u = new URL(raw.trim());
 } catch {
 throw new UrlResolveError("invalid-url", 400, "url 不是合法地址");
 }
+if (u.username || u.password) throw new UrlResolveError("invalid-url", 400, "不允许含凭据的链接");
 if (u.protocol!== "http:" && u.protocol!== "https:") {
 throw new UrlResolveError("invalid-url", 400, "只支持 http/https 链接");
 }
@@ -412,6 +413,10 @@ throw new UrlResolveError(
 res.status,
 );
 }
+if (res.status === 408 || res.status === 504) {
+throw new UrlResolveError("timeout",502,"原文站响应超时",res.status,
+parseRetryAfterMs(res.headers.get("retry-after")) ?? undefined);
+}
 if (res.status >= 500) {
 throw new UrlResolveError(
 "server-error",
@@ -517,9 +522,7 @@ await new Promise((r) => setTimeout(r, retryBackoffMs(attempt)));
 * Google News 中转链接先经 googleNews.ts 签名解析为真实 URL 再抓正文
 * （缓存命中时不再请求中转页）；解析失败明确失败，不抓中转页、不猜。
 *
-* 已知局限：有本地代理时走 fetchTextViaProxy（内部跟随重定向、不暴露
-* 最终 URL），此时 finalUrl 记为请求 URL，逐跳校验做不到；直连路径
-* 覆盖最终 URL 校验。返回的只是提炼后的正文，不原样回传响应体。
+* 直连和代理均逐跳检查文章地址，保留最终地址供正文来源核对。
 */
 export async function resolveArticleUrl(
 rawUrl: string | null,
@@ -595,15 +598,22 @@ const proxy = await resolveProxyConfig();
 if (proxy && u.protocol === "https:") {
 try {
 const detailed = await fetchTextViaProxyDetailed(target, proxy, FETCH_TIMEOUT_MS, {
+validateRedirect: validateArticleUrl,
+article: true,
 maxBodyBytes: MAX_BYTES,
 compressedMaxBytes: MAX_ARTICLE_COMPRESSED_BYTES,
 allowTruncate: true,
 acceptEncoding: true,
 });
 html = detailed.text;
+finalUrl = detailed.finalUrl;
+contentType = detailed.contentType;
+if (contentType && !/text\/html|application\/xhtml|text\/plain/i.test(contentType))
+throw new UrlResolveError("http-error",502,"原文不是网页内容");
 truncated = detailed.truncated;
 bodyBytes = detailed.bytes;
 } catch (err) {
+if (err instanceof UrlResolveError) throw err;
 if (err instanceof ProxyTunnelError) {
 invalidateProxyCache();
 console.warn(`[resolve] 代理不可用（${err.message}），回退直连`);
@@ -616,6 +626,7 @@ httpStatus === 402 ? "paywall"
 : httpStatus === 401 || httpStatus === 403 ? "blocked"
 : httpStatus === 429 ? "rate-limited"
 : httpStatus === 404 || httpStatus === 410 ? "not-found"
+: httpStatus === 408 || httpStatus === 504 ? "timeout"
 : httpStatus !== undefined && httpStatus >= 500 ? "server-error"
 : /timeout|timed out|超时/i.test(msg) ? "timeout"
 : "network";
@@ -644,7 +655,7 @@ return { status: "failed", url: target, failureCode: "network", failureReason: `
 release();
 }
 
-// 最终地址再校验一次（直连路径）；代理路径 finalUrl 即请求 URL，已校验过。
+// 两种传输路径都复核最终落地地址。
 try {
 validateArticleUrl(finalUrl);
 } catch (err) {

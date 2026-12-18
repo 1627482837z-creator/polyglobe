@@ -59,6 +59,11 @@ export const FAILURE_CATEGORY_LABELS: Record<ArticleFailureCategory, string> = {
 };
 
 const HOUR = 60 * 60 * 1000;
+// Short-lived failures are still subject to the queue's two-hour minimum,
+// including after process restarts and on the reader priority endpoint.
+export const MIN_QUEUE_RETRY_MS = 2 * HOUR;
+export const SHORT_TTL_CATEGORIES = new Set(["timeout","network","rate-limited","server-error","http-error"]);
+
 export const VERDICT_TTL_MS: Record<ArticleFailureCategory | "ok", number> = {
   ok: 24 * HOUR,
   blocked: 24 * HOUR,

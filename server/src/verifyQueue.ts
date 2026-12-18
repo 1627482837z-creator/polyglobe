@@ -15,6 +15,7 @@ import { verifyCandidate } from "./publications";
 import { ArticleError, isArticleFetchInFlight } from "./article";
 import {
   getVerdictsByKeys,
+  MIN_QUEUE_RETRY_MS, SHORT_TTL_CATEGORIES,
   loadDispatchEvents,
   recentDomainVerdictStats,
   recordDispatchEvent,
@@ -36,7 +37,7 @@ export const VERIFY_QUEUE_PARAMS = {
   semaphoreYieldAt: 3,
   agingMs: 2 * 60 * 60_000,
   errorCooldownMs: 60 * 60_000,
-  shortTtlMinReverifyMs: 2 * 60 * 60_000,
+  shortTtlMinReverifyMs: MIN_QUEUE_RETRY_MS,
 } as const;
 
 export function verifyQueueEnabled(
@@ -88,9 +89,6 @@ export type VerifyQueueDeps = {
   loadDispatch: () => Promise<number[]>;
 };
 
-const SHORT_TTL_CATEGORIES = new Set([
-  "timeout", "network", "rate-limited", "server-error", "http-error",
-]);
 
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
