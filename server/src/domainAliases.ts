@@ -57,6 +57,12 @@ export function hostOf(url: string | null | undefined): string | null {
   }
 }
 
+// This outlet's pages carry an explicit restriction on reusing article text.
+export function isPublisherOnly(url: string) {
+  const host = hostOf(url);
+  return host === "ikon.mn" || !!host?.endsWith(".ikon.mn");
+}
+
 function hostMatchesDomain(host: string, domain: string): boolean {
   return host === domain || host.endsWith(`.${domain}`);
 }

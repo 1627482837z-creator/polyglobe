@@ -149,15 +149,16 @@ export const articleTranslations = sqliteTable(
   (t) => [primaryKey({ columns: [t.articleKey, t.lang] })],
 );
 
-/** 五态阅读状态（阶段1.3第一批，唯一口径）：
+/** 阅读状态
  * verified-full 已验证全文 / summary-only 仅有合格摘要（永不计全文）/
  * verified-failed 已验证失败且无合格摘要 / unverified 有真实地址未验证 /
- * unresolvable 尚未取得真实原文地址。 */
+ * publisher-only 仅提供原文链接，不排队 / unresolvable 尚未取得真实原文地址。 */
 export type ReaderState =
   | "verified-full"
   | "summary-only"
   | "verified-failed"
   | "unverified"
+  | "publisher-only"
   | "unresolvable";
 /**
  * Currents API 影子源记录（2026-12-15 加）：每小时刷新后影子拉取

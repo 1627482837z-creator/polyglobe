@@ -5,6 +5,7 @@ import { realUrlKey, clusterChannels } from "./events";
 import { CHANNELS } from "./channels";
 import { cleanFeedSummary, normalizeUrl } from "./rss";
 import { publisherLink } from "./publicationGate";
+import { isPublisherOnly } from "./domainAliases";
 import { assess, DAY, digest, fingerprint, POLICY, type Candidate } from "./publicationGate";
 import { currentEditionProof } from "./publisherIdentity";
 import type { NewsItem } from "./schema";
@@ -26,7 +27,7 @@ export function stage(channel: string, items: NewsItem[], seen: number) {
       const fp = fingerprint(c);
       add.run(fp,c.url_key,c.title,c.source,c.claim,seen,key ? null : "unresolved");
       const { rank, url, publishedAt, publishedAtKind, publishedAtPrecision, urlSource, canonicalUrl, originalUrl } = item;
-      const summary = (item.summaryKind === "rss-description" || item.summaryKind === "rss-content") &&
+      const summary = !isPublisherOnly(c.url_key) && (item.summaryKind === "rss-description" || item.summaryKind === "rss-content") &&
         cleanFeedSummary(item.summary ?? null, item.title, item.source);
       link.run(channel,fp,JSON.stringify({ rank,url,publishedAt,publishedAtKind,publishedAtPrecision,urlSource,canonicalUrl,originalUrl,
         summary:summary || undefined,summaryKind:summary ? item.summaryKind : undefined }),seen);
@@ -51,6 +52,7 @@ function seal(fp:string, checked:number, expires:number, proof:string) {
   return digest(JSON.stringify([POLICY,fp,checked,expires,proof]));
 }
 function valid(r: Publication) {
+  if (isPublisherOnly(r.url_key)) return false;
   if (r.fingerprint !== fingerprint(r) || r.id !== seal(r.fingerprint,r.checked,r.expires,r.proof)) return false;
   try {
     const p = JSON.parse(r.proof);
@@ -78,6 +80,7 @@ export function queueChannels(now=Date.now()) {
   const rows = sql.query("SELECT c.*,m.*" + members + "WHERE m.seen>? ORDER BY m.rowid").all(now-DAY) as Member[];
   const groups = new Map(CHANNELS.map(ch => [ch.id, [] as NewsItem[]]));
   for (const r of rows) {
+    if (isPublisherOnly(r.url_key)) continue;
     const item: NewsItem & { fingerprint:string } = { ...JSON.parse(r.metadata),source:r.source,title:r.title,fingerprint:r.fingerprint };
     item.readerState = r.reason === "unresolved" ? "unresolvable" : ready.has(r.fingerprint)
       ? "verified-full" : r.retry_at > now ? "verified-failed" : "unverified";
@@ -91,7 +94,7 @@ export async function verifyCandidate(c: QueueCandidate, read = fetchArticle) {
   const row = sql.query("SELECT c.*" + members + `WHERE c.url_key=? AND c.title=? AND c.source=?
     AND (? IS NULL OR c.fingerprint=?) AND c.retry_at<=? AND m.seen>? AND (c.reason IS NULL OR c.reason!='unresolved') ORDER BY m.rowid LIMIT 1`)
     .get(c.key,c.title,c.source,c.fingerprint ?? null,c.fingerprint ?? null,start,start-DAY) as Row | null;
-  if (!row || eligible(start,row.fingerprint).length) return {fetchAttempts:["cache"]};
+  if (!row || isPublisherOnly(row.url_key) || eligible(start,row.fingerprint).length) return {fetchAttempts:["cache"]};
   const fp = row.fingerprint;
   const generation = row.generation + 1;
   sql.run("UPDATE vf_candidates SET generation=? WHERE fingerprint=?", [generation,fp]);
@@ -186,13 +189,14 @@ export function publicChannels(now=Date.now(), includeLinks=false) {
       const url = publisherLink(r,m.canonicalUrl || m.originalUrl || m.url);
       if (!url) continue;
       const limited = r.retry_at > now;
+      const linkOnly = isPublisherOnly(url);
       groups.get(r.channel)?.push({
         rank:m.rank, title:r.title, source:r.source, storyId:r.fingerprint,
         url, originalUrl:url, canonicalUrl:url, sourceDomain:new URL(url).hostname,
         publishedAt:m.publishedAt,publishedAtKind:m.publishedAtKind,publishedAtPrecision:m.publishedAtPrecision,
         urlStatus:"resolved", urlSource:m.urlSource, readable:false, articleReadable:false,
-        readerState:limited ? (m.summary ? "summary-only" : "verified-failed") : "unverified",
-        summary:m.summary, summaryKind:m.summaryKind,
+        readerState:linkOnly ? "publisher-only" : limited ? (m.summary ? "summary-only" : "verified-failed") : "unverified",
+        summary:linkOnly ? undefined : m.summary, summaryKind:linkOnly ? undefined : m.summaryKind,
         previewExpiresAt:new Date(Math.min(r.seen+DAY,limited ? r.retry_at : Infinity)).toISOString(),
       });
     }
@@ -225,7 +229,8 @@ export function exposure(page:string,id:string) {
   return sql.run("INSERT OR IGNORE INTO vf_exposure VALUES(?,?,?)",[page,id,Date.now()]).changes === 1;
 }
 export function publicationStats(now=Date.now()) {
-  const rows = sql.query("SELECT DISTINCT c.fingerprint,c.reason" + members + "WHERE m.seen>?").all(now-DAY) as Row[];
+  const collected = sql.query("SELECT DISTINCT c.fingerprint,c.reason,c.url_key" + members + "WHERE m.seen>?").all(now-DAY) as Row[];
+  const rows = collected.filter(r=>!isPublisherOnly(r.url_key));
   const failures:Record<string,number> = {};
   for(const r of rows) if(r.reason && r.reason!=="pass") failures[r.reason]=(failures[r.reason]??0)+1;
   const live = new Set(eligible(now).map(r=>r.fingerprint));
@@ -236,7 +241,7 @@ export function publicationStats(now=Date.now()) {
   return {policy:POLICY,scope:"active-24h",aggregate,headlines:all.length,originalLinks:all.length-listed.length,
     unresolved:rows.filter(r=>r.reason==="unresolved").length,
     pending:rows.filter(r=>!r.reason).length,stale:rows.filter(r=>r.reason==="pass" && !live.has(r.fingerprint)).length,
-    collected:rows.length,checked:rows.filter(r=>r.reason && r.reason!=="unresolved").length,
+    collected:collected.length,publisherOnly:collected.length-rows.length,checked:rows.filter(r=>r.reason && r.reason!=="unresolved").length,
     passed:rows.filter(r=>r.reason==="pass").length,publishable:live.size,listed:listed.length,
     displayed:listed.filter(i=>exposed.has(i.publicationId!)).length,failures};
 }

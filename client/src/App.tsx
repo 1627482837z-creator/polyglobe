@@ -2072,7 +2072,9 @@ export default function App() {
                 )}
                 {(renderReader.status==="preview" || renderReader.status==="error") && <section className="reader-preview">
                   {renderReader.item.summary && <><strong>媒体摘要</strong><p dir="auto">{renderReader.item.summary}</p></>}
-                  <p role="status">{renderReader.item.readerState==="unverified"
+                  <p role="status">{renderReader.item.readerState==="publisher-only"
+                    ? "这篇报道仅提供原文链接，请前往媒体网站阅读。"
+                    : renderReader.item.readerState==="unverified"
                     ? renderReader.queued ? "已优先排队。全文验证通过后将在这里显示。" : "全文待验证，可先前往媒体网站阅读。"
                     : "站内暂时没有可用全文，原文可能需要登录或订阅。"}</p>
                   <a className="btn" href={renderReader.item.url} target="_blank" rel="noopener noreferrer">打开原文 ↗ · {renderReader.item.sourceDomain}</a>

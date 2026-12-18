@@ -5,6 +5,9 @@ import { parseHTML } from "linkedom";
 // Only the extractor splits paragraphs. The gate compares ALL remaining text.
 const layouts = new Map([
   ...editionLayouts,
+  ["kbc.co.ke", ["KBC Digital", ".e-ct-outer > .entry-content.rbct"]],
+  ["sanews.gov.za", ["SAnews", "article.node-detail.node--view-mode-full > .node-content > div:not([class])"]],
+  ["radio.uchile.cl", ["Diario y Radio Universidad Chile", ".post.post-single > .post-content"]],
   ["ukrinform.net", ["Ukrinform", "article.news > .newsText"]],
   ["premiumtimesng.com", ["Premium Times Nigeria", ".entry-content > .content-inner"]],
   ["globalnews.ca", ["Global News", "article.l-article__text.js-story-text"]],
@@ -91,6 +94,54 @@ export function publisherBody(doc: Document, host: string): Region | undefined {
   const main = regions[0];
   if (!main) return invalid;
   let lead: string | undefined;
+  if (host === "kbc.co.ke") {
+    for (const box of [...main.children]) {
+      if (box.matches("p,h2,h3")) continue;
+      if (box.matches("div.inline-single-ad.ad_single_index") && text(box) === "- Advertisement -") {
+        box.remove();
+        continue;
+      }
+      if (!box.matches("div.related-sec") || box.querySelector("p,blockquote")) return invalid;
+      const links = box.querySelectorAll('.entry-title a.p-url[href^="https://www.kbc.co.ke/"]');
+      if (!links.length) return invalid;
+      links.forEach(a=>a.remove());
+      if (text(box)) return invalid;
+      box.remove();
+    }
+  }
+  if (host === "sanews.gov.za") {
+    const parent = main.parentElement;
+    if (!parent || doc.querySelectorAll("article.node-detail.node--view-mode-full").length !== 1 ||
+        [...parent.children].some(el=>el!==main && !el.matches(".mb-3,.story-photo,.share-icons")) ||
+        [...parent.querySelectorAll("p")].some(el=>!main.contains(el))) return invalid;
+  }
+  if (host === "radio.uchile.cl") {
+    const desktop = doc.querySelectorAll(".post-header > span.title");
+    const mobile = doc.querySelectorAll(".container-xl.d-sm-none p.title");
+    if (desktop.length !== 1 || mobile.length !== 1 || !text(desktop[0]) ||
+        text(desktop[0]) !== text(mobile[0]) || [desktop[0],mobile[0]].some(el=>
+        el.closest("[hidden],[aria-hidden=true]") || el.children.length ||
+        !["", "font-size:16px;", "font-size:17px; text-align: justify;color:#000000 !important;"].includes(el.getAttribute("style") ?? ""))) return invalid;
+    for (const intro of [desktop[0],mobile[0]]) {
+      for (let el = intro.parentElement; el; el = el.parentElement) {
+        if (/display\s*:\s*none|visibility\s*:\s*hidden/i.test(el.getAttribute("style") ?? "")) return invalid;
+      }
+    }
+    lead = text(desktop[0]);
+    for (const el of [...main.children]) {
+      if (el.matches("div.crp_related.crp-grid")) {
+        const links=el.querySelectorAll('li > a[href^="https://radio.uchile.cl/"]');
+        if (!links.length || el.querySelector("p,blockquote")) return invalid;
+        links.forEach(a=>a.remove());
+        if (text(el)!=="Entradas relacionadas:") return invalid;
+        el.remove();
+      } else if (el.matches("figure.wp-caption")) {
+        const caption=el.querySelector("figcaption");
+        if (!caption || !el.querySelector("img") || el.querySelector("p") || text(el)!==text(caption)) return invalid;
+        el.remove();
+      }
+    }
+  }
   if (host === "ukrinform.net") {
     const intro = main.firstElementChild;
     const body = main.lastElementChild;

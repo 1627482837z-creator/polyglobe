@@ -493,7 +493,7 @@ export async function fetchChannelPool(ch:ChannelDef, deadline:number,
   if (official.status==="rejected") console.warn("[news] 直连源暂不可用",ch.id,official.reason);
   const base = discovery.status==="fulfilled" ? discovery.value.items : [];
   // 新接单源频道保留完整的聚合列表，仅在聚合不可用时扩大直供占比。
-  const supplementOnly = ["ca", "ng", "ar", "ua"].includes(ch.id);
+  const supplementOnly = ["ca", "ng", "ar", "ua", "mn", "za", "ke", "cl"].includes(ch.id);
   const items = mergeSupplements(base, candidates, {
     directFirst: !base.length || (hasDirectRssConfig(ch.id) && !supplementOnly),
   });

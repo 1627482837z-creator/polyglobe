@@ -33,14 +33,14 @@ function spec(label: string, run: SupplementSpec["run"], priority = 1): Suppleme
 beforeEach(() => resetSourceHealthForTest());
 
 describe("配置化直连源（第一阶段第一、二批 + 部分健康第一批）", () => {
-  test("配置校验通过：27 频道各 1-3 源，id 唯一、https、优先级不重复", () => {
+  test("配置校验通过：31 频道各 1-3 源，id 唯一、https、优先级不重复", () => {
     expect(validateDirectRssConfig()).toEqual([]);
     expect(Object.keys(DIRECT_RSS_SOURCES).sort()).toEqual(
-      ["ar", "au", "br", "ca", "de", "eg", "es", "fr", "id", "in", "ir", "it", "jp", "kr", "kz", "mx", "ng", "nz", "pk", "pl", "ru", "sa", "th", "tr", "ua", "us", "vn"],
+      ["ar", "au", "br", "ca", "cl", "de", "eg", "es", "fr", "id", "in", "ir", "it", "jp", "ke", "kr", "kz", "mn", "mx", "ng", "nz", "pk", "pl", "ru", "sa", "th", "tr", "ua", "us", "vn", "za"],
     );
     for (const [channelId, sources] of Object.entries(DIRECT_RSS_SOURCES))
       expect(sources).toHaveLength(
-        ["au", "us", "ru", "it", "ir", "mx"].includes(channelId) ? 3 : ["fr", "ca", "ng", "ar", "ua"].includes(channelId) ? 1 : 2,
+        ["au", "us", "ru", "it", "ir", "mx"].includes(channelId) ? 3 : ["fr", "ca", "ng", "ar", "ua", "mn", "za", "ke", "cl"].includes(channelId) ? 1 : 2,
       );
   });
 
@@ -66,10 +66,10 @@ describe("配置化直连源（第一阶段第一、二批 + 部分健康第一�
     expect(problems.length).toBeGreaterThanOrEqual(4);
   });
 
-  test("未接频道无配置（部分健康第二批/严重不足留下一批，mn/za 不碰）", () => {
-    for (const id of ["mn", "za", "ke", "cl"])
+  test("配置化直供覆盖其余国家，旧版专用源不重复配置", () => {
+    for (const id of ["cn", "gb", "global"])
       expect(hasDirectRssConfig(id)).toBe(false);
-    for (const id of ["kr", "pk", "id", "au", "tr", "de", "pl", "us", "fr", "br", "in", "th", "vn", "nz", "es", "kz", "ru", "jp", "ir", "sa", "eg", "it", "mx", "ca", "ng", "ar", "ua"])
+    for (const id of ["kr", "pk", "id", "au", "tr", "de", "pl", "us", "fr", "br", "in", "th", "vn", "nz", "es", "kz", "ru", "jp", "ir", "sa", "eg", "it", "mx", "ca", "ng", "ar", "ua", "mn", "za", "ke", "cl"])
       expect(hasDirectRssConfig(id)).toBe(true);
   });
 });

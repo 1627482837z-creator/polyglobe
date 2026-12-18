@@ -1,6 +1,6 @@
 /**
  * 阶段3.3 verified-full 一周只读观察日志。
- * 只记录五态分布与 verified-full 条目的首次出现/状态变化/退出，
+ * 只记录阅读状态分布与 verified-full 条目的首次出现/状态变化/退出，
  * 原因可证则记、不可证标 unknown；绝不改变判定、TTL 或质量门。
  * 保留 8 天（覆盖一周观察 + 余量），旧代码忽略新表。
  */
@@ -23,7 +23,7 @@ export function observationItemKey(item: NewsItem): string {
 export function countReaderStates(channels: ObsChannel[]) {
   const counts: Record<ReaderState, number> = {
     "verified-full": 0, "summary-only": 0, "verified-failed": 0,
-    unverified: 0, unresolvable: 0,
+    unverified: 0, unresolvable: 0, "publisher-only": 0,
   };
   let total = 0;
   for (const c of channels) for (const it of c.items) {

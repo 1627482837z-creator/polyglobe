@@ -6,6 +6,7 @@ export type ReaderState =
   | "summary-only"
   | "verified-failed"
   | "unverified"
+  | "publisher-only"
   | "unresolvable";
 
 export type NewsItem = {

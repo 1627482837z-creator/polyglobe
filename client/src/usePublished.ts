@@ -60,7 +60,7 @@ export function usePublished(data:Snapshot|undefined) {
     if (a.publicationId) return live===data.version && a.readerState==="verified-full" &&
       Date.parse(a.articleVerdictExpiresAt ?? "") > now;
     return /^[a-f0-9]{64}$/.test(a.storyId ?? "") && /^https?:\/\//i.test(a.url) &&
-      ["unverified","verified-failed","summary-only"].includes(a.readerState ?? "") &&
+      ["unverified","verified-failed","summary-only","publisher-only"].includes(a.readerState ?? "") &&
       Date.parse(a.previewExpiresAt ?? "") > now;
     })}))};
   },[data,live,clock]);

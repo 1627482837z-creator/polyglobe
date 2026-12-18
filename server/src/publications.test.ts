@@ -10,10 +10,11 @@ import { getGlobeData } from "./news";
 import { normalizeUrl, parseRssItems } from "./rss";
 import type { NewsItem } from "./schema";
 
-beforeAll(runMigrations);
-afterEach(()=>{
+function clearPublications() {
   for (const t of ["vf_exposure","vf_publications","vf_bodies","vf_attempts","vf_members","vf_candidates"]) sql.run("DELETE FROM "+t);
-});
+}
+beforeAll(()=>{ runMigrations(); clearPublications(); });
+afterEach(clearPublications);
 const url="https://journal.example.org/verified-first";
 const source="Fixture Journal";
 const title="Fixture report on the history of community gardens";
@@ -36,6 +37,17 @@ function result(overrides:Partial<ArticleResult>={},page=html,landing=url):Artic
 const queued = ()=>buildCandidates(queueChannels(),[],new Map(),Date.now()).candidates;
 
 const feed = (at=Date.now()) => publicChannels(at,true).find(c=>c.channelId==="global")!.items;
+test("iKon links cannot enter verification, expose summaries or count as pending",()=>{
+  const link="https://ikon.mn/n/example";
+  stage("global",[{...item,source:"iKon.mn",url:link,canonicalUrl:link,claimedPublisherUrl:"https://ikon.mn",
+    summary:paragraphs[0],summaryKind:"rss-content",readerState:"verified-full",publicationId:"legacy"}],Date.now());
+  expect(feed()[0]).toMatchObject({readerState:"publisher-only",readable:false,url:link});
+  expect(feed()[0].summary).toBeUndefined();
+  expect(feed()[0].publicationId).toBeUndefined();
+  expect(queued()).toHaveLength(0);
+  expect(publicationStats()).toMatchObject({collected:1,publisherOnly:1,pending:0,publishable:0});
+});
+
 test("preview links require publisher alignment and cannot inherit a legacy full verdict",()=>{
   const now=Date.now();
   stage("global",[
@@ -238,6 +250,36 @@ function checkLayout(host:string, publisher:string, markup:string, overrides:Par
   const a = result({url:link,finalUrl:link,source:publisher,paragraphs:body,extraction,...overrides},page,link);
   return assess({url_key:normalizeUrl(link),title,source:publisher,claim:""},a);
 }
+
+test("KBC widgets cannot hide extra reporting or rescue short stories",()=>{
+  const check=(body:string)=>checkLayout("kbc.co.ke","KBC Digital",'<div class="e-ct-outer"><div class="entry-content rbct">'+body+'</div></div>');
+  const related='<div class="related-sec"><div class="entry-title"><a class="p-url" href="https://www.kbc.co.ke/other/">Other news</a></div></div>';
+  expect(publishedText(check(blocks+related))).toEqual(paragraphs);
+  expect(check(blocks+related.replace("Other news</a>","Other news</a>More text.")).reason).not.toBe("pass");
+  expect(check(blocks.replace(paragraphs[0],"Too short.")+related).reason).not.toBe("pass");
+});
+
+test("SAnews keeps the full attribution while requiring an independent sentence ending",()=>{
+  const wrap=(s:string)=>'<article class="node-detail node--view-mode-full"><div class="node-content"><div>'+s+'</div></div></article>';
+  const check=(s:string)=>checkLayout("sanews.gov.za","SAnews",wrap(s));
+  const credit=' –<strong> SAnews.gov.za</strong></p>';
+  expect(check(blocks.replace(/<\/p>$/,credit)).reason).toBe("pass");
+  expect(check(blocks.replace(/\.<\/p>$/,credit)).reason).not.toBe("pass");
+  expect(check("<p>"+paragraphs.join("<br><br>")+"</p>").reason).toBe("pass");
+  expect(checkLayout("sanews.gov.za","SAnews",wrap(blocks)+wrap(blocks)).reason).not.toBe("pass");
+});
+
+test("UChile requires matching leads, one title and complete text across a section break",()=>{
+  const lead="The group published its first report on the community gardening project.";
+  const markup='<div class="post-header"><h1 class="title">'+title+'</h1><span class="title">'+lead+'</span></div>'+
+    '<div class="container-xl d-sm-none"><p class="title">'+lead+'</p></div>'+
+    '<div class="post post-single"><div class="post-content"><p style="text-align: center;">∗∗</p>'+blocks+'</div></div>';
+  const check=(s:string)=>checkLayout("radio.uchile.cl","Diario y Radio Universidad Chile",s);
+  expect(publishedText(check(markup))).toEqual([lead,"∗∗ "+paragraphs[0],...paragraphs.slice(1)]);
+  expect(check(markup.replace(lead,"Another lead.")).reason).not.toBe("pass");
+  expect(check(markup.replace(title,"Different report")).reason).not.toBe("pass");
+  expect(check(markup.replace("∗∗","∗∗</p><div>Additional text omitted.</div><p>")).reason).not.toBe("pass");
+});
 
 test("Premium Times retains section headings and rejects clipped or unrecognized blocks",()=>{
   const check = (s:string) => checkLayout("premiumtimesng.com","Premium Times Nigeria",

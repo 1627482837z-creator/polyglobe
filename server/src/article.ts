@@ -412,7 +412,18 @@ export function extractDomContainer(
   if (region && "main" in region) {
     const blocks: string[] = [];
     let heading = "";
-    for (const el of region.main.querySelectorAll("p,h2,h3")) {
+    const selector = region.publisher === "Diario y Radio Universidad Chile" ? "p,h2,h3,h5" : "p,h2,h3";
+    for (const el of region.main.querySelectorAll(selector)) {
+      if (region.publisher === "Diario y Radio Universidad Chile" &&
+          el.matches('p[style="text-align: center;"]') && el.textContent?.trim() === "∗∗" && !el.children.length) {
+        heading += "∗∗ ";
+        continue;
+      }
+      if (region.publisher === "SAnews" && el.querySelector("br")) {
+        el.querySelectorAll("br").forEach(br=>br.replaceWith("\n"));
+        blocks.push(...(el.textContent ?? "").split(/\n\s*\n/));
+        continue;
+      }
       // Keep a section title with its first paragraph. The gate still compares
       // the reader with every character in the independent, ungrouped DOM.
       if (region.publisher === "Premium Times Nigeria" && el.matches("h3")) {

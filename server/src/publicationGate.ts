@@ -97,7 +97,10 @@ export function assess(c: Candidate, a: ArticleResult) {
     } catch { return { reason: "canonical-conflict" } as const; }
   }
   // A copied headline prefix alone must not match an unrelated page.
-  const heading = doc.querySelector("article h1,main h1")?.textContent?.trim() || doc.querySelector("h1")?.textContent?.trim();
+  const chile = actual === "radio.uchile.cl";
+  if (chile && doc.querySelectorAll(".post-header > h1.title").length !== 1) return { reason: "title-mismatch" } as const;
+  const heading = chile ? doc.querySelector(".post-header > h1.title")?.textContent?.trim() :
+    doc.querySelector("article h1,main h1")?.textContent?.trim() || doc.querySelector("h1")?.textContent?.trim();
   const title = heading || meta("og:title");
   const headline = (s:string) => {
     const value = s.normalize("NFKC").trim();
@@ -174,6 +177,14 @@ export function assess(c: Candidate, a: ArticleResult) {
   // Keep the attribution in the exact comparison and the displayed text.
   // It cannot contribute characters or punctuation to a short article.
   let prose = text;
+  if (region?.publisher === "SAnews") {
+    if (main.querySelector("p:last-child > strong:last-of-type")?.textContent?.trim() === "SAnews.gov.za")
+      prose = prose.replace(/\s*–\s*SAnews\.gov\.za$/u,"");
+    const credit = main.querySelector("p:first-child > em:last-child")?.textContent?.trim();
+    const surname = /^By [A-Z][a-z]+ ([A-Z][a-z]+)\s/.exec(prose)?.[1];
+    if (surname && credit?.startsWith(surname+" is Chief Director at the Government Communication and Information System: ") &&
+        prose.endsWith(credit)) prose = prose.slice(0,-credit.length).trimEnd();
+  }
   if (region?.publisher === "中国新闻网") prose = prose.replace(/[(（]完[）)]$/u,"").trimEnd();
   if (signed && region?.publisher === "中国新闻网")
     prose = prose.replace(/(?:\n|(?<=[。！？]))\(总台(?:央视)?记者 [\p{Script=Han}]{2,4}(?: [\p{Script=Han}]{2,4}){0,2}\)$/u,"");

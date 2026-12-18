@@ -39,7 +39,7 @@
  * 追加条数与旧行为一致。
  */
 import { decodeEntities } from "./decodeEntities";
-import { hostOf } from "./domainAliases";
+import { hostOf, isPublisherOnly } from "./domainAliases";
 import { fetchText, parseRssItems } from "./rss";
 import type { NewsItem } from "./schema";
 import { classifyPublishedTime, FUTURE_TOLERANCE_MS, type ClassifiedTime } from "./publishedTime";
@@ -83,8 +83,7 @@ export const MAX_SUPPLEMENT_PER_CHANNEL = 12;
  * 排序靠后靠健康记录 articleSuccessRate 监控衰减、沙特阿语优先
  * 英文源标注补充、伊朗/俄罗斯保留 Google 发现层兜底（架构默认）。
  * NHK robots 对 xml 路径 Disallow 不接；硬付费墙/正文 403 源不接不虚标。
- * 未接（下一批）：部分健康第二批 ua/ng/ke/ca/mx/ar/cl；
- * 严重不足 mn（先定语言）/za（待复测 SABC）；th/fr 遗留不扩大。
+ * 新接单源频道保留聚合候选，聚合故障时才扩充直供条数。
  */
 export type DirectRssSourceConfig = {
   id: string;
@@ -98,6 +97,18 @@ export type DirectRssSourceConfig = {
 };
 
 export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
+  mn: [
+    { id: "ikon-mn-rss", name: "iKon.mn", url: "https://ikon.mn/rss", language: "mn", priority: 1 },
+  ],
+  za: [
+    { id: "sanews-rss", name: "SAnews", url: "https://www.sanews.gov.za/rss.xml", language: "en", priority: 1 },
+  ],
+  ke: [
+    { id: "kbc-ke-rss", name: "KBC Digital", url: "https://www.kbc.co.ke/feed/", language: "en", priority: 1 },
+  ],
+  cl: [
+    { id: "uchile-rss", name: "Diario y Radio Universidad Chile", url: "https://radio.uchile.cl/feed/", language: "es", priority: 1 },
+  ],
   ua: [
     { id: "ukrinform-en-rss", name: "Ukrinform", url: "https://www.ukrinform.net/rss/block-lastnews", language: "en", priority: 1 },
   ],
@@ -547,7 +558,8 @@ async function fetchRssSource(
   excludeUrlContains: string[] = [],
 ): Promise<DirectItem[]> {
   const xml = await fetchText(feedUrl);
-  const items = parseRssItems(xml, { sourceId: urlSource, captureContent: true });
+  const linkOnly = isPublisherOnly(feedUrl);
+  const items = parseRssItems(xml, { sourceId: urlSource, captureContent: !linkOnly });
   const out: DirectItem[] = [];
   for (const it of items) {
     // 广告/信息图等非正文条目（ANSA /native/、Al-Masry infographics）
@@ -560,9 +572,9 @@ async function fetchRssSource(
       publishedAtPrecision: it.publishedAtPrecision ?? "unknown",
       publishedAtDowngradeReason: it.publishedAtDowngradeReason ?? null,
       publishedAtEvidenceSource: it.publishedAtEvidenceSource ?? urlSource,
-    }, urlSource, it.summary ? { summary: it.summary, summaryKind: it.summaryKind ?? "rss-description" } : undefined);
+    }, urlSource, !linkOnly && it.summary ? { summary: it.summary, summaryKind: it.summaryKind ?? "rss-description" } : undefined);
     if (d) {
-      if (it.encodedContent && hostOf(it.url) === hostOf(feedUrl)) d.encodedContent = it.encodedContent;
+      if (!linkOnly && it.encodedContent && hostOf(it.url) === hostOf(feedUrl)) d.encodedContent = it.encodedContent;
       out.push(d);
     }
     if (out.length >= limit) break;
