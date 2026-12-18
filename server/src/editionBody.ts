@@ -60,6 +60,15 @@ export function prepareEdition(host: string, main: Element): { lead?: string; si
   if (host === "yna.co.kr") return yonhap(main);
   let signedKorean = false;
   if (!editionLayouts.some(([domain]) => domain === host)) return {};
+  if (host === "hani.co.kr") {
+    for (const button of main.querySelectorAll('figure > div > button[title="이미지 크게 보기"]')) {
+      if (!button.closest('div[class^="ArticleDetailContent_imageContainer__"]') ||
+          !button.className.includes("ArticleDetailContent_zoomButton__") || text(button) ||
+          button.children.length!==1 || !button.firstElementChild?.matches('img[src^="/_next/static/media/zoom."]') ||
+          !button.previousElementSibling?.matches("picture")) return null;
+      button.remove();
+    }
+  }
   if (main.closest(".d-none") || main.querySelector("iframe,form,aside,nav,footer,[hidden],[aria-hidden=true],button")) return null;
   if (host === "tribune.com.pk") {
     if (!main.matches(".storypage > span.story-text") ||
@@ -130,6 +139,14 @@ export function prepareEdition(host: string, main: Element): { lead?: string; si
   }
   if (host === "en.tengrinews.kz") {
     if (!main.matches(".content_main_inner > .content_main_text")) return null;
+    for (const note of main.querySelectorAll("div.tn_info_material > span")) {
+      if (note.children.length !== 1 || note.firstElementChild?.tagName!=="STRONG" ||
+          text(note.firstElementChild)!=="Справка:" || note.querySelector("[hidden],[aria-hidden=true],[style]") ||
+          note.attributes.length) return null;
+      const p=main.ownerDocument.createElement("p");
+      p.textContent=text(note);
+      note.replaceWith(p);
+    }
     for (const box of [...main.children]) {
       if (box.matches("div#comm.content_main_text_tags") && !box.querySelector("p")) {
         for (const tag of box.querySelectorAll('a[href^="/tag/"]')) tag.remove();

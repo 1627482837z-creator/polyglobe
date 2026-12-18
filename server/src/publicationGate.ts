@@ -117,21 +117,7 @@ export function assess(c: Candidate, a: ArticleResult) {
       doc.querySelector('[itemprop="isAccessibleForFree"][content="false" i], [data-paywall="true"],.paywall,#paywall,[rel="next"]')) {
     return { reason: "restricted-or-paginated" } as const;
   }
-  // CCTV embeds the article as one static HTML literal. Do not evaluate JS
-  // or accept concatenations, escaped expressions or multiple assignments.
-  let embedded: typeof doc.body | undefined;
-  if (actual === "news.cctv.com" && c.source === "央视网") {
-    const scripts = [...doc.querySelectorAll("script")].filter(s => /\bcontentdate\s*=/.test(s.textContent ?? ""));
-    if (scripts.length) {
-      const raw = scripts.length === 1 && /^\s*var\s+contentdate\s*=\s*'([^'\\]+)';?\s*$/.exec(scripts[0].textContent ?? "");
-      if (!raw || /<script|\[!--|data-paywall|isAccessibleForFree/i.test(raw[1])) return {reason:"ambiguous-body"} as const;
-      embedded = parseHTML("<html><body>"+raw[1]+"</body></html>").document.body;
-      if (embedded.querySelector(".paywall,#paywall,[rel=next],iframe,form,style,template")) return {reason:"restricted-or-paginated"} as const;
-      for (const p of embedded.querySelectorAll("p")) {
-        if (p.textContent?.trim() === "资料图" && p.previousElementSibling?.querySelector("img")) p.remove();
-      }
-    }
-  }
+  const embedded = actual === "news.cctv.com" ? publisherBody(doc,actual) : undefined;
   doc.querySelectorAll("script,style,template,noscript").forEach(el => el.remove());
   // Some wire pages omit the body tag. Inspect their full document as well.
   if (paywall.test((actual === "xinhuanet.com" ? doc.documentElement : doc.body)?.textContent ?? "")) return {reason:"paywall"} as const;
@@ -148,7 +134,7 @@ export function assess(c: Candidate, a: ArticleResult) {
     /^【责任编辑[:：]\p{Script=Han}{2,6}】$/u.test(wireEditor.querySelector("span.editor")?.textContent?.trim() ?? "") &&
     !wire.closest("[hidden],[aria-hidden=true],[style]") &&
     [...wire.children].every(el=>el.matches("p") && !el.children.length && !el.attributes.length);
-  const region = publisherBody(doc, actual);
+  const region = embedded ?? publisherBody(doc, actual);
   if (region && "reason" in region) return region;
   if (region && region.publisher !== c.source) return {reason:"publisher-conflict"} as const;
   if (region && region.strategy !== a.extraction.strategy) return {reason:"missing-evidence"} as const;
@@ -158,7 +144,7 @@ export function assess(c: Candidate, a: ArticleResult) {
   const selector = scoped?.[1] ?? '[itemprop="articleBody"],article,main,.article-body,#content_area,#content';
   const containers = doc.querySelectorAll(selector);
   if (scoped && containers.length !== 1) return {reason:"ambiguous-body"} as const;
-  const main = region?.main ?? embedded ?? containers[0];
+  const main = region?.main ?? containers[0];
   if (!main) return { reason: "no-article-container" } as const;
   if (scoped?.[2]) main.querySelectorAll(scoped[2]).forEach(el=>el.remove());
   const visible = main.textContent ?? "";
@@ -191,7 +177,8 @@ export function assess(c: Candidate, a: ArticleResult) {
   if (region?.publisher === "中国新闻网") prose = prose.replace(/[(（]完[）)]$/u,"").trimEnd();
   if (signed && region?.publisher === "中国新闻网")
     prose = prose.replace(/\n\(总台央视记者 [\p{Script=Han}]{2,4}(?: [\p{Script=Han}]{2,4}){0,2}\)$/u,"");
-  if (embedded) prose = prose.replace(/（总台记者 [\p{Script=Han} ]{2,18}）$/u,"");
+  if (embedded) prose = prose.replace(/（总台记者 [\p{Script=Han} ]{2,18}）$/u,"")
+    .replace(/\n监制丨[\p{Script=Han}]{2,5}\n制片人丨[\p{Script=Han}]{2,5}\n编辑丨[\p{Script=Han}]{2,5}\n记者丨[\p{Script=Han} ]{2,18}$/u,"");
   if (scoped?.[0] === "新华网") {
     const credit = /^据([\p{Script=Han}]{2,16})消息/u.exec(text)?.[1];
     if (credit && text.endsWith("（"+credit+"）")) prose = text.slice(0,-credit.length-2);

@@ -165,6 +165,9 @@ test("Hankyoreh excludes only linked author credits and evidenced image captions
   const photo = '<div class="ArticleDetailContent_imageContainer__test"><figure><img><figcaption>Caption</figcaption></figure></div>';
   expect(publishedText(check(photo+blocks+'<div class="BaseAd_adWrapper__test">광고</div>'+author))).toEqual(paragraphs);
   expect(check(photo.replace("<img>","")+blocks).reason).toBe("ambiguous-body");
+  const zoom='<div><picture><img></picture><button title="이미지 크게 보기" class="ArticleDetailContent_zoomButton__1"><img src="/_next/static/media/zoom.icon.svg"></button></div>';
+  expect(check(photo.replace("<img>",zoom)+blocks).reason).toBe("pass");
+  expect(check(photo.replace("<img>",zoom.replace("</button>","More text</button>"))+blocks).reason).not.toBe("pass");
   expect(check(blocks+'<div class="BaseAd_adWrapper__test">Real content.</div>').reason).toBe("missing-paragraph");
   expect(check(blocks.replace(paragraphs[0],"한국어 기사 冬.")).reason).toBe("incomplete");
 });
@@ -290,14 +293,51 @@ test("whole-body proof detects omitted repeated and non-paragraph tails at any l
   expect(assess(input,result({},html.replace("<p>","<p>Short.</p><p>"))).reason).not.toBe("pass");
 });
 
+test("franceinfo keeps the lead and quote attribution without including page recommendations",()=>{
+  const link="https://www.franceinfo.fr/report.html";
+  const lead="Residents can now visit the newly opened community gardens every weekend.";
+  const intro='<p class="c-chapo">'+lead+'</p>';
+  const video='<div class="pic-embed-container"><iframe src="https://www.youtube.com/embed/abc"></iframe></div>';
+  const quote='<blockquote class="ftvi_content_quote"><p>We made the garden together.</p><div><cite class="ftvi_citation_author">Jane Smith</cite><p>At the opening ceremony.</p></div></blockquote>';
+  const check=(content:string,header=intro)=>{
+    const page='<html><head><meta property="og:site_name" content="franceinfo"></head><body><article id="js--content"><h1>'+title+'</h1>'+header+'<div class="c-body">'+content+'</div><p>Recommended news</p></article></body></html>';
+    const {paragraphs:ps,...extraction}=extractDomContainer(page,link,title);
+    return assess({source:"franceinfo",title,url_key:normalizeUrl(link),claim:"https://www.franceinfo.fr"},
+      result({source:"franceinfo",url:link,finalUrl:link,paragraphs:ps,extraction},page,link));
+  };
+  expect(publishedText(check(video+quote+blocks))).toEqual([lead,"We made the garden together.","Jane Smith","At the opening ceremony.",...paragraphs]);
+  expect(check(video.replace("youtube.com","example.com")+blocks).reason).not.toBe("pass");
+  expect(check(blocks,intro+intro).reason).not.toBe("pass");
+  expect(check(blocks+"<div>Unrecognized ending.</div>").reason).not.toBe("pass");
+});
+
+test("Tengrinews preserves the complete inline background note",()=>{
+  const note='<div class="tn_info_material"><span><strong>Справка:</strong> Background on the project.</span></div>';
+  const page='<div class="content_main"><div class="content_main_desc"><p>How the garden was created.</p></div><div class="content_main_inner"><div class="content_main_text">'+note+blocks+'</div></div></div>';
+  const extract=(html:string)=>extractDomContainer(html,"https://en.tengrinews.kz/news/test",title);
+  expect(extract(page).paragraphs).toEqual(["Справка: Background on the project.",...paragraphs]);
+  expect(extract(page.replace("<span>","<span hidden>")).strategy).not.toBe("dom-publisher:en.tengrinews.kz");
+});
+
 test("CCTV literal must stand alone and agree with the complete article",()=>{
   const link="https://news.cctv.com/2026/test.shtml";
   const c={source:"央视网",title,url_key:link,claim:""};
   const markup=paragraphs.map(p=>"<p>"+p+"</p>").join("");
-  const check=(body:string)=>assess(c,result({url:link,finalUrl:link},
-    "<html><body><h1>"+title+"</h1><script>"+body+"</script></body></html>",link)).reason;
+  const check=(body:string)=>{
+    const page="<html><body><h1>"+title+"</h1><script>"+body+"</script></body></html>";
+    const {paragraphs:extracted,...extraction}=extractDomContainer(page,link,title);
+    if (body === assignment) expect(extracted).toEqual(paragraphs);
+    // Use a fixed reader for the missing-paragraph control.
+    return assess(c,result({url:link,finalUrl:link,extraction},page,link)).reason;
+  };
   const assignment="var contentdate = '"+markup+"'";
   expect(check(assignment)).toBe("pass");
+  const marker='<p>[!--begin:htmlVideoCode--]0123456789abcdef0123456789abcdef,0,1,16:9,newPlayer[!--end:htmlVideoCode--]</p>';
+  const photo='<p><img alt="现场（资料图）"></p><p class="photo_alt_20190808">现场（资料图）</p>';
+  expect(check(assignment.replace(markup,marker+photo+markup))).toBe("pass");
+  expect(check(assignment.replace(markup,marker.replace("newPlayer","other")+markup))).not.toBe("pass");
+  expect(check(assignment.replace(markup,photo.replace("现场","其他")+markup))).not.toBe("pass");
+  expect(check(assignment.replace(markup,'<p hidden>Hidden sentence.</p>'+markup))).not.toBe("pass");
   expect(check(assignment+" + anotherPart")).not.toBe("pass");
   expect(check(assignment+";"+assignment)).not.toBe("pass");
   expect(check(assignment.replace("</p>","</p><p>漏段</p>"))).not.toBe("pass");

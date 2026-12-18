@@ -1,4 +1,5 @@
 import { editionLayouts, prepareEdition } from "./editionBody";
+import { parseHTML } from "linkedom";
 
 // Both the extractor and the publication gate locate the region on fresh DOMs.
 // Only the extractor splits paragraphs. The gate compares ALL remaining text.
@@ -6,6 +7,7 @@ const layouts = new Map([
   ...editionLayouts,
   ["chinanews.com.cn", ["中国新闻网", ".left_zw"]],
   ["aa.com.tr", ["Anadolu Ajansı", ".embed-responsive.prose"]],
+  ["franceinfo.fr", ["franceinfo", "article#js--content .c-body"]],
   ["astanatimes.com", ["The Astana Times", "div.post"]],
 ]);
 const text = (node: Element) => (node.textContent ?? "").trim().replace(/\s+/gu, " ");
@@ -13,7 +15,37 @@ const text = (node: Element) => (node.textContent ?? "").trim().replace(/\s+/gu,
 type Region = { main: Element; publisher: string; strategy: string; lead?: string; signedKorean?: boolean }
   | { reason: "ambiguous-body" | "hidden-body" };
 
+// Parse one static literal only. Never run site JavaScript. Both the reader
+// and the verifier parse fresh documents and compare the entire retained text.
+function cctvBody(doc: Document): Region | undefined {
+  const scripts = [...doc.querySelectorAll("script")].filter(s=>/\bcontentdate\s*=/.test(s.textContent ?? ""));
+  if (!scripts.length) return;
+  const invalid = {reason:"ambiguous-body"} as const;
+  const raw = scripts.length === 1 && /^\s*var\s+contentdate\s*=\s*'([^'\\]+)';?\s*$/.exec(scripts[0].textContent ?? "");
+  if (!raw || /<script|data-paywall|isAccessibleForFree|<\/?(?:body|html|head)\b/i.test(raw[1])) return invalid;
+  const main = parseHTML("<html><body>"+raw[1]+"</body></html>").document.body;
+  for (const el of main.querySelectorAll("*")) {
+    if (!el.matches("p,strong,img,em,br") || el.matches(".paywall,#paywall,[hidden],[aria-hidden=true],[rel=next]") ||
+        /display\s*:\s*none|visibility\s*:\s*hidden/i.test(el.getAttribute("style") ?? "")) return invalid;
+  }
+  for (const p of main.querySelectorAll("p")) {
+    const label = text(p);
+    if (!p.children.length && /^\[!--begin:htmlVideoCode--\][a-f0-9]{32},0,1,16:9,newPlayer\[!--end:htmlVideoCode--\]$/.test(label)) {
+      p.remove();
+      continue;
+    }
+    const photo = p.previousElementSibling;
+    const image = photo?.querySelector("img");
+    if (image && photo && !text(photo) && (label === "资料图" ||
+        (p.matches("p.photo_alt_20190808") && /^△?[\p{Script=Han}·]{2,30}（资料图）$/u.test(label) &&
+         (label === image.getAttribute("alt") || (label.startsWith("△") && image.getAttribute("alt")===""))))) p.remove();
+  }
+  if ((main.textContent ?? "").includes("[!--")) return invalid;
+  return {main,publisher:"央视网",strategy:"dom-publisher:news.cctv.com"};
+}
+
 export function publisherBody(doc: Document, host: string): Region | undefined {
+  if (host === "news.cctv.com") return cctvBody(doc);
   const layout = host === "yna.co.kr" && doc.querySelector(".story-news")
     ? ["Yonhap", ".story-news"] : layouts.get(host);
   if (!layout) return;
@@ -23,6 +55,25 @@ export function publisherBody(doc: Document, host: string): Region | undefined {
   const regions = [...doc.querySelectorAll(selector)];
   const main = regions[0];
   if (!main) return invalid;
+  let lead: string | undefined;
+  if (host === "franceinfo.fr") {
+    const intros = doc.querySelectorAll("article#js--content p.c-chapo");
+    if (doc.querySelectorAll("article#js--content").length !== 1 ||
+        intros.length !== 1 || main.contains(intros[0]) || !text(intros[0]) ||
+        intros[0].closest("[hidden],[style],[aria-hidden=true]") || intros[0].querySelector("[hidden],[style],[aria-hidden=true]")) return invalid;
+    lead = text(intros[0]);
+    for (const box of main.querySelectorAll("div.pic-embed-container")) {
+      if (box.children.length !== 1 || text(box) || box.querySelector("iframe[srcdoc]") ||
+          !box.firstElementChild?.matches('iframe[src^="https://www.youtube.com/embed/"]')) return invalid;
+      box.remove();
+    }
+    for (const cite of main.querySelectorAll("blockquote.ftvi_content_quote > div > cite.ftvi_citation_author")) {
+      if (cite.children.length || !text(cite) || cite.attributes.length !== 1) return invalid;
+      const author=doc.createElement("p");
+      author.textContent=text(cite);
+      cite.replaceWith(author);
+    }
+  }
   for (let el: Element | null = main; el; el = el.parentElement) {
     if (el.matches("[hidden],[aria-hidden=true],nav,aside,footer,form,button") ||
         /display\s*:\s*none|visibility\s*:\s*hidden/i.test(el.getAttribute("style") ?? "")) {
@@ -66,5 +117,5 @@ export function publisherBody(doc: Document, host: string): Region | undefined {
   }
   const linked = [...main.querySelectorAll("a")].reduce((sum, el) => sum + text(el).length, 0);
   if (linked > text(main).length * .25) return invalid;
-  return { main, publisher, strategy: "dom-publisher:" + host, ...edition } as const;
+  return { main, publisher, strategy: "dom-publisher:" + host, lead, ...edition } as const;
 }
