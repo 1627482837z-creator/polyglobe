@@ -1497,7 +1497,8 @@ async function finalizeOutcome(
     fetchOrigin: outcome.origin,
     ...(resolved.truncated ? { truncated: true } : {}),
   };
-  if (outcome.origin === "queue" && outcome.fetchAttempts.length === 1) {
+  // 阅读级标准：点开实时抓取（user）与队列抓取同等保留页面证据供发布门验证。
+  if (outcome.fetchAttempts.length === 1) {
     verificationPages.set(result, { html: resolved.html, landing: resolved.finalUrl });
   }
   // publishedAt 优先用页面提取的，缺失时不编造

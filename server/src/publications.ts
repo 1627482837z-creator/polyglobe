@@ -59,7 +59,7 @@ function valid(r: Publication) {
   if (r.fingerprint !== fingerprint(r) || r.id !== seal(r.fingerprint,r.checked,r.expires,r.proof)) return false;
   try {
     const p = JSON.parse(r.proof);
-    return currentEditionProof(r.source,p.publisher,p.editionProof) &&
+    return (!p.editionProof || currentEditionProof(r.source,p.publisher,p.editionProof)) &&
       p.full === true && /^[a-f0-9]{64}$/.test(p.completeTextHash) &&
       p.landing && p.title && p.publisher && p.strategy && p.score >= .82 &&
       ((p.paragraphs >= 3 && p.chars >= 220) ||
@@ -67,7 +67,7 @@ function valid(r: Publication) {
          p.shortDispatch === "xinhua-editor-v1" && p.paragraphs >= 2 && p.chars >= 150) ||
         (r.source === "中国新闻网" && p.strategy === "dom-publisher:chinanews.com.cn" &&
          p.shortDispatch === "chinanews-editor-v1" && p.paragraphs >= 2 && p.chars >= 95)) &&
-      p.pollution === 0 && p.hash?.length === 64 &&
+      typeof p.pollution === "number" && p.pollution <= .10 && p.hash?.length === 64 &&
       r.expires <= r.checked + DAY;
   } catch { return false; }
 }
@@ -145,6 +145,38 @@ export async function verifyCandidate(c: QueueCandidate, read = fetchArticle) {
     fetchAttempts:a?.fetchAttempts,fetchOrigin:a?.fetchOrigin,
   });
   return a!;
+}
+
+// 阅读级标准：用户点开实时抓到的正文也可验证。只在 assess 通过时晋升为
+// 已验证并落库；不通过不写失败判定，留给后台队列按原节奏处理，不污染重试口径。
+export function recordUserVerification(urls: string[], title: string, source: string, a: ArticleResult): boolean {
+  try {
+    const now = Date.now();
+    const keys = [...new Set(urls.filter(Boolean).map(u => normalizeUrl(u)))];
+    if (!keys.length) return false;
+    const row = sql.query("SELECT c.*" + members + `WHERE c.url_key IN (${keys.map(() => "?").join(",")})
+      AND c.title=? AND c.source=? AND m.seen>? AND (c.reason IS NULL OR c.reason!='unresolved')
+      ORDER BY m.rowid LIMIT 1`).get(...keys, title, source, now - DAY) as Row | null;
+    if (!row || isPublisherOnly(row.url_key) || eligible(now, row.fingerprint).length) return false;
+    const result = assess(row, a);
+    if (result.reason !== "pass") return false;
+    const fp = row.fingerprint;
+    const checked = now, expires = now + DAY;
+    return sql.transaction(() => {
+      const accepted = sql.run(`UPDATE vf_candidates SET reason='pass',retry_at=0
+        WHERE fingerprint=? AND EXISTS(SELECT 1 FROM vf_members WHERE fingerprint=? AND seen>?)`,
+        [fp, fp, now - DAY]);
+      if (!accepted.changes) return false;
+      sql.run("INSERT INTO vf_attempts(fingerprint,checked,policy,reason) VALUES(?,?,?,?)", [fp, checked, POLICY, "pass"]);
+      sql.run("DELETE FROM vf_publications WHERE fingerprint=?", [fp]);
+      const body = JSON.stringify(result.article);
+      const proof = JSON.stringify({ ...result.proof, hash: digest(body) });
+      const id = seal(fp, checked, expires, proof);
+      sql.run("INSERT INTO vf_bodies VALUES(?,?)", [id, body]);
+      sql.run("INSERT INTO vf_publications VALUES(?,?,?,?,?,?,?)", [fp, id, checked, expires, POLICY, proof, 0]);
+      return true;
+    })();
+  } catch { return false; }
 }
 
 export function auditBodies(now=Date.now()) {

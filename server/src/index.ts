@@ -1,4 +1,4 @@
-import { auditBodies, readPublished, exposure, publicationStats, restorePool, prunePublications, queueChannels, markPublishedRead } from "./publications";
+import { auditBodies, readPublished, exposure, publicationStats, restorePool, prunePublications, queueChannels, markPublishedRead, recordUserVerification } from "./publications";
 import { SUPPORTED_LANGS, UnsupportedLanguageError, translateArticle, translateTitles } from "./translate";
 import { getSourceHealth } from "./directSources";
 import { fetchArticle, ArticleError } from "./article";
@@ -330,6 +330,11 @@ const server = Bun.serve({
           const article = await fetchArticle(rawUrl,
             {title:item.title, source:item.source},
             {force:url.searchParams.get("force")==="1", origin:"user"});
+          // 阅读级标准：点开抓到的正文过发布门则晋升已验证（下次列表/打开
+          // 即已验证状态）；本次响应仍带 unverified 标记，不冒充。
+          recordUserVerification(
+            [item.url, item.originalUrl ?? "", item.canonicalUrl ?? "", article.finalUrl],
+            item.title, item.source, article);
           return json({...article, unverified:true});
         } catch (err) {
           if (err instanceof ArticleError) {

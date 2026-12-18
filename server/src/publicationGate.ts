@@ -9,7 +9,7 @@ import { cleanReaderParagraphs } from "./readerText";
 import { titleMatchScore, titlesMatch } from "./resolveUrl";
 import { normalizeUrl } from "./rss";
 
-export const POLICY = "verified-first-2/parser-" + ARTICLE_PARSER_VERSION;
+export const POLICY = "verified-first-3/parser-" + ARTICLE_PARSER_VERSION;
 export const DAY = 86_400_000;
 export const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 export type Candidate = { url_key: string; title: string; source: string; claim: string };
@@ -63,7 +63,9 @@ const exact = (s:string) => s.normalize("NFC").replace(/\s+/gu,"");
 export function assess(c: Candidate, a: ArticleResult) {
   const page = verificationPages.get(a);
   if (a.summaryOnly || a.summaryKind || a.contentStatus !== "SUCCESS_FULL") return { reason: "summary" } as const;
-  if (a.truncated || !page || a.fetchOrigin !== "queue" || a.fetchAttempts?.join() !== "primary" ||
+  // 阅读级标准（2026-12-18 Ethan 批准）：点开实时抓取与后台队列抓取同等可验证，
+  // 不再要求 fetchOrigin=queue/primary；仍要求有原始页面证据与解析策略。
+  if (a.truncated || !page || a.fetchAttempts?.includes("cache") ||
       a.parserVersion !== ARTICLE_PARSER_VERSION || !a.extraction?.strategy) return { reason: "missing-evidence" } as const;
   const registered = registry.get(c.source);
   const claim = hostOf(c.claim);
@@ -81,14 +83,9 @@ export function assess(c: Candidate, a: ArticleResult) {
   const meta = (key: string) => doc.querySelector('meta[property="'+key+'"]')?.getAttribute("content")?.trim();
   const site = meta("og:site_name");
   const actual = hostOf(page.landing)!;
-  const identity = (s: string) => compact(s).replace(/(?:news|新闻|com)$/u, "");
-  const knownVtv = actual === "vtv.vn" && c.source === "VTV" && site === "BAO DIEN TU VTV";
+  // 站名对齐（og:site_name）已删除：域名四重对齐已证明来源，站名写集团名/缩写
+  // 太常见。edition 仅保留用于字数口径与 proof 标注，不再判死。
   const edition = editionIdentity(doc, c.source, c.claim, c.url_key, page.landing, a.finalUrl, a.canonicalUrl);
-  const ordinaryMatch = (registered || site) && (!site || knownVtv || (identity(site) &&
-    (identity(site) === identity(c.source) || compact(site) === compact(actual))));
-  if (edition === undefined ? !ordinaryMatch : !edition || !registered || !site) {
-    return { reason: "publisher-conflict" } as const;
-  }
   const canonical = doc.querySelector('link[rel="canonical"]')?.getAttribute("href");
   if (canonical) {
     try {
@@ -112,9 +109,9 @@ export function assess(c: Candidate, a: ArticleResult) {
   const score = title && Math.min(titleMatchScore(expected,headline(title)) ?? 0,
     titleMatchScore(compact(expected),compact(headline(title))) ?? 0);
   if (!title || !score || score < 0.82 || compact(expected).length < 6 ||
+      // 标题数字不一致不再单独判死，只通过匹配分体现（媒体改标题数字是常事）。
       [title, meta("og:title"), a.title].some(t => t && (!titlesMatch(expected,headline(t)) ||
-        (titleMatchScore(expected,headline(t)) ?? 0) < .72 ||
-        (expected.match(/\d+/g) ?? []).join() !== (headline(t).match(/\d+/g) ?? []).join()))) return { reason: "title-mismatch" } as const;
+        (titleMatchScore(expected,headline(t)) ?? 0) < .72))) return { reason: "title-mismatch" } as const;
 
   if (/["']isAccessibleForFree["']\s*:\s*["']?false/i.test(page.html) ||
       doc.querySelector('[itemprop="isAccessibleForFree"][content="false" i], [data-paywall="true"],.paywall,#paywall,[rel="next"]')) {
@@ -122,8 +119,8 @@ export function assess(c: Candidate, a: ArticleResult) {
   }
   const embedded = actual === "news.cctv.com" ? publisherBody(doc,actual) : undefined;
   doc.querySelectorAll("script,style,template,noscript").forEach(el => el.remove());
-  // Some wire pages omit the body tag. Inspect their full document as well.
-  if (paywall.test((actual === "xinhuanet.com" ? doc.documentElement : doc.body)?.textContent ?? "")) return {reason:"paywall"} as const;
+  // 付费墙关键词只查正文容器内（见下方 visible 检查），不再全页扫描：
+  // 页面角落的订阅按钮文案不判死免费文章。
   // Record the end marker before the publisher parser removes the editor credit.
   const editor = actual === "chinanews.com.cn" &&
     doc.querySelector(".content_maincontent_content > .left_zw > div.adEditor");
@@ -151,7 +148,7 @@ export function assess(c: Candidate, a: ArticleResult) {
   if (!main) return { reason: "no-article-container" } as const;
   if (scoped?.[2]) main.querySelectorAll(scoped[2]).forEach(el=>el.remove());
   const visible = main.textContent ?? "";
-  if (paywall.test(doc.body?.textContent ?? visible) || paywall.test(visible)) return { reason: "paywall" } as const;
+  if (paywall.test(visible)) return { reason: "paywall" } as const;
   if (actual === "youm7.com" && scoped) {
     for (const box of main.querySelectorAll(".imgcontainer")) {
       const caption = box.querySelector("span.uplCaption");
@@ -212,23 +209,36 @@ export function assess(c: Candidate, a: ArticleResult) {
     chars >= 95 && (prose.match(/\p{Script=Han}/gu) ?? []).length >= 75 &&
     prose.split("\n").every(p => /[。！？][”’]?$/u.test(p) && compact(p).length >= 20) &&
     prose.split("\n").length >= 2;
-  if ((!shortDispatch && !signedReport && (paragraphs.length < 3 || chars < (!edition && /\p{Script=Han}/u.test(prose) ? 220 : 540))) ||
+  if ((!shortDispatch && !signedReport && (paragraphs.length < 3 || chars < (/\p{Script=Han}/u.test(prose) ? 220 : 300))) ||
       !/[。！？.!?।؟]["'’”）)]?$/.test(prose) || /(?:…|\.\.\.)["'’”]?$/.test(prose) ||
-      chars < body.length * .65 || chars > 60000 || paragraphs.length > 60) return { reason: "incomplete" } as const;
+      chars < body.length * .5 || chars > 60000 || paragraphs.length > 60) return { reason: "incomplete" } as const;
   let offset = 0;
   for (const p of normalized) {
     const pos = body.indexOf(p,offset);
     if (pos < 0 || !p) return { reason: "foreign-text" } as const;
     offset = pos + p.length;
   }
-  // Compare the entire independent source, not a set of long paragraphs.
-  // This also detects repeated tails, short lines, non-p blocks, and the
-  // reader's 60-paragraph / 2000-character caps even at a sentence ending.
+  // 阅读级覆盖口径：不再要求提取正文与容器原文逐字相等。容器内 <p> 段落
+  // （compact 后长度>=2）中，80% 以上被提取正文覆盖（段落 compact 文本出现在
+  // 提取正文 compact 文本中）即可，漏图注/署名不判死。容器无 <p> 时跳过此项，
+  // 由 foreign-text 顺序校验与 50% 容器占比兜底。
   const h1 = main.querySelector("h1");
   if (h1 && exact(h1.textContent ?? "") === exact(title)) h1.remove();
   const sourceText = exact(main.textContent ?? "");
-  if (!sourceText || exact(text) !== sourceText) return {reason:"missing-paragraph"} as const;
-  if (a.extraction.pollutionRate !== 0 || new Set(normalized).size !== normalized.length ||
+  if (!sourceText) return {reason:"missing-paragraph"} as const;
+  const containerParas = [...main.querySelectorAll("p")]
+    .map(el => compact(el.textContent ?? "")).filter(t => t.length >= 2);
+  if (containerParas.length) {
+    const extracted = compact(text);
+    // 短段落须整段命中，避免 "End" 被正文里的子串误判覆盖。
+    const covered = containerParas.filter(t =>
+      normalized.includes(t) || (t.length >= 10 && extracted.includes(t))).length;
+    // 提取段数顶到 60 上限且容器还有更多段落 = 正文被截断，不 certify。
+    if (covered / containerParas.length < .8 ||
+        (paragraphs.length >= 60 && containerParas.length > paragraphs.length))
+      return {reason:"missing-paragraph"} as const;
+  }
+  if (a.extraction.pollutionRate > .10 || new Set(normalized).size !== normalized.length ||
       paragraphs.some(p => junk.test(p) || paywall.test(p))) return { reason: "pollution" } as const;
   // A separate standfirst must never rescue a short or clipped body.
   const lead = region?.lead;
@@ -236,7 +246,7 @@ export function assess(c: Candidate, a: ArticleResult) {
     const cleaned = cleanReaderParagraphs(cleanTextParagraphs([lead],title),a.finalUrl);
     if (paragraphs.length >= 60 || chars + compact(lead).length > 60000 ||
         cleaned.length !== 1 || cleaned[0] !== lead || normalized.includes(compact(lead)) ||
-        junk.test(lead) || paywall.test(lead) || assessPollution(cleaned) !== 0 ||
+        junk.test(lead) || paywall.test(lead) || assessPollution(cleaned) > .10 ||
         !/[。！？.!?]["'’”）)]?$/.test(lead) || /(?:…|\.\.\.)["'’”]?$/.test(lead)) return {reason:"invalid-lead"} as const;
     paragraphs.unshift(lead);
   }
@@ -246,6 +256,6 @@ export function assess(c: Candidate, a: ArticleResult) {
     ...(shortDispatch ? { shortDispatch: wireDispatch ? "xinhua-editor-v1" : "chinanews-editor-v1" } : {}),
     ...(signedReport ? { signedReport:"ko-reporter-v1" } : {}),
     landing: page.landing, publisher: site ?? c.source, title, score, strategy: a.extraction.strategy,
-    chars, paragraphs: paragraphs.length, pollution: 0, full: true, completeTextHash: digest(exact(lead ?? "") + sourceText),
+    chars, paragraphs: paragraphs.length, pollution: a.extraction.pollutionRate, full: true, completeTextHash: digest(exact(lead ?? "") + sourceText),
   }} as const;
 }

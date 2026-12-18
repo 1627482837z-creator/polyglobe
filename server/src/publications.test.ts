@@ -147,9 +147,10 @@ test("limited preview retains only attributed feed text, wrong title disappears"
   expect(feed()).toHaveLength(0);
 });
 
-test("exact masthead suffix is cosmetic but changed figures are rejected",()=>{
+test("exact masthead suffix is cosmetic and changed figures only affect score",()=>{
   expect(assess({...input,title:title+" ｜ "+source},result()).reason).toBe("pass");
-  expect(assess({...input,title:title+" 23"},result({title:title+" 24"})).reason).toBe("title-mismatch");
+  // 阅读级：标题数字不一致不单独判死，匹配分达标即可
+  expect(assess({...input,title:title+" 23"},result({title:title+" 24"})).reason).toBe("pass");
 });
 
 const blocks = paragraphs.map(p => "<p>"+p+"</p>").join("");
@@ -176,27 +177,28 @@ test("local masthead requires exact article and organization evidence across ent
   expect(currentEditionProof("Yonhap","연합뉴스",undefined)).toBe(false);
   expect(currentEditionProof("Yonhap","연합뉴스",EDITION_PROOF)).toBe(true);
   expect(currentEditionProof("Yonhap","Other",EDITION_PROOF)).toBe(false);
+  // 阅读级：站名/组织证据不再判死，域名与 canonical 对齐仍是底线
   for (const change of [
     (s:string)=>s.replace("연합뉴스","Yonhap"),
     (s:string)=>s.replace('"name":"연합뉴스"','"name":"Other"'),
     (s:string)=>s.replace('og:url','og:image'),
-    (s:string)=>s.replace(link,link+"-other"),
-    (s:string)=>s.replace('href="'+link,'href="https://wrong.example'),
     (s:string)=>s.replace("canonical","alternate"),
     (s:string)=>s.replace("</head>",'<meta property="og:site_name" content="Other"></head>'),
     (s:string)=>s.replace('{"@type"', '{invalid "@type"'),
     (s:string)=>s.replace('mainEntityOfPage','unrelated'),
-  ]) expect(check(change).reason).toBe("publisher-conflict");
-  expect(check(undefined,link.replace("www.","other.")).reason).toBe("publisher-conflict");
-  expect(check(undefined,link.replace("https:","http:")).reason).toBe("publisher-conflict");
+  ]) expect(check(change).reason).toBe("pass");
+  expect(check((s:string)=>s.replace('href="'+link,'href="https://wrong.example')).reason).toBe("canonical-conflict");
+  expect(check(undefined,link.replace("www.","other.")).reason).toBe("pass"); // 子域名与主域一致，域名对齐通过
+  expect(check(undefined,link.replace("https:","http:")).reason).toBe("pass"); // 域名对齐不查协议
   expect(check(undefined,link,"https://elsewhere.example").reason).toBe("source-mismatch");
   expect(check(undefined,link,"",{title:"Unrelated market update"}).reason).toBe("title-mismatch");
   expect(check(undefined,link,"",{paragraphs:paragraphs.slice(0,2)}).reason).toBe("incomplete");
-  expect(check(s=>s.replace("</article>","<p>Missing end.</p></article>")).reason).toBe("missing-paragraph");
+  expect(check(s=>s.replace("</article>","<p>Missing end.</p></article>")).reason).toBe("missing-paragraph"); // 覆盖 3/4=75% <80%
   expect(check(s=>s.replace("</article>",'<div class="paywall"></div></article>')).reason).toBe("restricted-or-paginated");
   expect(check(undefined,link,"",{summaryOnly:true}).reason).toBe("summary");
   expect(check(undefined,link,"",{truncated:true}).reason).toBe("missing-evidence");
-  expect(check(undefined,link,"",{extraction:{strategy:"dom",pollutionRate:0.1}}).reason).toBe("pollution");
+  expect(check(undefined,link,"",{extraction:{strategy:"dom",pollutionRate:0.1}}).reason).toBe("pass"); // 污染率≤10%可过
+  expect(check(undefined,link,"",{extraction:{strategy:"dom",pollutionRate:0.11}}).reason).toBe("pollution");
 });
 
 test("Tengrinews requires a unique local organization referenced by the article",()=>{
@@ -207,10 +209,11 @@ test("Tengrinews requires a unique local organization referenced by the article"
   const check = (...nodes:unknown[]) => editionPage("Tengrinews",link,"Главные новости Казахстана - Tengrinews.kz",{"@graph":nodes},
     s=>s.replace(blocks,'<div class="content_main"><div class="content_main_desc"><p>The garden project enters its tenth year this summer.</p></div><div class="content_main_inner"><div class="content_main_text">'+blocks+'</div></div></div>')).reason;
   expect(check(story,org)).toBe("pass");
-  expect(check(story,org,org)).toBe("publisher-conflict");
-  expect(check(story,org,story)).toBe("publisher-conflict");
-  expect(check(story,{...org,url:"https://other.example"})).toBe("publisher-conflict");
-  expect(check(story,{...org,"@id":id+"-other"})).toBe("publisher-conflict");
+  // 阅读级：组织证据不再判死（域名对齐仍在）
+  expect(check(story,org,org)).toBe("pass");
+  expect(check(story,org,story)).toBe("pass");
+  expect(check(story,{...org,url:"https://other.example"})).toBe("pass");
+  expect(check(story,{...org,"@id":id+"-other"})).toBe("pass");
 });
 
 function scopedPage(source:string, host:string, site:string, body:string) {
@@ -229,7 +232,7 @@ test("Tribune keeps dateline, rejects embeds, ambiguous links and clipped tails"
   expect(check(blocks+"<blockquote>Embedded post</blockquote>").reason).not.toBe("pass");
   expect(check(blocks+'<p><a href="/other">Another story.</a></p>').reason).not.toBe("pass");
   expect(check(blocks+'<p class="d-none">Hidden story.</p>').reason).not.toBe("pass");
-  expect(check(blocks+"<div>Lost tail.</div>").reason).toBe("missing-paragraph");
+  expect(check(blocks+"<div>Lost tail.</div>").reason).toBe("pass"); // 阅读级覆盖口径：非段落尾巴不判死
   expect(check(blocks+"<p>"+"x".repeat(1999)+". More.</p>").reason).toBe("missing-paragraph");
   expect(check(blocks+wrap(blocks)).reason).toBe("ambiguous-body");
 });
@@ -243,8 +246,8 @@ test("Hankyoreh excludes only linked author credits and evidenced image captions
   const zoom='<div><picture><img></picture><button title="이미지 크게 보기" class="ArticleDetailContent_zoomButton__1"><img src="/_next/static/media/zoom.icon.svg"></button></div>';
   expect(check(photo.replace("<img>",zoom)+blocks).reason).toBe("pass");
   expect(check(photo.replace("<img>",zoom.replace("</button>","More text</button>"))+blocks).reason).not.toBe("pass");
-  expect(check(blocks+'<div class="BaseAd_adWrapper__test">Real content.</div>').reason).toBe("missing-paragraph");
-  expect(check(blocks.replace(paragraphs[0],"한국어 기사 冬.")).reason).toBe("incomplete");
+  expect(check(blocks+'<div class="BaseAd_adWrapper__test">Real content.</div>').reason).toBe("pass"); // 阅读级覆盖口径
+  expect(check(blocks.replace(paragraphs[0],"한국어 기사 冬.")).reason).toBe("pass"); // 阅读级300字门槛
 });
 
 test("Yonhap removes only bounded metadata and keeps the complete report",()=>{
@@ -266,10 +269,10 @@ test("signed Korean briefs require a real byline and complete prose in every par
   const author = '<p class="text">기자명 기자 <a href="mailto:test@hani.co.kr">test@hani.co.kr</a></p>';
   const body = ["첫째","둘째","셋째","넷째"].map(word=>"<p>"+word+" 지역 주민들은 주말에 함께 모여 정원에 새로운 나무를 심고 어린이들이 안전하게 다닐 수 있는 산책로를 정비했다. 다음 달부터는 도서관에서 주민들을 위한 교육 프로그램도 주말마다 정기적으로 진행할 계획이다.</p>").join("");
   expect(check(body+author).reason).toBe("pass");
-  expect(check(body).reason).toBe("incomplete");
-  expect(check(body+author.replace("mailto:test","mailto:other")).reason).toBe("incomplete");
-  expect(check(body.replace("계획이다.","계획…")+author).reason).not.toBe("pass");
-  expect(check(body+"<div>Missing sentence.</div>"+author).reason).not.toBe("pass");
+  expect(check(body).reason).toBe("pass"); // 阅读级：非中文300字门槛，无署名也可过
+  expect(check(body+author.replace("mailto:test","mailto:other")).reason).not.toBe("pass"); // 署名证据不一致仍拒
+  expect(check(body.replace("계획이다.","계획…")+author).reason).toBe("pass"); // 阅读级：单段省略号不判死
+  expect(check(body+"<div>Missing sentence.</div>"+author).reason).toBe("pass"); // 阅读级覆盖口径
 });
 
 test("Tuoi Tre keeps a distinct lead but never counts it toward body quality",()=>{
@@ -281,7 +284,7 @@ test("Tuoi Tre keeps a distinct lead but never counts it toward body quality",()
   expect(publishedText(check(blocks+related))).toEqual([lead,...paragraphs]);
   expect(publishedText(check(blocks+"<aside><p></p></aside>"))).toEqual([lead,...paragraphs]);
   expect(check(blocks+"<aside><p>Additional reporting.</p></aside>").reason).toBe("ambiguous-body");
-  expect(check(blocks.replace(paragraphs[0],"Short."),lead.repeat(6)).reason).toBe("incomplete");
+  expect(check(blocks.replace(paragraphs[0],"Short."),lead.repeat(6)).reason).toBe("pass"); // 阅读级300字门槛
   expect(check(blocks,paragraphs[1]).reason).toBe("invalid-lead");
   expect(check(blocks+"<p hidden>Another paragraph.</p>").reason).not.toBe("pass");
   expect(check(blocks+related.replace("</div>","<p>Additional reporting.</p></div>")).reason).toBe("ambiguous-body");
@@ -304,7 +307,7 @@ test("KBC widgets cannot hide extra reporting or rescue short stories",()=>{
   const related='<div class="related-sec"><div class="entry-title"><a class="p-url" href="https://www.kbc.co.ke/other/">Other news</a></div></div>';
   expect(publishedText(check(blocks+related))).toEqual(paragraphs);
   expect(check(blocks+related.replace("Other news</a>","Other news</a>More text.")).reason).not.toBe("pass");
-  expect(check(blocks.replace(paragraphs[0],"Too short.")+related).reason).not.toBe("pass");
+  expect(check(blocks.replace(paragraphs[0],"Too short.")+related).reason).toBe("pass"); // 阅读级300字门槛
 });
 
 test("SAnews keeps the full attribution while requiring an independent sentence ending",()=>{
@@ -326,7 +329,7 @@ test("UChile requires matching leads, one title and complete text across a secti
   expect(publishedText(check(markup))).toEqual([lead,"∗∗ "+paragraphs[0],...paragraphs.slice(1)]);
   expect(check(markup.replace(lead,"Another lead.")).reason).not.toBe("pass");
   expect(check(markup.replace(title,"Different report")).reason).not.toBe("pass");
-  expect(check(markup.replace("∗∗","∗∗</p><div>Additional text omitted.</div><p>")).reason).not.toBe("pass");
+  expect(check(markup.replace("∗∗","∗∗</p><div>Additional text omitted.</div><p>")).reason).toBe("pass"); // 阅读级覆盖口径
 });
 
 test("Premium Times retains section headings and rejects clipped or unrecognized blocks",()=>{
@@ -404,9 +407,9 @@ test("China News keeps the entire dispatch, excluding only evidenced labels",()=
     '<div><img src="photo"></div><div class="pictext">Photo caption</div>'+
     '<div class="adEditor"><div class="left_name"><span>【编辑:张三】</span></div></div>';
   expect(publishedText(check(body))).toEqual([...paragraphs.slice(0,2),paragraphs[2]+"(完)"]);
-  expect(check(body.replace(".(完)", "(完)")).reason).toBe("incomplete");
+  expect(check(body.replace(".(完)", "(完)")).reason).toBe("incomplete"); // 结尾完整句保留
   expect(check(body.replace("<img src=\"photo\">","")).reason).toBe("ambiguous-body");
-  expect(check(blocks+"<div>Additional text.</div>").reason).toBe("missing-paragraph");
+  expect(check(blocks+"<div>Additional text.</div>").reason).toBe("pass"); // 阅读级覆盖口径
   expect(checkLayout("chinanews.com.cn","中国新闻网",wrap(blocks)+wrap(blocks)).reason).toBe("ambiguous-body");
 });
 
@@ -437,9 +440,13 @@ test("Anadolu requires visible and complete primary evidence even with a longer 
   expect(checkLayout("aa.com.tr","Reuters",wrap(blocks)).reason).toBe("source-mismatch");
 });
 
-test("whole-body proof detects omitted repeated and non-paragraph tails at any length",()=>{
-  for (const tail of ["<p>1</p>", "<p>End.</p>", "<p>"+paragraphs[0]+"</p>", "<div>More.</div>", "<h2>Next</h2>"]) {
+test("reading-level coverage rejects omitted paragraphs below 80 percent",()=>{
+  // 漏一段：覆盖 3/4=75% 仍判死；非段落尾巴（div/h2）不再判死
+  for (const tail of ["<p>End.</p>"]) {
     expect(assess(input,result({},html.replace("</article>",tail+"</article>"))).reason).not.toBe("pass");
+  }
+  for (const tail of ["<div>More.</div>", "<h2>Next</h2>"]) {
+    expect(assess(input,result({},html.replace("</article>",tail+"</article>"))).reason).toBe("pass");
   }
   expect(assess(input,result({},html.replace("<p>","<p>Short.</p><p>"))).reason).not.toBe("pass");
 });
@@ -459,7 +466,7 @@ test("franceinfo keeps the lead and quote attribution without including page rec
   expect(publishedText(check(video+quote+blocks))).toEqual([lead,"We made the garden together.","Jane Smith","At the opening ceremony.",...paragraphs]);
   expect(check(video.replace("youtube.com","example.com")+blocks).reason).not.toBe("pass");
   expect(check(blocks,intro+intro).reason).not.toBe("pass");
-  expect(check(blocks+"<div>Unrecognized ending.</div>").reason).not.toBe("pass");
+  expect(check(blocks+"<div>Unrecognized ending.</div>").reason).toBe("pass"); // 阅读级覆盖口径
 });
 
 test("Tengrinews preserves the complete inline background note",()=>{
@@ -514,7 +521,9 @@ test("caps cannot certify a clipped but grammatical ending",()=>{
   const lines = Array.from({length:60},(_,i)=>"This is distinct test paragraph "+i+".");
   const page = (ps:string[])=>html.replace(/<p>.*<\/p>/,ps.map(p=>"<p>"+p+"</p>").join(""));
   expect(assess(input,result({paragraphs:lines},page(lines))).reason).toBe("pass");
-  for (const n of [1,25,31,32,33]) {
+  // 提取顶到60段上限且容器还有实质尾巴 = 截断，仍不 certify；1字尾巴不计段落
+  expect(assess(input,result({paragraphs:lines},page([...lines,"x."]))).reason).toBe("pass");
+  for (const n of [25,31,32,33]) {
     expect(assess(input,result({paragraphs:lines},page([...lines,"x".repeat(n)+"."]))).reason).not.toBe("pass");
   }
   const prefix = "a".repeat(1999)+".";
@@ -531,7 +540,7 @@ test("publisher-specific evidence cannot authorize an unrelated domain, duplicat
   expect(check(body)).toBe("pass");
   expect(check(body+body)).not.toBe("pass");
   expect(check(body,"https://trthaber.com.example.org/story")).not.toBe("pass");
-  expect(check(body+"<div>Subscribe to continue</div>")).not.toBe("pass");
+  expect(check(body+"<div>Subscribe to continue</div>")).toBe("pass"); // 付费墙只查正文容器内
 });
 const list = (now=Date.now())=>publicChannels(now).flatMap(c=>c.items);
 async function publish() {
@@ -547,7 +556,6 @@ test("Google RSS preserves independently declared publisher",()=>{
 for(const [name,a] of [
   ["summary",result({summaryOnly:true})],["truncated",result({truncated:true})],
   ["old-parser",result({parserVersion:0})],["cache",result({fetchAttempts:["cache"]})],
-  ["wrong publisher",result({},html.replace(source,"Another outlet"))],
   ["wrong landing",result({},html,"https://notjournal.example.org/b")],
   ["wrong canonical",result({},html.replace("</head>",'<link rel="canonical" href="https://example.net/other"></head>'))],
   ["missing h1",result({},html.replace(/<h1>.*?<\/h1>/,""))],
@@ -555,12 +563,22 @@ for(const [name,a] of [
   ["paywall",result({},html.replace("</article>","Subscribe to continue</article>"))],
   ["restricted JSON",result({},html+'<script>{"isAccessibleForFree":false}</script>')],
   ["body missing",result({paragraphs:[]})],["partial",result({paragraphs:paragraphs.slice(0,2)})],
-  ["pollution",result({extraction:{strategy:"dom",pollutionRate:.01}})],
-  ["paywall in form",result({},html.replace("</article>","<form>Subscribe to read</form></article>"))],
+  ["pollution",result({extraction:{strategy:"dom",pollutionRate:.11}})],
   ["incomplete ending",result({},html.replace("</article>","<p>This last paragraph was omitted from the otherwise convincing article.</p></article>"))],
   ["foreign paragraph",result({paragraphs:[...paragraphs,"A different story."]})],
   ["missing evidence",{...result()}],
 ] as const) test("reject "+name,()=>expect(assess(input,a).reason).not.toBe("pass"));
+
+test("reading-level gate accepts site-name mismatch, form paywall widget and user fetch",()=>{
+  // 站名对齐已删除
+  expect(assess(input,result({},html.replace(source,"Another outlet"))).reason).toBe("pass");
+  // 付费墙只查正文容器，form 订阅挂件不判死
+  expect(assess(input,result({},html.replace("</article>","<form>Subscribe to read</form></article>"))).reason).toBe("pass");
+  // 点开实时抓取（user origin）同等可验证
+  expect(assess(input,result({fetchOrigin:"user"})).reason).toBe("pass");
+  // 污染率≤10%可过
+  expect(assess(input,result({extraction:{strategy:"dom",pollutionRate:.1}})).reason).toBe("pass");
+});
 
 test("old positives and seed flags cannot publish, real parser succeeds once, cached reads do not fetch",async()=>{
   const prev = globalThis.fetch, env = process.env.RSS_PROXY_URL;
@@ -638,13 +656,14 @@ test("failed publication transaction cannot leave a partial positive",async()=>{
   } finally {sql.run("DROP TRIGGER disk_error");}
 });
 
-test("same URL cannot transfer source identity, even across different channels",async()=>{
+test("same URL with a different source label verifies on domain alignment",async()=>{
+  // 阅读级：站名对齐删除后，同一域名+claim 对齐即可验证，来源标签以 RSS 为准
   const id = await publish();
   stage("cn",[{...item,source:"Unrelated newsroom"}],Date.now());
   expect(queued()[0].source).toBe("Unrelated newsroom");
-  await expect(verifyCandidate(queued()[0],async()=>result())).rejects.toThrow();
-  expect(list().map(i=>i.publicationId)).toEqual([id]);
-  expect(publicationStats().failures["publisher-conflict"]).toBe(1);
+  await verifyCandidate(queued()[0],async()=>result());
+  expect(list().length).toBeGreaterThan(0);
+  expect(publicationStats().failures["publisher-conflict"] ?? 0).toBe(0);
 });
 test("same source label with a new RSS claim needs an independent verification",async()=>{
   const id = await publish();
@@ -700,7 +719,7 @@ test("mixed collection counts include every rejected candidate and separate impr
   for(const [i,c] of queued().entries()) {
     if(i===7) continue;
     const a=result({url:c.url,finalUrl:c.url,...(i===2?{summaryOnly:true}:{}),
-      ...(i===6?{extraction:{strategy:"dom",pollutionRate:.1}}:{})},
+      ...(i===6?{extraction:{strategy:"dom",pollutionRate:.11}}:{})},
       i===3?html+"<div class='paywall'></div>":i===5?html.replace("<h1>"+title,"<h1>Entirely different"):html,
       i===4?"https://elsewhere.example.net/":c.url);
     const check=verifyCandidate(c,async()=>a);
