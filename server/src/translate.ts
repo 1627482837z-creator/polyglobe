@@ -7,6 +7,9 @@ import { normalizeParagraphs } from "./htmlNormalize";
 import { cleanReaderParagraphs, stripTemplateMarkers } from "./readerText";
 import { ARTICLE_PARSER_VERSION, isCodeJunk } from "./article";
 import { articleTranslations, translations } from "./schema";
+import { googleGateway } from "./translateGateway";
+
+export { resetGoogleGatewayForTests } from "./translateGateway";
 
 /**
  * 翻译提供方抽象（链式 fallback）。
@@ -505,39 +508,48 @@ export function parseGoogleResponse(json: unknown): string | null {
   return text || null;
 }
 
+/**
+ * Google 翻译统一经全局网关（translateGateway）：标题与正文共用
+ * 并发 1 调度、间隔限速、429 指数冷却、403 熔断。冷却/队列过长时
+ * 直接返回 null 走 MyMemory 等备用，绝不阻塞新闻管线；
+ * 错误响应不进译文缓存（调用方质量校验与缓存口径不变）。
+ */
 async function translateViaGoogle(
   title: string,
   sourceLang: string,
   targetLang: string,
   failure?: (reason: string) => void,
 ): Promise<string | null> {
-  const params = new URLSearchParams({
-    client: "gtx",
-    sl: googleLang(sourceLang),
-    tl: googleLang(targetLang),
-    dt: "t",
-    q: title,
-  });
-  const signal = AbortSignal.timeout(15_000);
-  try {
+  return googleGateway.run(async () => {
+    const params = new URLSearchParams({
+      client: "gtx",
+      sl: googleLang(sourceLang),
+      tl: googleLang(targetLang),
+      dt: "t",
+      q: title,
+    });
     const res = await fetch(
-      "https://translate.googleapis.com/translate_a/single?" + params,
-      { headers: { "User-Agent": BROWSER_UA, Accept: "*/*" }, signal },
-    );
-    if (!res.ok) {
-      failure?.("HTTP " + res.status);
-      return null;
+      `https://translate.googleapis.com/translate_a/single?${params}`,
+      {
+        headers: { "User-Agent": BROWSER_UA, Accept: "*/*" },
+        signal: AbortSignal.timeout(15_000),
+      },
+    ).catch(() => null);
+    if (!res) { failure?.("网络错误"); return { text: null, status: 0 }; }
+    if (!res.ok) { failure?.("HTTP " + res.status); return { text: null, status: res.status }; }
+    const text = await res.text().catch(() => "");
+    // 被反爬时返回 Sorry HTML 页，不是 JSON：按 blocked 熔断处理
+    if (!text.trimStart().startsWith("[")) {
+      failure?.("响应格式异常");
+      return { text: null, status: res.status, blocked: true };
     }
-    const text = await res.text();
     try {
-      const result = parseGoogleResponse(JSON.parse(text));
-      if (result) return result;
-    } catch { /* Google 有时返回 HTML */ }
-    failure?.("响应格式异常");
-  } catch {
-    failure?.(signal.aborted ? "请求超时" : "网络错误");
-  }
-  return null;
+      return { text: parseGoogleResponse(JSON.parse(text) as unknown), status: res.status };
+    } catch {
+      failure?.("响应格式异常");
+      return { text: null, status: res.status, blocked: true };
+    }
+  });
 }
 
 async function translateBatchViaLlm(

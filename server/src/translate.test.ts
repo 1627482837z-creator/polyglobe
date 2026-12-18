@@ -22,6 +22,7 @@ import {
   isPlausibleTranslation,
   isSupportedLang,
   isUntranslatableSegment,
+  resetGoogleGatewayForTests,
   resolveChain,
   splitIntoChunks,
   stripInlineCodeJunk,
@@ -202,6 +203,8 @@ describe("正文翻译走标题链（2026-12-11）", () => {
   }
 
   beforeEach(() => {
+    // 网关状态隔离：403 桩会熔断全局网关，不重置会污染后续用例
+    resetGoogleGatewayForTests();
     // 链路固定为 auto 且无 key：LLM/Azure 都不进链，只剩 google > mymemory
     savedKeys = {
       TRANSLATION_API_KEY: process.env.TRANSLATION_API_KEY,
@@ -331,6 +334,37 @@ describe("正文翻译走标题链（2026-12-11）", () => {
     expect(calls.mymemoryCalls).toBe(1);
   });
 
+  test("Google 429 后冷却：标题与正文都不再派发 Google，走 MyMemory", async () => {
+    let googleCalls = 0;
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("translate.googleapis.com")) {
+        googleCalls++;
+        return new Response("Too Many Requests", { status: 429 });
+      }
+      if (url.includes("api.mymemory.translated.net")) {
+        return new Response(
+          JSON.stringify({
+            responseData: { translatedText: "你好，世界" },
+            responseStatus: 200,
+          }),
+          { status: 200 },
+        );
+      }
+      throw new Error(`桩 fetch 未覆盖的地址：${url}`);
+    }) as typeof fetch;
+    const r1 = await translateArticle(uniqUrl(), ["Hello world"], "zh-Hans", "en");
+    expect(r1.ok).toBe(true);
+    expect(googleCalls).toBe(1);
+    // 冷却期内标题翻译共享同一网关：不再打 Google
+    const r2 = await translateTitles(
+      [{ channelId: "us", url: uniqUrl(), title: "Hello world", sourceLang: "en" }],
+      "zh-Hans",
+    );
+    expect(r2.results[0].ok).toBe(true);
+    expect(googleCalls).toBe(1);
+  });
+
   test("全部失败 ok=false、回原文、不缓存", async () => {
     stubFetch({ google: "fail", mymemory: "fail" });
     const url = uniqUrl();
@@ -340,6 +374,8 @@ describe("正文翻译走标题链（2026-12-11）", () => {
     expect(r.translated).toEqual(paras);
     expect(r.warning).toMatch(/google > mymemory/);
     // 没写缓存：换成成功的桩再调同一篇，应当成功
+    // （403 已熔断网关，重置模拟冷却结束后的探测）
+    resetGoogleGatewayForTests();
     stubFetch({ google: "ok", mymemory: "ok" });
     const r2 = await translateArticle(url, paras, "zh-Hans", "en");
     expect(r2.ok).toBe(true);
