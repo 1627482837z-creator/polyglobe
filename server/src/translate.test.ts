@@ -257,6 +257,61 @@ describe("正文翻译走标题链（2026-12-11）", () => {
     expect(calls).toHaveLength(3);
   });
 
+  const french = ["Bonjour Paris", "Le marché ouvre"];
+  const chinese = ["巴黎你好", "市场开门了"];
+  test("正文即使有 LLM 也先用 Google，合并法文短段并缓存", async () => {
+    process.env.TRANSLATION_API_KEY = "test-key";
+    const requests: URL[] = [];
+    globalThis.fetch = (async input => {
+      requests.push(new URL(String(input)));
+      return Response.json([[[chinese.join("\n"), french.join("\n")]]]);
+    }) as typeof fetch;
+    const url = uniqUrl();
+    const result = await translateArticle(url, french, "zh-Hans", "fr");
+    expect(result.translated).toEqual(chinese);
+    expect(result.provider).toBe("google");
+    expect((await translateArticle(url, french, "zh-Hans", "fr")).fromCache).toBe(true);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].hostname).toBe("translate.googleapis.com");
+    expect(requests[0].searchParams.get("q")).toBe(french.join("\n"));
+    expect(requests[0].searchParams.get("sl")).toBe("fr");
+    expect(requests[0].searchParams.get("tl")).toBe("zh-CN");
+  });
+
+  test("Google 丢失换行后按原顺序单独补译", async () => {
+    const sent: string[] = [];
+    globalThis.fetch = (async input => {
+      const q = new URL(String(input)).searchParams.get("q")!;
+      sent.push(q);
+      return Response.json([[[chinese[french.indexOf(q)] ?? "合并错误", q]]]);
+    }) as typeof fetch;
+    expect((await translateArticle(uniqUrl(), french, "zh-Hans", "fr")).translated).toEqual(chinese);
+    expect(sent).toEqual([french.join("\n"), ...french]);
+  });
+
+  test("Google 只重译不合格段，限流后仅将该段交给备用服务", async () => {
+    const sent: string[] = [];
+    globalThis.fetch = (async input => {
+      const u = new URL(String(input));
+      sent.push(u.searchParams.get("q")!);
+      if (sent.length === 1) return Response.json([[[chinese[0] + "\n" + "blah ".repeat(60), "orig"]]]);
+      if (u.hostname === "translate.googleapis.com") return new Response("", { status: 429 });
+      return Response.json({ responseStatus: 200, responseData: { translatedText: chinese[1] } });
+    }) as typeof fetch;
+    expect((await translateArticle(uniqUrl(), french, "zh-Hans", "fr")).translated).toEqual(chinese);
+    expect(sent).toEqual([french.join("\n"), french[1], french[1]]);
+  });
+
+  test("Google 临时 503 只重试一次，显式禁用不发请求", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => ++calls === 1 ? new Response("", { status: 503 })
+      : Response.json([[[chinese[0], french[0]]]])) as typeof fetch;
+    expect((await translateArticle(uniqUrl(), [french[0]], "zh-Hans", "fr")).ok).toBe(true);
+    process.env.TRANSLATION_PROVIDER = "none";
+    expect((await translateArticle(uniqUrl(), french, "zh-Hans", "fr")).ok).toBe(false);
+    expect(calls).toBe(2);
+  });
+
   test("Google 成功即停，不调 MyMemory", async () => {
     const calls = stubFetch({ google: "ok", mymemory: "ok" });
     const r = await translateArticle(uniqUrl(), ["Hello world"], "zh-Hans", "en");
@@ -592,11 +647,11 @@ describe("翻译校验误杀修复（2026-12-11 央视中→英）", () => {
     expect(r.warning).not.toMatch(/额度不足/);
   });
 
-  test("提供方都失败时 warning 仍写额度不足/服务不可用", async () => {
+  test("提供方都失败时报告 Google 实际状态", async () => {
     stubChain({ google: "fail", mymemory: "fail" });
     const r = await translateArticle(uniqUrl(), [zhPara], "en", "zh-Hans");
     expect(r.ok).toBe(false);
-    expect(r.warning).toMatch(/额度不足或服务不可用/);
+    expect(r.warning).toMatch(/Google HTTP 403/);
     expect(r.warning).not.toMatch(/质量校验未通过/);
   });
 });

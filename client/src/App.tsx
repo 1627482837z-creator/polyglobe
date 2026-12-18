@@ -650,7 +650,8 @@ export default function App() {
     setReaderTranslateWarning(null);
   }, [reader?.item.url, reader?.article, targetLang]);
   const channelLangOf = useCallback(
-    (item: NewsItem) =>
+    (item: NewsItem, id?: string | null) =>
+      channels.find(c => c.id === id && c.items.some(i => i.url === item.url))?.lang ??
       channels.find((c) => c.items.some((i) => i.url === item.url))?.lang ?? "en",
     [channels],
   );
@@ -670,7 +671,7 @@ export default function App() {
         r.article.finalUrl,
         r.article.paragraphs,
         targetLang,
-        channelLangOf(r.item),
+        channelLangOf(r.item, r.channelId),
         r.item.publicationId,
         [r.item.url, r.item.originalUrl, r.item.canonicalUrl].filter(Boolean) as string[],
       );
@@ -2183,6 +2184,13 @@ export default function App() {
               {readerTranslateWarning && (
                 <div className="notice" role="status">
                   {readerTranslateWarning}
+                  {renderReader.article && /^https?:\/\//i.test(renderReader.article.finalUrl) && targetLang !== "orig" && (
+                    <a target="_blank" rel="noopener noreferrer"
+                      href={"https://translate.google.com/translate?" + new URLSearchParams({
+                        sl: "auto", tl: targetLang === "zh-Hans" ? "zh-CN" : targetLang,
+                        u: renderReader.article.finalUrl,
+                      })}> 用 Google 翻译打开原网页 ↗</a>
+                  )}
                 </div>
               )}
               <div className="reader-body" data-large={largeText}>

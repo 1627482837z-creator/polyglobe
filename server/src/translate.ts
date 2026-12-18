@@ -24,10 +24,7 @@ import { articleTranslations, translations } from "./schema";
  *   直连和走代理都返回 404，故不进链路；微软路线由 Azure 官方接口替代。
  * - LLM：可选，TRANSLATION_API_KEY 设置后走 OpenAI 兼容接口。
  *
- * 文章正文翻译走同一条链（2026-12-11 改）：原来只走 provider()
- * （LLM / MyMemory），不走 Google/Azure，Railway 上没配 LLM key 时
- * 全靠 MyMemory 一家，额度一空就整篇失败；现在与标题一致，
- * LLM（有 key）> Google 免费 > MyMemory > Azure 保底，逐块 fallback。
+ * 正文自动模式优先 Google，再由已配置的其他服务补译。
  * 始终遵守原项目语义：批次 1:1 校验失败回原文、不缓存；
  * 不支持的语言诚实报错；全部提供方失败时逐条回原文（ok=false，不缓存）。
  */
@@ -512,6 +509,7 @@ async function translateViaGoogle(
   title: string,
   sourceLang: string,
   targetLang: string,
+  failure?: (reason: string) => void,
 ): Promise<string | null> {
   const params = new URLSearchParams({
     client: "gtx",
@@ -520,22 +518,26 @@ async function translateViaGoogle(
     dt: "t",
     q: title,
   });
-  const res = await fetch(
-    `https://translate.googleapis.com/translate_a/single?${params}`,
-    {
-      headers: { "User-Agent": BROWSER_UA, Accept: "*/*" },
-      signal: AbortSignal.timeout(15_000),
-    },
-  ).catch(() => null);
-  if (!res || !res.ok) return null;
-  const text = await res.text().catch(() => "");
-  // 被反爬时返回 Sorry HTML 页，不是 JSON，必须识别为失败
-  if (!text.trimStart().startsWith("[")) return null;
+  const signal = AbortSignal.timeout(15_000);
   try {
-    return parseGoogleResponse(JSON.parse(text) as unknown);
+    const res = await fetch(
+      "https://translate.googleapis.com/translate_a/single?" + params,
+      { headers: { "User-Agent": BROWSER_UA, Accept: "*/*" }, signal },
+    );
+    if (!res.ok) {
+      failure?.("HTTP " + res.status);
+      return null;
+    }
+    const text = await res.text();
+    try {
+      const result = parseGoogleResponse(JSON.parse(text));
+      if (result) return result;
+    } catch { /* Google 有时返回 HTML */ }
+    failure?.("响应格式异常");
   } catch {
-    return null;
+    failure?.(signal.aborted ? "请求超时" : "网络错误");
   }
+  return null;
 }
 
 async function translateBatchViaLlm(
@@ -682,13 +684,11 @@ export function resolveChain(): Provider[] {
   return chain;
 }
 
-/**
- * 正文翻译与标题翻译走同一条链（2026-12-11 改）：resolveChain()。
- * 旧的单提供方 provider()（LLM / MyMemory）已删：它让正文在没配
- * LLM key 时全靠 MyMemory 一家，额度一空就整篇失败，而标题走
- * Google 免费链路能翻。TRANSLATION_PROVIDER 仍可整体改链
- * （llm/google/mymemory/azure/none/auto），正文与标题共用。
- */
+
+function articleChain(): Provider[] {
+  const chain = resolveChain();
+  return chain.includes("google") ? ["google", ...chain.filter(p => p !== "google")] : chain;
+}
 
 /**
  * 批量翻译。流程：校验语言 → 查缓存 → 按链路逐家尝试未命中项 →
@@ -1039,8 +1039,7 @@ export type TranslateArticleResult = {
 /**
  * 翻译一篇文章的正文（只在阅读弹窗里用户点了“翻译正文”才调）。
  * 流程：校验语言 → 同语言直接回原文 → 查 article_translations 缓存 →
- * 未命中按句切块、按 resolveChain() 逐块 fallback（LLM 批量、Google /
- * MyMemory 逐块、Azure 批量，成功即停）→ 任意一块全部提供方都失败，
+ * 未命中按句切块，按 articleChain() 补译未成功的块→ 任意一块全部提供方都失败，
  * 整篇回原文（ok=false，不缓存）；成功才写缓存。
  * 代码段透传（2026-12-11）：isUntranslatableSegment 判为代码段的段落
  * 不送翻译、不校验，译文里原样保留，缓存复检与整篇复检都跳过它。
@@ -1144,10 +1143,7 @@ export async function translateArticle(
     // 全是代码段/空段：没什么可翻的，直接回原文（ok=true，与空正文同义）
     return { translated: paragraphs, fromCache: false, ok: true, provider: "none" };
   }
-  // 与标题同一条链（2026-12-11 改）：LLM > Google > MyMemory > Azure。
-  // 逐块 fallback：每块按链路顺序逐家尝试，成功即停；批量提供方
-  // （LLM/Azure）只对未命中的块分批，逐块填有效的，失败的留给下一家。
-  const chain = resolveChain();
+  const chain = articleChain();
   const attempted: string[] = [];
   const out: (string | null)[] = new Array(chunks.length).fill(null);
   const remainingIdx = () => out.flatMap((v, i) => (v === null ? [i] : []));
@@ -1164,7 +1160,48 @@ export async function translateArticle(
     return false;
   };
 
-  /** 逐条提供方（Google / MyMemory）：并发 4，只翻未命中的块。 */
+  let googleFailure = "";
+  async function tryGoogleArticle() {
+    // 合并短段，限制编码后的 GET 长度。分隔丢失时拆回单块，避免译文错位。
+    const groups: number[][] = [];
+    for (const i of remainingIdx()) {
+      const last = groups.at(-1);
+      const joined = last && [...last, i].map(j => chunks[j]).join("\n");
+      if (last && last.length < 6 && joined && joined.split("\n").length === last.length + 1 &&
+          new URLSearchParams({ q: joined }).toString().length <= 3800) last.push(i);
+      else groups.push([i]);
+    }
+    async function worker() {
+      while (groups.length && !googleFailure) {
+        const group = groups.shift()!;
+        const input = group.map(i => chunks[i]).join("\n");
+        let reason = "";
+        const request = () => translateViaGoogle(input, sourceLang, targetLang, r => { reason = r; });
+        let result = await request();
+        if (!result && /^HTTP 5\d\d$/.test(reason) && !googleFailure) {
+          await new Promise(resolve => setTimeout(resolve, 300));
+          if (!googleFailure) result = await request();
+        }
+        if (!result) {
+          googleFailure ||= reason;
+          return;
+        }
+        const lines = group.length === 1 ? [result] : result.split(/\r?\n/);
+        if (lines.length !== group.length) {
+          groups.unshift(...group.map(i => [i]));
+          continue;
+        }
+        group.forEach((i, n) => {
+          const line = lines[n].trim();
+          if (validChunk(line, chunks[i])) out[i] = line;
+          else if (group.length > 1) groups.push([i]);
+        });
+      }
+    }
+    await Promise.all([worker(), worker()]);
+  }
+
+  /** MyMemory 只翻未命中的块。 */
   async function tryPerItemArticle(
     fn: (text: string, sourceLang: string, targetLang: string) => Promise<string | null>,
   ) {
@@ -1203,11 +1240,11 @@ export async function translateArticle(
     if (remainingIdx().length === 0 || prov === "none") break;
     attempted.push(prov);
     if (prov === "llm") await tryBatchArticle(translateBatchViaLlm, 50);
-    else if (prov === "google") await tryPerItemArticle(translateViaGoogle);
+    else if (prov === "google") await tryGoogleArticle();
     else if (prov === "mymemory") await tryPerItemArticle(translateViaMyMemory);
     else if (prov === "azure") await tryBatchArticle(translateBatchViaAzure, 20);
   }
-  const chainLabel = chain.join(" > ") || "none";
+  const chainLabel = attempted.join(" > ") || "none";
   const translatedChunks = out.every((x) => x !== null) ? (out as string[]) : null;
   if (!translatedChunks) {
     recordStats(1, 0, now);
@@ -1220,7 +1257,7 @@ export async function translateArticle(
       provider: chainLabel,
       warning: validationRejected
         ? `正文翻译质量校验未通过（已试：${attempted.join(" > ") || "无"}），已显示原文，未缓存垃圾译文`
-        : `正文翻译失败（已试：${attempted.join(" > ") || "无"}；免费额度不足或服务不可用），已显示原文`,
+        : `正文翻译失败（已试：${attempted.join(" > ") || "无"}；${googleFailure ? "Google " + googleFailure : "未取得完整译文"}），已显示原文`,
     };
   }
   const translatedWork = workParas.map((_, pi) =>
