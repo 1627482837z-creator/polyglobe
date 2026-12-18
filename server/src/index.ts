@@ -1,6 +1,7 @@
 import { auditBodies, readPublished, exposure, publicationStats, restorePool, prunePublications, queueChannels, markPublishedRead } from "./publications";
 import { SUPPORTED_LANGS, UnsupportedLanguageError, translateArticle, translateTitles } from "./translate";
 import { getSourceHealth } from "./directSources";
+import { fetchArticle, ArticleError } from "./article";
 import type { ChannelPayload } from "./news";
 
 import { existsSync } from "node:fs";
@@ -282,9 +283,32 @@ const server = Bun.serve({
       }
       if (pathname === "/api/article" && req.method === "GET") {
         const id = url.searchParams.get("id");
-        if (!id || !member(id)) return unavailable();
-        const article = readPublished(id);
-        return article ? json({...article,publicationId:id}) : unavailable();
+        if (id) {
+          if (!member(id)) return unavailable();
+          const article = readPublished(id);
+          return article ? json({...article,publicationId:id}) : unavailable();
+        }
+        // 折中方案（2026-12-18 Ethan 拍板）：解开阅读锁。未验证条目点开
+        // 实时抓取正文，发布门只管徽章不管阅读；正文带 unverified 标记，
+        // 前端顶部提示“未验证全文，可能不完整”。只允许抓当前快照内条目
+        // 的链接（url/originalUrl/canonicalUrl 任一命中），不做开放代理。
+        const rawUrl = url.searchParams.get("url");
+        if (!rawUrl) return unavailable();
+        const item = snapshot().channels.flatMap(c=>c.items).find(i=>
+          i.url===rawUrl || i.originalUrl===rawUrl || i.canonicalUrl===rawUrl);
+        if (!item) return unavailable();
+        try {
+          const article = await fetchArticle(rawUrl,
+            {title:item.title, source:item.source},
+            {force:url.searchParams.get("force")==="1", origin:"user"});
+          return json({...article, unverified:true});
+        } catch (err) {
+          if (err instanceof ArticleError) {
+            return json({error:err.message, code:err.code, category:err.category,
+              httpStatus:err.httpStatus, cachedFailure:err.cachedFailure}, err.status);
+          }
+          throw err;
+        }
       }
       if (pathname === "/api/publication-stats" && req.method === "GET") return json({...publicationStats(),recovery:recoveryState});
       if (pathname === "/api/exposure" && req.method === "POST") {

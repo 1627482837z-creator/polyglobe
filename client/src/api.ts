@@ -343,6 +343,8 @@ export type Article = {
   summaryOnly?: boolean;
   summaryKind?: string;
   fullTextFailure?: string;
+  /** 折中方案：未验证实时抓取正文，前端顶部提示可能不完整 */
+  unverified?: boolean;
 };
 
 export type RelatedReading = {
@@ -372,8 +374,12 @@ export async function fetchArticle(
   },
   opts?: { force?: boolean },
 ): Promise<Article> {
-  if (!item.publicationId) throw Error("此报道尚未通过验证");
-  const q = new URLSearchParams({id:item.publicationId});
+  // 折中方案：已验证走 publicationId；未验证点开实时抓取（服务端只认
+  // 快照内链接），正文带 unverified 标记由前端提示。
+  const q = item.publicationId
+    ? new URLSearchParams({id:item.publicationId})
+    : new URLSearchParams({url:readUrlForItem(item) ?? item.url,
+        ...(opts?.force ? {force:"1"} : {})});
   const res = await fetch(`/api/article?${q.toString()}`);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -390,8 +396,13 @@ export async function fetchArticle(
     throw err;
   }
   const article = data as Article & {publicationId?:string};
-  if (article.publicationId!==item.publicationId || article.contentStatus!=="SUCCESS_FULL" ||
-      article.summaryOnly || !article.paragraphs?.length) throw Error("正文版本无效");
+  if (item.publicationId) {
+    if (article.publicationId!==item.publicationId || article.contentStatus!=="SUCCESS_FULL" ||
+        article.summaryOnly || !article.paragraphs?.length) throw Error("正文版本无效");
+  } else if (!article.paragraphs?.length ||
+      (article.contentStatus!=="SUCCESS_FULL" && article.contentStatus!=="SUCCESS_SUMMARY")) {
+    throw Error("正文版本无效");
+  }
   return article;
 }
 

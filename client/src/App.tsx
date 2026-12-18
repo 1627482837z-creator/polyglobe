@@ -177,7 +177,7 @@ function fmtTleAge(ms?: number): string {
 }
 
 function fullReadHint(item: NewsItem) {
-  if (!item.publicationId) return item.readerState==="unverified" ? "点击优先验证，可直接前往原文" : "站内暂无全文，可前往原文";
+  if (!item.publicationId) return item.readerState==="unverified" ? "点击站内阅读（未验证全文，可能不完整）" : "点击站内阅读（未验证）或前往原文";
   return "正文已验证并缓存 · " + fmtTime(item.articleCheckedAt);
 }
 function ReaderStateBadge({item}: {item:NewsItem}) {
@@ -480,16 +480,10 @@ export default function App() {
         });
       }
       const request = ++articleRequest.current;
-      if (!item.publicationId) {
-        setReader({item,channelId,status:"preview"});
-        if (item.storyId && item.readerState==="unverified") {
-          void fetch("/api/reading-priority?story="+encodeURIComponent(item.storyId),{method:"POST"})
-            .then(r=>r.json()).then(result=>{
-              if(request===articleRequest.current && result.queued)
-                setReader(prev=>prev?.status==="preview" ? {...prev,queued:true} : prev);
-            }).catch(()=>{ /* Original link stays available. */ });
-        }
-        return;
+      // 折中方案：未验证条目不再锁在预览态，点开实时抓取；同时仍报
+      // 优先验证，让后台队列尽快把它验完升级为已验证。
+      if (!item.publicationId && item.storyId && item.readerState==="unverified") {
+        void fetch("/api/reading-priority?story="+encodeURIComponent(item.storyId),{method:"POST"}).catch(()=>{});
       }
       setReader({ item, channelId, status: "loading" });
       fetchArticle(item, opts)
@@ -2045,6 +2039,9 @@ export default function App() {
                 )}
                 {renderReader.status === "ready" && renderReader.article && (
                   <>
+                    {renderReader.article.unverified && (
+                      <div className="notice" role="status">未验证全文，可能不完整</div>
+                    )}
                     {renderReader.article.images.length > 0 && (
                       <img
                         className="reader-img"
@@ -2079,9 +2076,9 @@ export default function App() {
                     ? "历史报道 · 上次采集于 "+fmtTime(renderReader.item.lastSeenAt)+"。更新已超时，仅提供媒体原文链接。"
                     : renderReader.item.readerState==="publisher-only"
                     ? "这篇报道仅提供原文链接，请前往媒体网站阅读。"
-                    : renderReader.item.readerState==="unverified"
-                    ? renderReader.queued ? "已优先排队。全文验证通过后将在这里显示。" : "全文待验证，可先前往媒体网站阅读。"
-                    : "站内暂时没有可用全文，原文可能需要登录或订阅。"}</p>
+                    : renderReader.status==="error" && renderReader.error
+                    ? "站内抓取失败：" + renderReader.error + "。可前往媒体网站阅读原文。"
+                    : "站内暂时没有可用全文，可前往媒体网站阅读原文。"}</p>
                   <a className="btn" href={renderReader.item.url} target="_blank" rel="noopener noreferrer">打开原文 ↗ · {renderReader.item.sourceDomain}</a>
                 </section>}
               </div>
