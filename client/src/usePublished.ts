@@ -75,8 +75,20 @@ export function usePublished(data:Snapshot|undefined) {
     },Math.max(0,remaining));
     return ()=>window.clearTimeout(timer);
   },[client,data,remaining]);
-  if (!navigator.onLine || !(remaining>0)) return undefined;
-  return safe;
+  // 刷新瞬时 0 条修复（2026-12-18）：刷新逐频道落库时 SSE 版本先于
+  // 快照到达，safe 因版本不匹配短暂为 undefined；此前前端退回空壳
+  // 频道、全显 0 条。改为保留上一份安全快照（按其自身租约过滤过期
+  // 条目）直到新版就绪再切换，不用假数据、真空频道仍如实显示。
+  const [held,setHeld] = useState<Snapshot|undefined>(undefined);
+  useEffect(()=>{ if (safe && remaining>0) setHeld(safe); },[safe,remaining]);
+  if (!navigator.onLine) return undefined;
+  if (safe && remaining>0) return safe;
+  if (!held?.serverTime || !held.receivedAt) return undefined;
+  const heldNow = held.serverTime + Math.max(clock,Date.now()) - held.receivedAt;
+  // 已验证全文仍需 live 租约与版本匹配，保留期不放宽；链接条目按预览租约过滤。
+  return {...held,refreshing:true,channels:held.channels.map(c=>({...c,items:c.items.filter(a=>
+    (!a.publicationId || live===held.version) &&
+    Date.parse((a.publicationId ? a.articleVerdictExpiresAt : a.previewExpiresAt) ?? "") > heldNow)}))};
 }
 
 // One anonymous impression per publication and page, only when visible.
