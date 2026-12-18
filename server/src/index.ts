@@ -151,6 +151,7 @@ function visibleTopics(channels:ChannelPayload[]) {
   });
 }
 const unavailable = () => json({error:"此报道已下线或尚未通过验证。"},404);
+let lastPriorityScan = 0;
 const server = Bun.serve({
   port: PORT,
   ...(process.env.NODE_ENV === "test" ? {hostname:"127.0.0.1"} : {}),
@@ -247,6 +248,18 @@ const server = Bun.serve({
       }
       if (pathname === "/api/related-article") return json({related:null});
       if (pathname === "/api/resolve-url") return unavailable();
+      if (pathname === "/api/reading-priority" && req.method === "POST") {
+        const key = url.searchParams.get("story");
+        if (!key || !/^[a-f0-9]{64}$/.test(key)) return json({queued:false},400);
+        const item = snapshot().channels.flatMap(c=>c.items).find(i=>i.storyId===key);
+        if (item?.readerState !== "unverified") return json({queued:false});
+        if (verifyQueue.prioritize(key)) return json({queued:true},202);
+        if (Date.now()-lastPriorityScan>30000) {
+          lastPriorityScan=Date.now();
+          await scanVerifyQueue(key);
+        }
+        return json({queued:verifyQueue.prioritize(key)},202);
+      }
       if (pathname === "/api/article" && req.method === "GET") {
         const id = url.searchParams.get("id");
         if (!id || !member(id)) return unavailable();

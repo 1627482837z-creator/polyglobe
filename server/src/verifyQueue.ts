@@ -46,6 +46,7 @@ export function verifyQueueEnabled(
 }
 
 export type QueueCandidate = {
+  requested?: boolean;
   fingerprint?: string;
   key: string;
   url: string;
@@ -269,9 +270,21 @@ export class VerifyQueue {
    * 入队条件：unverified（构建层保证）、不在队/在途、不在最小重验
    * 间隔/错误冷却内、无新鲜判定。
    */
+  // A click only promotes an existing candidate, never a URL or a budget exception.
+  prioritize(fingerprint:string): boolean {
+    if (!this.deps.enabled()) return false;
+    if ([...this.inFlight.values()].some(c=>c.fingerprint===fingerprint)) return true;
+    const entry = [...this.queue.values()].find(c=>c.fingerprint===fingerprint);
+    if (!entry) return false;
+    entry.requested = true;
+    void this.pump();
+    return true;
+  }
+
   async scan(
     channels: { id: string; items: NewsItem[] }[],
     hotKeys: string[],
+    requested?: string,
   ): Promise<void> {
     if (!this.deps.enabled()) { this.wasEnabled = false; return; }
     if (!this.budgetLoaded) await this.restoreBudget();
@@ -324,7 +337,7 @@ export class VerifyQueue {
     for (const [k, a] of this.lastAttempt) {
       if (now - a.at > 24 * 60 * 60_000) this.lastAttempt.delete(k);
     }
-    void this.pump();
+    if (!requested || !this.prioritize(requested)) void this.pump();
   }
 
   private effectiveTier(c: QueueCandidate, now: number): number {
@@ -335,6 +348,7 @@ export class VerifyQueue {
     const aged = (c: QueueCandidate) =>
       now - c.enqueuedAt > VERIFY_QUEUE_PARAMS.agingMs;
     return [...this.queue.values()].sort((a, b) =>
+      Number(!!b.requested) - Number(!!a.requested) ||
       this.effectiveTier(a, now) - this.effectiveTier(b, now) ||
       Number(a.demoted) - Number(b.demoted) ||
       // aging 升档者档内按入队时间优先于未升档者（防饿死）
@@ -547,11 +561,11 @@ export const verifyQueue = new VerifyQueue({
 });
 
 /** 刷新完成钩子/周期复扫入口：关闭时零执行。 */
-export async function scanVerifyQueue(): Promise<void> {
+export async function scanVerifyQueue(requested?:string): Promise<void> {
   if (!verifyQueueEnabled() || !snapshotProvider) return;
   try {
     const { channels, hotKeys } = await snapshotProvider();
-    await verifyQueue.scan(channels, hotKeys);
+    await verifyQueue.scan(channels, hotKeys, requested);
   } catch (err) {
     console.warn("[verify-queue] 扫描失败（跳过本轮）:", (err as Error).message);
   }

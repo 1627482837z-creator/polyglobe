@@ -10,6 +10,8 @@ export type ReaderState =
 
 export type NewsItem = {
   publicationId?: string;
+  storyId?: string;
+  previewExpiresAt?: string;
   /** 稳定 id：归一化后的原文/跳转 URL */
   id?: string;
   rank: number;

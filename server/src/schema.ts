@@ -189,6 +189,8 @@ export type CoverageLink = { url: string; title: string; source: string };
 export type NewsItem = {
   claimedPublisherUrl?: string;
   publicationId?: string;
+  storyId?: string;
+  previewExpiresAt?: string;
   /** Google News groups are discovery metadata, never this article's text.
    * Kept in the server snapshot, removed before sending the globe list. */
   coverage?: CoverageLink[];

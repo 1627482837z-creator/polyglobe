@@ -35,6 +35,48 @@ function result(overrides:Partial<ArticleResult>={},page=html,landing=url):Artic
 }
 const queued = ()=>buildCandidates(queueChannels(),[],new Map(),Date.now()).candidates;
 
+const feed = (at=Date.now()) => publicChannels(at,true).find(c=>c.channelId==="global")!.items;
+test("preview links require publisher alignment and cannot inherit a legacy full verdict",()=>{
+  const now=Date.now();
+  stage("global",[
+    {...item,publicationId:"old",readable:true,readerState:"verified-full",summary:"unattributed"},
+    {...item,title:"Different site",claimedPublisherUrl:"https://other.example.net"},
+    {...item,title:"Unknown source",claimedPublisherUrl:undefined},
+    {...item,title:"Invalid URL",url:"javascript:alert(1)",canonicalUrl:"javascript:alert(1)"},
+  ],now);
+  expect(feed(now)).toHaveLength(1);
+  const preview=feed(now)[0];
+  expect(preview.readerState).toBe("unverified");
+  expect(preview.publicationId).toBeUndefined();
+  expect(preview.summary).toBeUndefined();
+  expect(preview.readable).toBe(false);
+  expect(readPublished(preview.storyId!)).toBeNull();
+  expect(feed(now+DAY)).toHaveLength(0);
+});
+
+test("mixed lists promote verified articles without discarding previews",async()=>{
+  const id=await publish();
+  const second={...item,url:url+"-two",canonicalUrl:url+"-two",title:"New report about local elections"};
+  stage("global",[second,{...item,rank:2}],Date.now());
+  expect(feed().map(i=>i.publicationId)).toEqual([id,undefined]);
+  expect(feed()[1].storyId).toHaveLength(64);
+  expect(publicChannels().flatMap(c=>c.items)).toHaveLength(1);
+});
+
+test("limited preview retains only attributed feed text, wrong title disappears",async()=>{
+  stage("global",[{...item,summaryKind:"rss-description",summary:paragraphs[0]}],Date.now());
+  await expect(verifyCandidate(queued()[0],async()=>result({truncated:true}))).rejects.toThrow();
+  expect(feed()[0].readerState).toBe("summary-only");
+  expect(feed()[0].summary).toBe(paragraphs[0]);
+  sql.run("UPDATE vf_candidates SET reason='title-mismatch'");
+  expect(feed()).toHaveLength(0);
+});
+
+test("exact masthead suffix is cosmetic but changed figures are rejected",()=>{
+  expect(assess({...input,title:title+" ｜ "+source},result()).reason).toBe("pass");
+  expect(assess({...input,title:title+" 23"},result({title:title+" 24"})).reason).toBe("title-mismatch");
+});
+
 const blocks = paragraphs.map(p => "<p>"+p+"</p>").join("");
 
 function editionPage(source:string, link:string, site:string, metadata:unknown, change=(s:string)=>s,
@@ -155,6 +197,12 @@ function checkLayout(host:string, publisher:string, markup:string, overrides:Par
 test("China News keeps the entire dispatch, excluding only evidenced labels",()=>{
   const wrap = (body:string) => '<div class="content_maincontent_content"><div class="left_zw">'+body+'</div></div>';
   const check = (body:string) => checkLayout("chinanews.com.cn","中国新闻网",wrap(body));
+  const brief="<p>当地交通部门今天发布消息，经过连续数日的现场检修和安全测试，连接城区与工业园区的跨河大桥将于下周一上午恢复通行。</p>"+
+    "<p>工作人员表示，恢复通行后，沿线公交车将按照原定线路运行，具体班次和停靠站点将在周末公布，市民可以通过车站查询。</p>";
+  const credit='<div class="adEditor"><div class="left_name"><span>【编辑:张三】</span></div></div>';
+  expect(check(brief+credit).reason).toBe("pass");
+  expect(check(brief).reason).toBe("incomplete");
+  expect(check(brief+credit+"<p>未完成").reason).not.toBe("pass");
   const body = "<p><strong>视频丨"+title+"</strong></p>"+blocks.replace(/<\/p>$/, "(完)</p>")+
     '<div><img src="photo"></div><div class="pictext">Photo caption</div>'+
     '<div class="adEditor"><div class="left_name"><span>【编辑:张三】</span></div></div>';

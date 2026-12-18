@@ -61,6 +61,23 @@ const verdict = (key: string, over: Partial<ArticleVerdict> = {}): ArticleVerdic
 });
 
 describe("P0.2-2 验证队列", () => {
+  test("点击优先仅调整已入队项目，仍遵守刷新让行和域名限速",async()=>{
+    const {q,state}=harness();
+    const first="https://demo.example.com/first", second="https://demo.example.com/second";
+    state.refreshing=true;
+    await q.scan([ch("global",[
+      {...item(first),fingerprint:"one"} as NewsItem,
+      {...item(second),fingerprint:"two"} as NewsItem,
+    ])],[]);
+    expect(q.prioritize("unknown")).toBe(false);
+    expect(q.prioritize("two")).toBe(true);
+    await tick();
+    expect(state.dispatched).toEqual([]);
+    state.refreshing=false;
+    await q.pump();
+    await tick();
+    expect(state.dispatched).toEqual([second]);
+  });
   test("持续积压两天，滚动上限不突破且每小时都有派发", () => {
     const hour = 3600_000;
     const counts = Array(48).fill(0);

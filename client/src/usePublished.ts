@@ -1,15 +1,15 @@
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { GlobeData } from "./api";
 
 type Snapshot = Extract<GlobeData,{unchanged:false}> & {receivedAt?:number};
 const page = crypto.randomUUID();
 
-// Never use a mixed legacy snapshot, even briefly during a rolling restart.
+// Full text needs a live lease. Public links have their own bounded lifetime.
 export function usePublished(data:Snapshot|undefined) {
   const client = useQueryClient();
   const [live,setLive] = useState<string|null>(null);
-  const [expired,setExpired] = useState("");
+  const [clock,setClock] = useState(Date.now);
   useLayoutEffect(()=>{
     let timer:number;
     let current: EventSource | null = null;
@@ -53,21 +53,30 @@ export function usePublished(data:Snapshot|undefined) {
       document.removeEventListener("visibilitychange",resume);
     };
   },[client]);
-  const articles = data?.channels.flatMap(c=>c.items) ?? [];
-  const remaining = Math.min(...articles.map(a=>Date.parse(a.articleVerdictExpiresAt ?? "")))
+  const safe = useMemo(()=>{
+    if (!data?.serverTime || !data.receivedAt || (live && live !== data.version)) return;
+    const now = data.serverTime + Math.max(clock,Date.now()) - data.receivedAt;
+    return {...data,channels:data.channels.map(c=>({...c,items:c.items.filter(a=>{
+    if (a.publicationId) return live===data.version && a.readerState==="verified-full" &&
+      Date.parse(a.articleVerdictExpiresAt ?? "") > now;
+    return /^[a-f0-9]{64}$/.test(a.storyId ?? "") && /^https?:\/\//i.test(a.url) &&
+      ["unverified","verified-failed","summary-only"].includes(a.readerState ?? "") &&
+      Date.parse(a.previewExpiresAt ?? "") > now;
+    })}))};
+  },[data,live,clock]);
+  const articles = safe?.channels.flatMap(c=>c.items) ?? [];
+  const remaining = Math.min(...articles.map(a=>Date.parse((a.publicationId ? a.articleVerdictExpiresAt : a.previewExpiresAt) ?? "")))
     - (data?.serverTime ?? 0) - (Date.now() - (data?.receivedAt ?? 0));
   useEffect(()=>{
     if (!data || !Number.isFinite(remaining)) return;
     const timer = window.setTimeout(()=>{
-      setExpired(data.version);
+      setClock(Date.now());
       void client.invalidateQueries({queryKey:["globe"]});
     },Math.max(0,remaining));
     return ()=>window.clearTimeout(timer);
   },[client,data,remaining]);
-  if (!navigator.onLine || !data || !data.serverTime || !live || live !== data.version ||
-      expired === data.version || !(remaining>0) ||
-      articles.some(a=>!a.publicationId || a.readerState!=="verified-full")) return undefined;
-  return data;
+  if (!navigator.onLine || !(remaining>0)) return undefined;
+  return safe;
 }
 
 // One anonymous impression per publication and page, only when visible.

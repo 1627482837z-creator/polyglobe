@@ -9,7 +9,7 @@ import {
   refreshNews,
   candidateSnapshot,
   shouldEntryRefresh,
-  shouldFallbackToCandidates,
+
   shouldKeepOldSnapshot,
   ENTRY_REFRESH_MIN_INTERVAL_MS,
 } from "./news";
@@ -389,12 +389,6 @@ describe("首访刷新节流 shouldEntryRefresh（2026-12-17 取消周期自动�
 });
 
 describe("近空保护（2026-12-18 列表无数据事故）", () => {
-  test("候选充足而已发布近空 → 回退候选列表", () => {
-    expect(shouldFallbackToCandidates(2, 525)).toBe(true);
-    expect(shouldFallbackToCandidates(198, 529)).toBe(false);
-    expect(shouldFallbackToCandidates(0, 50)).toBe(false);
-    expect(shouldFallbackToCandidates(60, 525)).toBe(false);
-  });
   test("刷新结果骤降 → 保留旧快照", () => {
     expect(shouldKeepOldSnapshot(22, 2)).toBe(true);
     expect(shouldKeepOldSnapshot(22, 15)).toBe(false);

@@ -526,6 +526,9 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
 }
 .badge-external { color: var(--secondary); background: var(--solid-2); }
 .badge-pending { color: var(--accent); background: var(--selected); }
+.reader-preview { padding-block: 1rem; line-height: 1.75; overflow-wrap: anywhere; }
+.reader-preview p[role=status] { color: var(--secondary); font-size: .95rem; }
+.reader-preview a.btn { display: inline-flex; min-height: 44px; align-items: center; color: var(--accent); background: var(--selected); white-space: normal; max-width: 100%; }
 .badge-summary { color: var(--warm); background: var(--warm-bg); }
 .badge-readable { color: var(--success); background: var(--success-bg); }
 .badge-failed { color: var(--danger); background: var(--danger-bg); }

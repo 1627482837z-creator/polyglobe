@@ -177,9 +177,13 @@ function fmtTleAge(ms?: number): string {
 }
 
 function fullReadHint(item: NewsItem) {
+  if (!item.publicationId) return item.readerState==="unverified" ? "点击优先验证，可直接前往原文" : "站内暂无全文，可前往原文";
   return "正文已验证并缓存 · " + fmtTime(item.articleCheckedAt);
 }
 function ReaderStateBadge({item}: {item:NewsItem}) {
+  if (!item.publicationId) return <span className={item.readerState==="unverified" ? "badge-pending" : "badge-summary"} title={fullReadHint(item)}>
+    {item.readerState==="unverified" ? "待验证" : item.summary ? "摘要与原文" : "原文阅读"}
+  </span>;
   return <span className="badge-readable" title={fullReadHint(item)}>已验证全文</span>;
 }
 
@@ -220,7 +224,8 @@ export default function App() {
   const [reader, setReader] = useState<{
     item: NewsItem;
     channelId?: string;
-    status: "loading" | "ready" | "error";
+    status: "loading" | "ready" | "error" | "preview";
+    queued?: boolean;
     article?: Article;
     error?: string;
     failureCode?: string;
@@ -346,7 +351,8 @@ export default function App() {
   });
   const data = usePublished(globeQuery.data);
   useExposures(data?.version);
-  const channels: Channel[] = data?.channels ?? [];
+  const shells = useMemo(()=>globeQuery.data?.channels.map(c=>({...c,items:[],hasNew:false,newUrls:[],newCount:0})) ?? [],[globeQuery.data]);
+  const channels: Channel[] = data?.channels ?? shells;
 
   const issQuery = useQuery({
     queryKey: ["iss"],
@@ -473,6 +479,17 @@ export default function App() {
         });
       }
       const request = ++articleRequest.current;
+      if (!item.publicationId) {
+        setReader({item,channelId,status:"preview"});
+        if (item.storyId && item.readerState==="unverified") {
+          void fetch("/api/reading-priority?story="+encodeURIComponent(item.storyId),{method:"POST"})
+            .then(r=>r.json()).then(result=>{
+              if(request===articleRequest.current && result.queued)
+                setReader(prev=>prev?.status==="preview" ? {...prev,queued:true} : prev);
+            }).catch(()=>{ /* Original link stays available. */ });
+        }
+        return;
+      }
       setReader({ item, channelId, status: "loading" });
       fetchArticle(item, opts)
         .then((article) => {
@@ -668,7 +685,14 @@ export default function App() {
   }, [reader]);
   const renderDetailChannel = detailChannel ?? channels.find(c=>c.id===lastDetailChannelRef.current?.id);
   const current = reader ?? lastReaderRef.current;
-  const renderReader = current && channels.some(c=>c.items.some(i=>i.publicationId===current.item.publicationId)) ? current : null;
+  const liveItem = current && channels.find(c=>c.id===current.channelId)?.items.find(i=>
+    current.item.publicationId ? i.publicationId===current.item.publicationId :
+      !!current.item.storyId && i.storyId===current.item.storyId);
+  const renderReader = liveItem && current ? {...current,item:liveItem} : null;
+  useEffect(()=>{
+    if (reader?.status==="preview" && liveItem?.publicationId)
+      openArticle(liveItem,{channelId:reader.channelId,track:false});
+  },[liveItem,reader,openArticle]);
   useLayoutEffect(()=>{
     if (data && reader && !renderReader) {
       articleRequest.current++;
@@ -1206,6 +1230,7 @@ export default function App() {
   const issPos = useMemo(()=>iss?.available ? { lat: iss.lat, lon: iss.lon } : null,[iss]);
 
   const totalItems = channels.reduce((n, c) => n + c.items.length, 0);
+  const fullCount = channels.reduce((n,c)=>n+c.items.filter(i=>i.publicationId).length,0);
 
   // ---------- 悬停迷你对照：保守同题匹配（不做全量聚类）----------
   // 同归一化 URL，或标题归一化后相同/高度相似（字符 bigram Jaccard ≥0.85），
@@ -1336,7 +1361,7 @@ export default function App() {
           <span className="brand-meta">
             {data ? (
               <>
-                <CountUp value={channels.length} /> 个频道 · <CountUp value={totalItems} /> 条头条
+                <CountUp value={channels.length} /> 个频道 · <CountUp value={totalItems} /> 条头条 · {fullCount} 篇站内全文
               </>
             ) : (
               "加载中…"
@@ -1413,7 +1438,7 @@ export default function App() {
 
 
       {!globeQuery.isLoading && data && !data.pending && totalItems === 0 && (
-        <div className="notice" role="status">暂无通过全文验证的报道，验证完成后会自动显示。</div>
+        <div className="notice" role="status">暂无可展示的报道，新闻更新后会自动显示。</div>
       )}
 
       {/* 移动端抽屉遮罩：点遮罩关闭任一抽屉；窄屏时 z-index 62，高于顶栏（60）、低于侧栏抽屉（65）。
@@ -1434,6 +1459,7 @@ export default function App() {
         <GlassCard {...panelGlass} className={`sidebar left rounded-panel ${prefs.leftCollapsed && !mobileLeftOpen ? "collapsed" : ""} ${mobileLeftOpen ? "mobile-open" : ""}`} role="complementary" aria-label="频道与图层">
           <div className="sidebar-head">
             <span>{desktop ? "国家频道" : "频道与图层"}</span>
+            {!desktop && <small>{totalItems} 条 · {fullCount} 篇站内全文</small>}
             <button
               className="icon-btn"
               onClick={() =>
@@ -1527,7 +1553,7 @@ export default function App() {
                   );
                 })}
                 {visibleChannels.length === 0 && !globeQuery.isLoading && (
-                  <div className="empty">没有匹配的频道</div>
+                  <div className="empty">{channels.length ? "没有匹配的频道" : "正在连接频道…"}</div>
                 )}
               </div>
               <div className="sidebar-foot">
@@ -1669,7 +1695,7 @@ export default function App() {
                   </button>
                 ))}
                 {!globalChannel && <div className="empty">暂无数据</div>}
-                {globalChannel && !globalChannel.items.length && <div className="empty">暂无已验证的全球头条</div>}
+                {globalChannel && !globalChannel.items.length && <div className="empty">暂无全球头条</div>}
                 {globalChannel && globalChannel.items.length>0 && globalItems.length === 0 && (
                   <div className="empty">当前时间筛选下无条目
                     <button type="button" className="chip" onClick={() => updateFilter({ time: "all" })}>清除时间筛选</button>
@@ -1789,8 +1815,8 @@ export default function App() {
                   )}
                 </h2>
                 <div className="detail-meta">
-                  更新于 {fmtTime(renderDetailChannel.fetchedAt)} · {renderDetailChannel.en}
-                  {" · 仅展示已验证全文"}
+                  {renderDetailChannel.fetchedAt && <>更新于 {fmtTime(renderDetailChannel.fetchedAt)} · </>}{renderDetailChannel.en}
+                  {" · "+renderDetailChannel.items.filter(i=>i.publicationId).length+" 篇站内全文"}
                   {targetLang !== "orig" && <> · {translateRateText}</>}
                 </div>
                 {renderDetailChannel.supplyLimited && (
@@ -1800,10 +1826,10 @@ export default function App() {
                 )}
                 <div className="detail-filters">
                   <div className="filter-row" role="group" aria-label="排序">
-                    {([["readable", "默认排序"], ["rank", "按排名"], ["latest", "最新"]] as const).map(([v, label]) => (
+                    {([["readable", "全文优先"], ["rank", "按排名"], ["latest", "最新"]] as const).map(([v, label]) => (
                       <button key={v} type="button" className={`chip ${newsFilter.sort === v ? "active" : ""}`}
                         aria-pressed={newsFilter.sort === v} onClick={() => updateFilter({ sort: v })}
-                        title={v === "readable" ? "仅展示已验证全文" : v === "latest" ? "仅 exact 时间参与新旧排序，其余沉底" : undefined}>{label}</button>
+                        title={v === "readable" ? "站内全文排在前面" : v === "latest" ? "按发布时间排序" : undefined}>{label}</button>
                     ))}
                     <span className="filter-count">筛后 {detailItems.length} / 共 {detailFilterResult.total} 篇</span>
                     {isFilterActive(newsFilter) && (
@@ -1907,7 +1933,7 @@ export default function App() {
                 {renderReader.channelId ? (channels.find(c => c.id === renderReader.channelId)?.name ?? renderReader.channelId) + "频道" : "站内阅读"}
               </span>
               <span role="status">
-                {renderReader.status==="ready" ? "已验证全文" : renderReader.status==="error" ? "暂不可读" : "正在读取缓存"}
+                {renderReader.status==="preview" ? "原文阅读" : renderReader.status==="ready" ? "已验证全文" : renderReader.status==="error" ? "暂不可读" : "正在读取缓存"}
               </span>
               <button type="button" className="btn small reader-size" aria-pressed={largeText}
                 aria-label="大字阅读" title="大字阅读" onClick={() => setLargeText(v => !v)}>大字</button>
@@ -2041,7 +2067,13 @@ export default function App() {
                     </div>
                   </>
                 )}
-                {renderReader.status==="error" && <div role="alert" className="reader-error">此报道暂不可用，请返回列表。</div>}
+                {(renderReader.status==="preview" || renderReader.status==="error") && <section className="reader-preview">
+                  {renderReader.item.summary && <><strong>媒体摘要</strong><p dir="auto">{renderReader.item.summary}</p></>}
+                  <p role="status">{renderReader.item.readerState==="unverified"
+                    ? renderReader.queued ? "已优先排队。全文验证通过后将在这里显示。" : "全文待验证，可先前往媒体网站阅读。"
+                    : "站内暂时没有可用全文，原文可能需要登录或订阅。"}</p>
+                  <a className="btn" href={renderReader.item.url} target="_blank" rel="noopener noreferrer">打开原文 ↗ · {renderReader.item.sourceDomain}</a>
+                </section>}
               </div>
             </div>
             {/* 移动端卡死修复：阅读弹窗底部关闭按钮不分状态（加载中/失败态

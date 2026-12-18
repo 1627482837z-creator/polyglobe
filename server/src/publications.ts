@@ -3,7 +3,8 @@ import { ArticleError, fetchArticle, type ArticleResult } from "./article";
 import { getFreshVerdict } from "./articleVerdicts";
 import { realUrlKey, clusterChannels } from "./events";
 import { CHANNELS } from "./channels";
-import { normalizeUrl } from "./rss";
+import { cleanFeedSummary, normalizeUrl } from "./rss";
+import { publisherLink } from "./publicationGate";
 import { assess, DAY, digest, fingerprint, POLICY, type Candidate } from "./publicationGate";
 import { currentEditionProof } from "./publisherIdentity";
 import type { NewsItem } from "./schema";
@@ -25,7 +26,10 @@ export function stage(channel: string, items: NewsItem[], seen: number) {
       const fp = fingerprint(c);
       add.run(fp,c.url_key,c.title,c.source,c.claim,seen,key ? null : "unresolved");
       const { rank, url, publishedAt, publishedAtKind, publishedAtPrecision, urlSource, canonicalUrl, originalUrl } = item;
-      link.run(channel,fp,JSON.stringify({ rank,url,publishedAt,publishedAtKind,publishedAtPrecision,urlSource,canonicalUrl,originalUrl }),seen);
+      const summary = (item.summaryKind === "rss-description" || item.summaryKind === "rss-content") &&
+        cleanFeedSummary(item.summary ?? null, item.title, item.source);
+      link.run(channel,fp,JSON.stringify({ rank,url,publishedAt,publishedAtKind,publishedAtPrecision,urlSource,canonicalUrl,originalUrl,
+        summary:summary || undefined,summaryKind:summary ? item.summaryKind : undefined }),seen);
     }
   })();
 }
@@ -53,7 +57,10 @@ function valid(r: Publication) {
     return currentEditionProof(r.source,p.publisher,p.editionProof) &&
       p.full === true && /^[a-f0-9]{64}$/.test(p.completeTextHash) &&
       p.landing && p.title && p.publisher && p.strategy && p.score >= .82 &&
-      p.paragraphs >= 3 && p.chars >= 220 && p.pollution === 0 && p.hash?.length === 64 &&
+      ((p.paragraphs >= 3 && p.chars >= 220) ||
+        (r.source === "中国新闻网" && p.strategy === "dom-publisher:chinanews.com.cn" &&
+         p.shortDispatch === "chinanews-editor-v1" && p.paragraphs >= 2 && p.chars >= 95)) &&
+      p.pollution === 0 && p.hash?.length === 64 &&
       r.expires <= r.checked + DAY;
   } catch { return false; }
 }
@@ -148,7 +155,7 @@ export function markPublishedRead(channel:string) {
   return sql.run("UPDATE vf_publications SET unread=0 WHERE unread=1 AND fingerprint IN (SELECT fingerprint FROM vf_members WHERE channel='global')").changes ? 1 : 0;
 }
 
-export function publicChannels(now=Date.now()) {
+export function publicChannels(now=Date.now(), includeLinks=false) {
   const groups = new Map(CHANNELS.map(ch => [ch.id, [] as NewsItem[]]));
   const unread = new Set<string>();
   const rows = eligible(now);
@@ -156,7 +163,7 @@ export function publicChannels(now=Date.now()) {
     const m = JSON.parse(r.metadata);
     const expires = Math.min(r.expires,r.seen+DAY);
     const item: NewsItem = {
-      rank:m.rank, title:r.title, source:r.source, url:r.url_key, id:r.id, publicationId:r.id,
+      rank:m.rank, title:r.title, source:r.source, url:r.url_key, id:r.id, publicationId:r.id, storyId:r.fingerprint,
       originalUrl:r.url_key,canonicalUrl:r.url_key,sourceDomain:new URL(r.url_key).hostname,
       publishedAt:m.publishedAt,publishedAtKind:m.publishedAtKind,publishedAtPrecision:m.publishedAtPrecision,
       urlStatus:"resolved",urlSource:m.urlSource, readerState:"verified-full",readable:true, articleReadable:true,
@@ -165,6 +172,29 @@ export function publicChannels(now=Date.now()) {
     };
     groups.get(r.channel)?.push(item);
     if (r.channel === "global" && r.unread) unread.add(r.id);
+  }
+  if (includeLinks) {
+    const ready = new Set(rows.map(r=>r.fingerprint));
+    const candidates = sql.query("SELECT c.*,m.*"+members+"WHERE m.seen>? ORDER BY m.rowid").all(now-DAY) as Member[];
+    for (const r of candidates) {
+      if (ready.has(r.fingerprint) || r.fingerprint !== fingerprint(r) ||
+          /mismatch|conflict|unresolved|integrity|not-found|unsafe|invalid-url|foreign-text/.test(r.reason ?? "")) continue;
+      const m = JSON.parse(r.metadata);
+      const url = publisherLink(r,m.canonicalUrl || m.originalUrl || m.url);
+      if (!url) continue;
+      const limited = r.retry_at > now;
+      groups.get(r.channel)?.push({
+        rank:m.rank, title:r.title, source:r.source, storyId:r.fingerprint,
+        url, originalUrl:url, canonicalUrl:url, sourceDomain:new URL(url).hostname,
+        publishedAt:m.publishedAt,publishedAtKind:m.publishedAtKind,publishedAtPrecision:m.publishedAtPrecision,
+        urlStatus:"resolved", readable:false, articleReadable:false,
+        readerState:limited ? (m.summary ? "summary-only" : "verified-failed") : "unverified",
+        summary:m.summary, summaryKind:m.summaryKind,
+        previewExpiresAt:new Date(Math.min(r.seen+DAY,limited ? r.retry_at : Infinity)).toISOString(),
+      });
+    }
+    const tier = (i:NewsItem) => i.publicationId ? 0 : i.readerState==="unverified" ? 1 : 2;
+    for (const items of groups.values()) items.sort((a,b)=>tier(a)-tier(b)||a.rank-b.rank);
   }
   const clustered = clusterChannels(Array.from(groups,([channelId,items])=>({channelId,items})));
   return clustered.map(({channelId,items}) => ({
@@ -196,10 +226,12 @@ export function publicationStats(now=Date.now()) {
   const failures:Record<string,number> = {};
   for(const r of rows) if(r.reason && r.reason!=="pass") failures[r.reason]=(failures[r.reason]??0)+1;
   const live = new Set(eligible(now).map(r=>r.fingerprint));
-  const listed = publicChannels(now).flatMap(c=>c.items);
+  const all = publicChannels(now,true).flatMap(c=>c.items);
+  const listed = all.filter(i=>i.publicationId);
   const exposed = new Set((sql.query("SELECT DISTINCT publication FROM vf_exposure WHERE seen>?").all(now-DAY) as {publication:string}[]).map(r=>r.publication));
   const aggregate = sql.query("SELECT COUNT(*) AS discovered,COUNT(DISTINCT url_key) AS distinctUrls FROM vf_candidates").get();
-  return {policy:POLICY,scope:"active-24h",aggregate,unresolved:rows.filter(r=>r.reason==="unresolved").length,
+  return {policy:POLICY,scope:"active-24h",aggregate,headlines:all.length,originalLinks:all.length-listed.length,
+    unresolved:rows.filter(r=>r.reason==="unresolved").length,
     pending:rows.filter(r=>!r.reason).length,stale:rows.filter(r=>r.reason==="pass" && !live.has(r.fingerprint)).length,
     collected:rows.length,checked:rows.filter(r=>r.reason && r.reason!=="unresolved").length,
     passed:rows.filter(r=>r.reason==="pass").length,publishable:live.size,listed:listed.length,

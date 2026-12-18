@@ -178,46 +178,9 @@ export function deriveChannelSource(items: NewsItem[]): ChannelSource {
   return items[0]?.urlSource === "gdelt" ? "gdelt" : "google-news";
 }
 
-/** 读库拼装当前快照。hasNew 以未读新内容集合为准（单点事实来源）。 */
-/**
- * 近空发布保护（2026-12-18 线上事故）：Verified First 发布门上线后，
- * 候选池 525 条、已发布仅 2 条（门通过率 2/101 且验证日预算耗尽），
- * 新闻列表近乎全空。发布门本身保留；但当候选池充足（≥100 条）而
- * 已发布不足候选池 10% 时，列表回退到候选快照（条目带原有诚实
- * readerState，未验证就是未验证，不冒充已验证），避免整站无数据。
- * 候选池小（新装/测试）时不回退，维持发布门语义。
- */
-export function shouldFallbackToCandidates(published: number, candidates: number): boolean {
-  return candidates >= 100 && published < candidates * 0.1;
-}
-
 /** 刷新近空保护：旧快照充足时，新结果骤降到不足三成则保留旧快照。 */
 export function shouldKeepOldSnapshot(oldCount: number, newCount: number): boolean {
   return oldCount >= 10 && newCount < Math.max(3, oldCount * 0.3);
-}
-
-function candidateRows() {
-  const snap = sqliteDb.query(
-    "SELECT channel_id,items_json,fetched_at,new_urls_json FROM channel_snapshots",
-  ).all() as {channel_id:string;items_json:string;fetched_at:number;new_urls_json:string}[];
-  const byId = new Map(snap.map(r => [r.channel_id, r]));
-  const raw = CHANNELS.map(ch => {
-    const row = byId.get(ch.id);
-    const items: NewsItem[] = row ? JSON.parse(row.items_json) : [];
-    for (const it of items) delete it.coverage;
-    return { channelId: ch.id, items, row };
-  });
-  const clustered = clusterChannels(raw.map(({channelId,items}) => ({channelId,items})));
-  return clustered.map(({channelId,items}, idx) => {
-    const row = raw[idx].row;
-    const remaining = new Set(items.map(i => normalizeUrl(i.url)));
-    return {
-      channelId,
-      items: items.map((it,i) => ({...it, rank:i+1})),
-      newUrls: channelId === NEW_ONLY_CHANNEL_ID && row
-        ? parseNewUrls(row.new_urls_json).filter(u => remaining.has(u)) : [],
-    };
-  });
 }
 
 // Cache only the light projection. Invalidate on local writes, commits by
@@ -226,23 +189,15 @@ let projection: {stamp:string; version:string; at:number; until:number; rows:Ret
 export function getGlobeData(since?:string,now=Date.now()):GlobeData {
   const stamp = JSON.stringify(sqliteDb.query("SELECT total_changes(),data_version FROM pragma_data_version").get());
   if (!projection || stamp!==projection.stamp || now<projection.at || now>=projection.until) {
-    let rows = publicChannels(now);
-    const published = rows.reduce((n,c)=>n+c.items.length,0);
-    const cand = sqliteDb.query(
-      "SELECT COUNT(*) AS n FROM vf_members WHERE seen>?",
-    ).get(now - 24*3600*1000) as {n:number};
-    if (shouldFallbackToCandidates(published, cand.n)) {
-      console.warn(`[news] published ${published}/${cand.n} near-empty, falling back to candidate snapshot list`);
-      rows = candidateRows();
-    }
-    const dates = rows.flatMap(c=>c.items.map(i=>Date.parse(i.articleVerdictExpiresAt!))).filter(Number.isFinite);
+    const rows = publicChannels(now,true);
+    const dates = rows.flatMap(c=>c.items.map(i=>Date.parse(i.articleVerdictExpiresAt ?? i.previewExpiresAt!))).filter(Number.isFinite);
     projection = {stamp,rows,at:now,until:dates.length?Math.min(...dates):now+60_000,version:digest(JSON.stringify(rows))};
   }
   const {rows,version} = projection;
   if (version === since) return { unchanged:true,version };
   const channels = rows.map(({channelId,items,newUrls}) => {
     const {id,name,en,kind,lat,lon,lang,supplyLimited} = CHANNEL_MAP[channelId];
-    const fetchedAt = items.map(i=>i.articleCheckedAt!).sort().at(-1) ?? "";
+    const fetchedAt = items.map(i=>i.articleCheckedAt).filter(Boolean).sort().at(-1) ?? "";
     return {id,name,en,kind,lat,lon,lang,supplyLimited,fetchedAt,items,newUrls,
       newCount:newUrls.length, hasNew:!!newUrls.length,source:deriveChannelSource(items)};
   });

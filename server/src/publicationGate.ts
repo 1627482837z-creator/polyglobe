@@ -29,6 +29,22 @@ for (const entry of Object.values(DIRECT_RSS_SOURCES).flat()) {
 }
 const compact = (s: string) => s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
 const same = (a: string, b: string) => ["alias", "consistent"].includes(domainConsistency(a,b));
+
+// Link eligibility is narrower than arbitrary RSS URLs. No body is implied.
+export function publisherLink(c: Candidate, raw: string) {
+  try {
+    const url = new URL(raw);
+    const host = hostOf(raw);
+    const claim = hostOf(c.claim);
+    if (!host || !c.title.trim() || !c.source.trim() || !/^https?:$/.test(url.protocol) ||
+        url.username || url.password || url.port || !/\.[a-z]{2,}$/i.test(host) ||
+        host === "news.google.com" || /\.(local|internal|localhost)$/.test(host) ||
+        normalizeUrl(raw) !== c.url_key || (c.claim && (!claim || !same(host,claim)))) return;
+    const registered = registry.get(c.source);
+    if (registered ? !registered.some(d=>same(host,d)) : !claim) return;
+    return url.href;
+  } catch { return; }
+}
 const paywall = /购买后阅读|会员专享|解锁全文|有料記事|구독자 전용|contenu réservé aux abonnés|réservé aux abonnés|solo para suscriptores|nur für abonnenten|только для подписчиков|subscriber exclusive|please (?:log|sign) in to|订阅后|付费阅读|登录后阅读|subscribe (?:now )?to (?:read|continue|unlock)|subscriber[s -]only|sign in to (?:read|continue)|unlock (?:this|the) article|already a subscriber|register to continue/i;
 const junk = /^(?:advertisement|skip to content|related (?:news|stories)|recommended|most read|read more|click here|sign up for|accept all cookies|copyright|关注我们|点击查看|广告|推荐阅读|相关推荐|热门新闻|责任编辑|版权声明|返回首页)|(?:window\.|document\.|function\s*\(|<script|enable javascript|verify you are human|continue reading|\uFFFD)/i;
 
@@ -83,12 +99,19 @@ export function assess(c: Candidate, a: ArticleResult) {
   // A copied headline prefix alone must not match an unrelated page.
   const heading = doc.querySelector("article h1,main h1")?.textContent?.trim() || doc.querySelector("h1")?.textContent?.trim();
   const title = heading || meta("og:title");
-  const score = title && Math.min(titleMatchScore(c.title,title) ?? 0,
-    titleMatchScore(compact(c.title),compact(title)) ?? 0);
-  if (!title || !score || score < 0.82 || compact(c.title).length < 6 ||
-      [title, meta("og:title"), a.title].some(t => t && (!titlesMatch(c.title,t) ||
-        (titleMatchScore(c.title,t) ?? 0) < .72 ||
-        (c.title.match(/\d+/g) ?? []).join() !== (t.match(/\d+/g) ?? []).join()))) return { reason: "title-mismatch" } as const;
+  const headline = (s:string) => {
+    const value = s.normalize("NFKC").trim();
+    const suffix = /(?:\s+[-–—]\s+|\s*\|\s*)([^|]+)$/.exec(value);
+    return suffix && suffix[1].trim() === c.source.normalize("NFKC")
+      ? value.slice(0,suffix.index).trim() : value;
+  };
+  const expected = headline(c.title);
+  const score = title && Math.min(titleMatchScore(expected,headline(title)) ?? 0,
+    titleMatchScore(compact(expected),compact(headline(title))) ?? 0);
+  if (!title || !score || score < 0.82 || compact(expected).length < 6 ||
+      [title, meta("og:title"), a.title].some(t => t && (!titlesMatch(expected,headline(t)) ||
+        (titleMatchScore(expected,headline(t)) ?? 0) < .72 ||
+        (expected.match(/\d+/g) ?? []).join() !== (headline(t).match(/\d+/g) ?? []).join()))) return { reason: "title-mismatch" } as const;
 
   if (/["']isAccessibleForFree["']\s*:\s*["']?false/i.test(page.html) ||
       doc.querySelector('[itemprop="isAccessibleForFree"][content="false" i], [data-paywall="true"],.paywall,#paywall,[rel="next"]')) {
@@ -111,6 +134,12 @@ export function assess(c: Candidate, a: ArticleResult) {
   }
   doc.querySelectorAll("script,style,template,noscript").forEach(el => el.remove());
   if (paywall.test(doc.body?.textContent ?? "")) return {reason:"paywall"} as const;
+  // Record the end marker before the publisher parser removes the editor credit.
+  const editor = actual === "chinanews.com.cn" &&
+    doc.querySelector(".content_maincontent_content > .left_zw > div.adEditor");
+  const signed = !!editor && !!editor.querySelector(".left_name > span") &&
+    (!editor.nextElementSibling || editor.nextElementSibling.matches("div#function_code_page:empty:last-child")) &&
+    /^【编辑[:：]\p{Script=Han}{2,6}】$/u.test(editor.textContent?.trim() ?? "");
   const region = publisherBody(doc, actual);
   if (region && "reason" in region) return region;
   if (region && region.publisher !== c.source) return {reason:"publisher-conflict"} as const;
@@ -161,7 +190,11 @@ export function assess(c: Candidate, a: ArticleResult) {
   const body = compact(visible);
   const chars = compact(prose).length;
   // A single Han character in a Korean article must not trigger the Chinese minimum.
-  if (paragraphs.length < 3 || chars < (!edition && /\p{Script=Han}/u.test(prose) ? 220 : 540) ||
+  const shortDispatch = signed && region?.publisher === "中国新闻网" &&
+    paragraphs.length >= 2 && (paragraphs.length < 3 || chars < 220) &&
+    chars >= 95 && (prose.match(/\p{Script=Han}/gu) ?? []).length >= 75 &&
+    paragraphs.every(p => /[。！？](?:[”’]|[(（]完[）)])?$/u.test(p) && compact(p).length >= 20);
+  if ((!shortDispatch && (paragraphs.length < 3 || chars < (!edition && /\p{Script=Han}/u.test(prose) ? 220 : 540))) ||
       !/[。！？.!?।؟]["'’”）)]?$/.test(prose) || /(?:…|\.\.\.)["'’”]?$/.test(prose) ||
       chars < body.length * .65 || chars > 60000 || paragraphs.length > 60) return { reason: "incomplete" } as const;
   let offset = 0;
@@ -192,6 +225,7 @@ export function assess(c: Candidate, a: ArticleResult) {
   const article = { ...a, paragraphs, title, source: c.source, images: [] };
   return { reason: "pass", article, proof: {
     ...(edition ? { editionProof: EDITION_PROOF } : {}),
+    ...(shortDispatch ? { shortDispatch: "chinanews-editor-v1" } : {}),
     landing: page.landing, publisher: site ?? c.source, title, score, strategy: a.extraction.strategy,
     chars, paragraphs: paragraphs.length, pollution: 0, full: true, completeTextHash: digest(exact(lead ?? "") + sourceText),
   }} as const;
