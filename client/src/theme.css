@@ -885,3 +885,9 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
   .app-space-view .space-view-toggle { top: max(12px, env(safe-area-inset-top)); bottom: auto; }
   .space-view-hint { display: none; }
 }
+
+/* 文章搜索结果（2026-12-18）：左栏内列命中文章，移动端不横溢 */
+.channel-list .search-result { width: 100%; box-sizing: border-box; margin-bottom: 6px; }
+.channel-list .search-result .stream-title { overflow-wrap: anywhere; }
+.channel-list .search-result .stream-meta { overflow-wrap: anywhere; }
+.channel-list .empty .chip { display: block; margin: var(--space-2) auto 0; }

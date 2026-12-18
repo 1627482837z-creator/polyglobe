@@ -1242,6 +1242,34 @@ export default function App() {
     [effectiveHasNew],
   );
 
+  // 文章搜索（2026-12-18 Ethan 拍板）：有搜索词时直接列命中文章，
+  // 匹配标题/译文标题/来源/摘要/频道名；同文多频道去重（优先国家频道）；
+  // 标题命中优先，其次按发布时间新→旧；上限 50 条并明示总命中数。
+  const searchResults = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return { total: 0, rows: [] as { item: NewsItem; channel: Channel }[] };
+    const byKey = new Map<string, { item: NewsItem; channel: Channel; titleHit: boolean }>();
+    for (const c of channels) {
+      const channelHit = c.name.toLowerCase().includes(q) || c.en.toLowerCase().includes(q);
+      for (const it of c.items) {
+        const tr = translations[it.url];
+        const titleHit = it.title.toLowerCase().includes(q) ||
+          (tr?.status === "ok" && tr.text.toLowerCase().includes(q));
+        if (!titleHit && !channelHit &&
+            !it.source.toLowerCase().includes(q) &&
+            !(it.summary ?? "").toLowerCase().includes(q)) continue;
+        const key = it.storyId || it.publicationId || it.url;
+        const prev = byKey.get(key);
+        if (!prev || (prev.channel.id === "global" && c.id !== "global"))
+          byKey.set(key, { item: it, channel: c, titleHit: titleHit || !!prev?.titleHit });
+      }
+    }
+    const all = [...byKey.values()].sort((a, b) =>
+      Number(b.titleHit) - Number(a.titleHit) ||
+      (Date.parse(b.item.publishedAt ?? "") || 0) - (Date.parse(a.item.publishedAt ?? "") || 0));
+    return { total: all.length, rows: all.slice(0, 50) };
+  }, [channels, query, translations]);
+
   const visibleChannels = nearOnly ? filteredChannels.filter(c=>near.includes(c.id)) : filteredChannels;
   const renderChannel = (c: Channel, idx: number) => (
     <div
@@ -1577,7 +1605,7 @@ export default function App() {
                     if (e.key === "Enter") commitSearch();
                     if (e.key === "Escape" && query) { e.stopPropagation(); setQuery(""); }
                   }}
-                  placeholder="搜索国家或头条…"
+                  placeholder="搜索文章、来源或国家…"
                   aria-label="搜索"
                 />
                 <button className="btn small" onClick={commitSearch}>搜索</button>
@@ -1628,7 +1656,30 @@ export default function App() {
                     </button>
                   </div>
                 )}
-                {Array.from(groups, ([region, rows]) => {
+                {searching && !globeQuery.isLoading && (
+                  <section className="region" aria-label="文章搜索结果">
+                    <div role="status" className="region-title">
+                      文章搜索结果 · 共命中 {searchResults.total} 篇{searchResults.total > searchResults.rows.length ? `，显示前 ${searchResults.rows.length} 篇` : ""}
+                    </div>
+                    {searchResults.rows.map(({ item: it, channel: c }) => (
+                      <button key={(it.storyId || it.url) + c.id} type="button" className="stream-item search-result"
+                        onClick={() => openArticle(it, { channelId: c.id })} title={fullReadHint(it)}>
+                        <span className="stream-body">
+                          <span className="stream-title">{renderTitle(it)}</span>
+                          <span className="stream-meta">
+                            <ReaderStateBadge item={it} /> {c.name}频道 · <span className="stream-source">{it.source}</span> · {fmtItemTime(it)}{relativeTime(it) ? ` · ${relativeTime(it)}` : ""}
+                          </span>
+                        </span>
+                      </button>
+                    ))}
+                    {searchResults.total === 0 && (
+                      <div className="empty">没有匹配的文章，换个关键词试试
+                        <button type="button" className="chip" onClick={() => setQuery("")}>清除搜索</button>
+                      </div>
+                    )}
+                  </section>
+                )}
+                {!searching && Array.from(groups, ([region, rows]) => {
                   if (!region) return rows.map(renderChannel);
                   const open = searching || !folded[region];
                   return (
@@ -1645,7 +1696,7 @@ export default function App() {
                     </section>
                   );
                 })}
-                {visibleChannels.length === 0 && !globeQuery.isLoading && (
+                {!searching && visibleChannels.length === 0 && !globeQuery.isLoading && (
                   <div className="empty">{channels.length ? "没有匹配的频道" : "正在连接频道…"}</div>
                 )}
               </div>
