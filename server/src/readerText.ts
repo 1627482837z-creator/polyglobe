@@ -114,7 +114,8 @@ const TAIL_HEADING_RE =
 
 export function isShareOrPaywallNotice(t: string): boolean {
   if (t.length > 80) return false;
-  return /^(分享让更多人看到|分享到|この記事をシェア|記事をシェア|share this (?:article|story)|기사 공유|공유하기)/i.test(t) ||
+  return /^(?:责任编辑|责编|校检|校对|编辑)[：:]/.test(t) ||
+    /^(分享让更多人看到|分享到|この記事をシェア|記事をシェア|share this (?:article|story)|기사 공유|공유하기)/i.test(t) ||
     /(残り[\d,]+文字|全文[\d,]+文字|続きは有料|有料会員(?:限定|向け)|remaining [\d,]+ characters)/.test(t);
 }
 
