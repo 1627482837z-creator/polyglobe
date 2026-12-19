@@ -46,7 +46,7 @@ export function findSnapshotMember(
     );
     if (byUrl) return { ok: true, item: byUrl, via: "url" };
   }
-  if (identity.storyId !== undefined && !isStoryId(identity.storyId) && !urls.length) {
+  if (identity.storyId !== undefined && !isStoryId(identity.storyId)) {
     return {
       ok: false,
       code: "invalid-story-id",
