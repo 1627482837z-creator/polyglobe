@@ -1,0 +1,27 @@
+/* Opacities only. Preserve the final stage geometry and the glass snapshot hosts. */
+html[data-arrival] :is(.app > :not(.main), .main > :not(.stage), .stage > :not(.globe-mount)) {
+  opacity: var(--arrival-nav,0) !important;
+}
+html[data-arrival] .main > .sidebar.left { opacity: var(--arrival-left,0) !important; }
+html[data-arrival] .main > .sidebar.right { opacity: var(--arrival-right,0) !important; }
+html[data-arrival] :is(.app,.app .main,.app .stage) {
+  background: #020408 !important;
+  border-color: transparent;
+}
+html[data-arrival] .stage { overflow:visible; }
+html[data-arrival] .globe-mount { translate: var(--arrival-x,0px) var(--arrival-y,0px); }
+html[data-arrival="waiting"] .globe-mount { opacity:0; }
+html[data-arrival] .globe-loading { visibility:hidden; }
+html[data-arrival] .main, html[data-arrival] .stage { animation: none; }
+html[data-arrived] .stage { animation: none; }
+html[data-arrival] .app { overflow:clip; }
+
+html[data-arrival] .app {
+  background: color-mix(in srgb, var(--bg) calc(100% * var(--arrival-nav,0)), #020408) !important;
+}
+html[data-arrival] .app .stage, html[data-arrival] .app .main {
+  background: color-mix(in srgb, var(--stage-bg) calc(100% * var(--arrival-nav,0)), #020408) !important;
+}
+@media (max-width:960px) {
+  html[data-arrival] .app .main { background: transparent !important; }
+}

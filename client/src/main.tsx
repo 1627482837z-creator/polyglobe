@@ -6,6 +6,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import "./liquid-glass-shim.css";
 import "./theme.css";
 import "./desktop.css";
+import "./arrival.css";
 import "./motion.css"; // 动效系统：令牌、关键帧与动效类（theme.css 之后引入）
 
 const queryClient = new QueryClient({

@@ -1,3 +1,4 @@
+import { arrival, INTRO_MS, settled } from "./arrival";
 import { useEffect, useRef, useState } from "react";
 import { bands, type Controls, type View } from "./globeV3";
 import { heatPoints } from "./heatPoints";
@@ -372,7 +373,7 @@ function drawGraticule(ctx: CanvasRenderingContext2D, W: number, H: number) {
 
 // Blue Marble: Next Generation, July 2004, NASA Earth Observatory.
 // Tag only the loaded color image. The procedural fallback retains its original encoding.
-function tryBlueMarble(map: THREE.CanvasTexture, size: number, grid: boolean, wake: () => void) {
+function tryBlueMarble(map: THREE.CanvasTexture, size: number, grid: boolean, wake: () => void, failed: () => void) {
   const image = new Image();
   const canvas = map.image as HTMLCanvasElement;
   let ready = false;
@@ -391,13 +392,14 @@ function tryBlueMarble(map: THREE.CanvasTexture, size: number, grid: boolean, wa
     wake();
   };
   image.onload = () => {
-    if (image.naturalWidth !== size || image.naturalHeight !== size / 2) return;
+    if (image.naturalWidth !== size || image.naturalHeight !== size / 2) return failed();
     map.dispose(); // release a fallback allocation if interaction started before load
     canvas.width = size;
     canvas.height = size/2;
     ready = true;
     repaint();
   };
+  image.onerror = failed;
   image.src = size === 8192 ? surface8 : size === 4096 ? surface4 : surface2;
   return {
     setGrid(next: boolean) {
@@ -405,7 +407,7 @@ function tryBlueMarble(map: THREE.CanvasTexture, size: number, grid: boolean, wa
       grid = next;
       repaint(); // same CanvasTexture, no additional GPU allocation
     },
-    dispose() { image.onload = null; ready = false; },
+    dispose() { image.onload = image.onerror = null; ready = false; },
   };
 }
 
@@ -561,6 +563,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     } catch (err) {
       // R-11：无 WebGL 环境时记错、走错误边界兜底，不白屏、不继续初始化
+      window.dispatchEvent(new Event('arrivalcomplete'));
       setWebglError(
         err instanceof Error
           ? err
@@ -591,7 +594,32 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const memory = (navigator as Navigator & {deviceMemory?:number}).deviceMemory ?? 4;
     const size = surfaceSize(mobile, Math.min(width,height)*baseDpr, caps.maxTextureSize,
       memory, navigator.hardwareConcurrency, caps.getMaxAnisotropy());
-    const terrain = new THREE.TextureLoader().load(relief, () => invalidate.current());
+    const root = document.documentElement;
+    const finish = () => window.dispatchEvent(new Event("arrivalcomplete"));
+    let opening = !!root.dataset.arrival;
+    let disposed = false, ready = false, start = -1;
+    let frame = opening ? arrival(0) : settled;
+    const reveal = { value:frame.surface }, air = { value:frame.air };
+    const nightGain = { value:frame.lights }, cloudGain = {value:frame.clouds};
+    const loaded = new Set<string>();
+    const assetReady = (key:string) => {
+      if (disposed) return;
+      invalidate.current();
+      if (!opening || loaded.has(key)) return;
+      loaded.add(key);
+      if (loaded.size !== 4) return;
+      performance.mark("earth-textures-ready");
+      // Warm the same programs and allocations used by the animation.
+      for (const tex of [globeMat.map!,globeMat.specularMap!,terrain,nightUniform.value,cloudShadowTexture.value])
+        renderer.initTexture(tex);
+      // The channel sprites can be replaced between tasks. Do not poll disposed
+      // programs asynchronously. Warm the complete scene behind the loading dot.
+      renderer.compile(scene,camera);
+      renderer.render(scene,camera);
+      ready = true;
+      invalidate.current();
+    };
+    const terrain = new THREE.TextureLoader().load(relief, () => assetReady("terrain"),undefined,()=>{ if (!disposed && opening) finish(); });
     terrain.wrapS = THREE.RepeatWrapping;
     terrain.offset.x = .25;
     terrain.anisotropy = Math.min(4,caps.getMaxAnisotropy());
@@ -630,6 +658,9 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     globeMat.onBeforeCompile = function (shader) {
       shader.uniforms.uSunDir = sunUniform;
       shader.uniforms.uNight = nightUniform;
+      shader.uniforms.uReveal = reveal;
+      shader.uniforms.uNightGain = nightGain;
+      shader.uniforms.uCloudGain = cloudGain;
       shader.uniforms.uDaylight = daylight;
       shader.uniforms.uSpaceOptics = spaceOptics;
       shader.uniforms.uCloudMask = cloudShadowTexture;
@@ -643,7 +674,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       shader.fragmentShader = shader.fragmentShader
         .replace(
           "#include <common>",
-          "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec3 vLocalEye;\nvarying vec2 vGlobeUv;\nuniform vec3 uSunDir;\nuniform float uDaylight; uniform sampler2D uNight;\nuniform float uSpaceOptics;\nuniform sampler2D uCloudMask;\nuniform float uCloudOffset;\n" + solarShading + spaceSurface,
+          "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec3 vLocalEye;\nvarying vec2 vGlobeUv;\nuniform vec3 uSunDir;\nuniform float uDaylight; uniform sampler2D uNight;\nuniform float uSpaceOptics;\nuniform sampler2D uCloudMask;\nuniform float uCloudOffset; uniform float uReveal, uNightGain, uCloudGain;\n" + solarShading + spaceSurface,
         )
         .replace("#include <specularmap_fragment>", `
           float specularStrength = 1.;
@@ -666,7 +697,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
             // Replace broad Phong bloom with the solar reflection over water.
             outgoingLight -= reflectedLight.directSpecular;
             float shadow = 0.;
-            if (uDaylight > .5 && sunAmt > .055) shadow = modelCloudShadow(n,uSunDir,sunAmt);
+            if (uDaylight > .5 && sunAmt > .055) shadow = uCloudGain * modelCloudShadow(n,uSunDir,sunAmt);
             outgoingLight *= (1.-shadow) * mix(1.,mix(.54,1.,smoothstep(-.04,.8,sunAmt)),uDaylight);
             float water = smoothstep(.08,.45,specularStrength);
             // Fresnel-like directional highlight, limited by historical cloud shadow.
@@ -681,11 +712,16 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           outgoingLight += vec3(.0008,.0019,.0048) * (1. - dayF);
           float lights = texture2D(uNight, vGlobeUv).r;
           float dark = uDaylight * (1. - smoothstep(-.24,-.026,sunAmt));
-          outgoingLight += vec3(1.,.63,.31) * (.76 * lights * smoothstep(.025,.115,lights) * dark);
+          outgoingLight += vec3(1.,.63,.31) * (.76 * uNightGain * lights * smoothstep(.025,.115,lights) * dark);
           vec3 haze = mix(vec3(.026,.125,.30),vec3(.19,.093,.069),.68*dusk);
           // The preview's external shell carries most of the limb color.
           float hazeStrength = uSpaceOptics > .5 ? .18 : ${thinAir ? "0.46" : "1.0"};
           outgoingLight = outgoingLight * (1.-.21*rim*dayF*hazeStrength) + haze*rim*mix(.115,1.,dayF)*hazeStrength;
+          if (uReveal < 1.) {
+            float crescent = pow(max(0.,1. - clamp(dot(normal,normalize(vViewPosition)),0.,1.)),2.);
+            vec3 seed = vec3(.002,.005,.012) + vec3(.09,.26,.51)*crescent*(.2+.8*max(0.,sunAmt));
+            outgoingLight = mix(seed,outgoingLight,uReveal);
+          }
           #include <opaque_fragment>`,
         );
     };
@@ -695,11 +731,11 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const halo = new THREE.Mesh(
       new THREE.SphereGeometry(RADIUS * atmosphereShellRatio, 72, 48),
       new THREE.ShaderMaterial({
-        uniforms: { sun:sunUniform, enabled:daylight, spaceOptics },
+        uniforms: { sun:sunUniform, enabled:daylight, spaceOptics, air },
         vertexShader: atmosphereVertex,
         fragmentShader: thinAir ? thinAtmosphere + fullGlobeLimb + `
           uniform vec3 sun;
-          uniform float enabled;
+          uniform float enabled, air;
           uniform float spaceOptics;
           varying vec3 localN, localEye;
           void main(){
@@ -707,9 +743,10 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
             gl_FragColor = spaceOptics > .5
               ? fullGlobeLimbAt(localN*${atmosphereShellRatio.toFixed(3)}, view, sun, enabled)
               : thinAtmosphereAt(normalize(localN), view, sun, enabled);
+            gl_FragColor *= air;
           }` : solarShading + `
           uniform vec3 sun;
-          uniform float enabled;
+          uniform float enabled, air;
           varying vec3 localN, eyeN, eye;
           void main(){
             float mu = dot(normalize(localN),sun);
@@ -718,7 +755,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
             float dusk = duskAt(mu,enabled);
             vec3 sky = mix(vec3(.18,.50,.94),vec3(.86,.42,.25),.55*dusk);
             float falloff = pow(clamp(path/.213,0.,1.),3.);
-            gl_FragColor = vec4(sky, falloff * (.065+.41*day+.095*dusk));
+            gl_FragColor = vec4(sky, air * falloff * (.065+.41*day+.095*dusk));
           }`,
         transparent: true,
         blending: THREE.AdditiveBlending,
@@ -1019,6 +1056,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     // 关闭时恢复正常动画。卸载时解绑。
     const rmMq = window.matchMedia("(prefers-reduced-motion: reduce)");
     const onReducedMotionChange = () => {
+      if (rmMq.matches && opening) finish();
       st.reducedMotion = rmMq.matches;
       if (rmMq.matches) {
         st.inertia = null; // 惯性立即停，不再滑
@@ -1320,6 +1358,41 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
 
     // ---- 动画循环 ----
     const timer = new THREE.Timer();
+    let dx = 0, dy = 0;
+    const endArrival = () => {
+      if (!opening) return;
+      opening = false;
+      frame = settled;
+      group.scale.setScalar(1);
+      camera.position.z = st.targetDist;
+      st.lastLabelKey = null;
+      for (const key of ["point","x","y","nav","left","right"]) root.style.removeProperty("--arrival-"+key);
+      performance.mark("earth-arrived");
+      st.dirty = true;
+      if (start < 0 || document.hidden) invalidate.current();
+    };
+    if (opening) window.addEventListener("arrivalend",endArrival);
+    const advance = (now:number) => {
+      if (start < 0) {
+        start = now;
+        const box = mount.getBoundingClientRect();
+        dx = innerWidth/2 - box.left - box.width/2;
+        dy = innerHeight/2 - box.top - box.height/2;
+        root.dataset.arrival = "running";
+        performance.mark("earth-start");
+      }
+      const elapsed = now-start;
+      if (elapsed >= INTRO_MS) { finish(); return; }
+      frame = arrival(elapsed);
+      group.scale.setScalar(frame.scale);
+      camera.position.z = st.targetDist * frame.distance;
+      st.lastLabelKey = null;
+      const css = root.style;
+      css.setProperty("--arrival-x",dx*frame.center+"px");
+      css.setProperty("--arrival-y",dy*frame.center+"px");
+      for (const key of ["point","nav","left","right"] as const)
+        css.setProperty("--arrival-"+key,String(frame[key]));
+    };
     // 标签去拥挤：每帧按朝向、画布边界、屏幕碰撞三重淡出（纯逻辑见
     // labelVisibility.ts）。朝向负责只正面显示，画布边距负责不裁切名称，
     // 与已保留标签重叠的变淡（选中除外）。旧球边淡出以圆盘半径为基准，
@@ -1431,7 +1504,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           isSelected: isSel,
         });
         if (!collides && visible && opacity * weight > .12) kept.push({ x: e.sx, y: e.sy, w, h });
-        (e.s.material as THREE.SpriteMaterial).opacity = opacity*weight;
+        (e.s.material as THREE.SpriteMaterial).opacity = opacity*weight*frame.labels;
         e.s.visible = visible && weight>.02;
         const k = 0.82 + 0.18 * Math.min(1, opacity);
         e.s.scale.set(e.baseW * k, e.baseH * k, 1);
@@ -1442,12 +1515,14 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     let cachedFocus: typeof st.focusAnim = null;
     const animate = (time?: number) => {
       st.raf=0;
+      if (opening && !ready) return;
       // THREE.Timer 必须每帧调 update() 才会推进内部时间；
       // 之前只调 getDelta() 导致 dt 恒为 0，自动旋转与聚焦动画全都不动。
       timer.update(time);
       const dt = THREE.MathUtils.clamp(timer.getDelta(), 0, .05);
       const p = propsRef.current;
       const now = performance.now();
+      if (opening) advance(now);
       // 2.0 第五阶段：记录每帧间隔（未钳制，毫秒），供最近 60 帧档位判定用。
       // 注意与上面 dt 的区别：dt 钳制到 0.05 是给动画计时用的（防跳变），
       // 这里要的是真实帧间隔（无头下可达数百毫秒），不能钳制。
@@ -1521,7 +1596,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       // （滚轮/捏合/onResize 只改 targetDist），每帧指数插值逼近目标值；
       // 减速模式下直接贴合，不插值。误差小于 ZOOM_SNAP 时贴合，避免渐近抖动。
       const zoomDz = st.targetDist - st.camera.position.z;
-      const zooming = Math.abs(zoomDz) > ZOOM_SNAP;
+      const zooming = !opening && Math.abs(zoomDz) > ZOOM_SNAP;
       if (zooming) {
         if (st.reducedMotion) {
           st.camera.position.z = st.targetDist;
@@ -1625,7 +1700,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         now - st.lastInteract > 3000 &&
         now > st.holdUntil;
       const movingDrag = st.dragging && now - st.lastMoveTime < DRAG_SETTLE_MS;
-      const active = wasFocusing || wasInertial || movingDrag || rotating || zooming;
+      const active = opening || wasFocusing || wasInertial || movingDrag || rotating || zooming;
       const targetRegion=clusterRef.current?0:1;
       const targetDetail=camera.position.z<5.5 || (p.selectedId && p.selectedId!=="global")?1:0;
       const fading=region!==targetRegion || detail!==targetDetail;
@@ -1639,7 +1714,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       const particles = showHeat && !st.pointers.size;
       const tick=Math.floor(now/40);
       if (active || fading || st.dirty || (particles && lastTick!==tick)) {
-        updateLabelFacing();
+        if (frame.labels > 0) updateLabelFacing();
+        else for (const label of labelGroup.children) label.visible=false;
         // 弧线微动：减速模式下固定 0.3 不脉动。
         // （2.0 第二阶段：弧线已合批为一条 LineSegments，单材质整体脉动；
         // 原先 33 条线逐条相位错开的波浪效果改为同步脉动，见弧线 effect。）
@@ -1649,22 +1725,28 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           : undefined;
         if (arcLine) {
           const mat = arcLine.material as THREE.LineBasicMaterial;
-          mat.opacity=detail*(st.reducedMotion?.3:.25+.10*Math.sin(now/700));
+          mat.opacity=detail*frame.markers*(st.reducedMotion?.3:.25+.10*Math.sin(now/700));
           arcLine.visible=detail>.01;
         }
 
         const inSpace = spaceViewRef.current;
         spaceOptics.value = +inSpace;
 
-        dimStars.material.opacity = inSpace ? .35 : .75;
-        if(st.brightStarMat) st.brightStarMat.opacity = inSpace ? .26 : .55;
+        dimStars.material.opacity = frame.stars*(inSpace ? .35 : .75);
+        if(st.brightStarMat) st.brightStarMat.opacity = frame.stars*(inSpace ? .26 : .55);
         if (cloud.visible && !st.reducedMotion) {
           // Resume without jumping across time spent idle or in a background tab.
           if (lastCloudFrame) cloud.material.map!.offset.x += Math.min(now - lastCloudFrame, 100) * .0000006;
           lastCloudFrame = now;
         }
         cloudOffset.value = cloud.material.map?.offset.x ?? 0;
-        daylight.value=+p.layers.daylight;
+        reveal.value=frame.surface;
+        air.value=frame.air;
+        cloudGain.value=frame.clouds;
+        nightGain.value=frame.lights;
+        cloud.material.opacity=.64*frame.clouds;
+        daylight.value=+p.layers.daylight*frame.sun;
+        if (st.issSprites) st.issSprites.dot.material.opacity=frame.markers;
         if(daylight.value && Date.now()-lastSun>=60000){sunUniform.value.copy(sunLocal());lastSun=Date.now();}
         dir.position.copy(sunUniform.value);
         dir.intensity=daylight.value*.95;
@@ -1673,7 +1755,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           lastHeatKey=heatKey;
           if(heatKey) heat.rebuild(p.channels,mobile);
         }
-        heat.tick(now,showHeat?particleRatio:0,!!(st.focusAnim||st.hoverSlow||p.detailOpen||targetDetail),renderer.getPixelRatio());
+        heat.tick(now,showHeat?particleRatio*frame.markers:0,!!(st.focusAnim||st.hoverSlow||p.detailOpen||targetDetail),renderer.getPixelRatio());
         lastTick=tick;
         for(const child of markerGroup.children){
           const sprite=child as THREE.Sprite;
@@ -1682,8 +1764,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           const facing=_tmpV1.copy(sprite.position).normalize().applyEuler(group.rotation).z;
           const opacity=id==="__europe_cluster"?1-region:sprite.userData.grouped?region:1;
           sprite.userData.alpha??=sprite.material.opacity;
-          sprite.material.opacity=opacity*sprite.userData.alpha;
-          sprite.visible=facing>0 && opacity>.02;
+          sprite.material.opacity=frame.markers*opacity*sprite.userData.alpha;
+          sprite.visible=frame.markers>0 && facing>0 && opacity>.02;
           sprite.material.color.setScalar(selected?2.2:1);
           if(sprite.userData.size) sprite.scale.setScalar(sprite.userData.size*(selected?1.65:1));
         }
@@ -1708,7 +1790,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         st.dirty=false;
       }
       if(active || fading || (st.perfDebug.action && ["rotate","zoom"].includes(st.perfDebug.action.type))){
-        st.raf=requestAnimationFrame(animate);
+        if (!st.raf) st.raf=requestAnimationFrame(animate);
       }else{
         if(!particles) lastRender=0;
         const resume=p.layers.autoRotate && !st.reducedMotion && !p.detailOpen && !st.pointers.size;
@@ -1850,28 +1932,31 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     io.observe(mount);
     invalidate.current=()=>{st.dirty=true;startLoop();};
     startLoop();
+    const failAsset = () => { if (!disposed && opening) finish(); };
     const cancelNight = loadMask(nightUrl, 2048, mask => {
       nightUniform.value.dispose();
       nightUniform.value = mask;
-      invalidate.current();
-    });
+      assetReady('night');
+    },failAsset);
     const cancelCloud = loadMask(mobile ? compactCloudsUrl : cloudsUrl, mobile ? 768 : 1536, mask => {
       cloud.material.map?.dispose();
       cloud.material.map = mask;
       cloudShadowTexture.value = mask;
       cloud.visible = true;
-      invalidate.current();
-    });
+      assetReady('cloud');
+    },failAsset);
     const mapLoader = globeMat.map instanceof THREE.CanvasTexture
       ? tryBlueMarble(globeMat.map, size, !spaceViewRef.current, () => {
           // Only raise ambient light after the sRGB image replaces the fallback.
           ambient.intensity = 3.6;
-          invalidate.current();
-        })
+          assetReady('surface');
+        },failAsset)
       : undefined;
     setSurfaceGrid.current = mapLoader?.setGrid ?? null;
 
     return () => {
+      disposed = true;
+      window.removeEventListener("arrivalend",endArrival);
       setSurfaceGrid.current = null;
       mapLoader?.dispose();
       cancelNight();

@@ -3,6 +3,26 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <style>
+      html[data-arrival],html[data-arrival] body{background:#020408}
+      html[data-arrival]::after{content:"";position:fixed;z-index:100;left:50%;top:50%;width:5px;height:5px;transform:translate(-50%,-50%);border-radius:50%;background:#ebf7ff;box-shadow:0 0 7px 2px #b8dfff99,0 0 23px 5px #689bdf40;opacity:var(--arrival-point,1);pointer-events:none}
+    </style>
+    <script>
+      if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        const root = document.documentElement;
+        root.dataset.arrival = "waiting";
+        const skip = () => {
+          delete root.dataset.arrival;
+          root.dataset.arrived = "";
+          window.dispatchEvent(new Event("arrivalend"));
+          for (const type of events) window.removeEventListener(type,skip,true);
+          clearTimeout(deadline);
+        };
+        const events = ["pointerdown","wheel","keydown","arrivalcomplete"];
+        for (const type of events) window.addEventListener(type,skip,{capture:true,passive:true});
+        const deadline = setTimeout(skip,15000);
+      }
+    </script>
     <title>POLYGLOBE 3D · 情报图层</title>
     <meta name="description" content="交互式 3D 地球：34 个频道、每小时更新的全球头条、ISS 实时追踪。" />
   </head>
