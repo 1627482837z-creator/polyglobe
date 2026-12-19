@@ -117,7 +117,7 @@ this.httpStatus = httpStatus;
 
 const FETCH_TIMEOUT_MS = 15_000;
 /** 阶段3：连接（建连+响应头）与读取（响应体）分开计时。 */
-export const CONNECT_TIMEOUT_MS = 8_000;
+export const CONNECT_TIMEOUT_MS = 15_000; // 朝日/华邮等慢站响应头 >8s（2026-12-19 审计）
 export const READ_TIMEOUT_MS = 12_000;
 /** 有上限重试判定：仅 timeout/network/5xx、最多2次、首败耗时<8s才重试
  * （WaPo式15s超时不再叠加等待）；403/429/付费墙永不重试。 */

@@ -53,7 +53,7 @@ import {
 
 /** 解析器版本：提取规则变更时递增，正文内存缓存与译文缓存键含版本，
  * 旧污染正文/译文缓存随版本升级自动失效重解析（硬性要求2）。 */
-export const ARTICLE_PARSER_VERSION = 4; // v4: 央视 text_area 模板容器（新闻联播/国内模板隐藏正文）
+export const ARTICLE_PARSER_VERSION = 5; // v5: Kompas/ReliefWeb 容器（2026-12-19 全频道抓取审计）
 
 export type ArticleContentStatus =
   | "SUCCESS_FULL" | "SUCCESS_SUMMARY" | "TIMEOUT" | "PAYWALL"
@@ -417,6 +417,8 @@ const SITE_CONTAINER_SELECTORS: [string, string[]][] = [
   ["washingtonpost.com", ["article", ".article-body", "#article-body"]],
   ["cbsnews.com", ["article", ".content__body", "main"]],
   ["nbcnews.com", ["article", ".article-body__content", "main"]],
+  ["kompas.com", [".read__content"]],
+  ["reliefweb.int", [".rw-article__content", ".rw-report__content"]],
 ];
 
 export function extractDomContainer(

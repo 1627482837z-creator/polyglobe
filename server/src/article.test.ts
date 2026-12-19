@@ -154,6 +154,12 @@ const out = extractDomContainer(html, "https://news.cctv.com/2026/12/19/ARTItest
 expect(out.paragraphs.length).toBeGreaterThanOrEqual(3);
 expect(out.paragraphs.join("")).toContain("正文第一段");
 });
+test("Kompas read__content / ReliefWeb rw-article__content 容器可提取", () => {
+const k = extractDomContainer(`<html><body><div class="read__content"><p>${P1}</p><p>${P2}</p><p>Ketiga paragraf lanjutan laporan dari Jakarta mengenai perkembangan kasus tersebut hari ini.</p></div></body></html>`, "https://nasional.kompas.com/read/x", "t");
+expect(k.paragraphs.length).toBeGreaterThanOrEqual(3);
+const r = extractDomContainer(`<html><body><div class="rw-article__content"><p>${P1}</p><p>${P2}</p><p>Third paragraph of the humanitarian update describing displaced people and response efforts.</p></div></body></html>`, "https://reliefweb.int/report/x", "t");
+expect(r.paragraphs.length).toBeGreaterThanOrEqual(3);
+});
 test("解析器版本已递增", () => { expect(ARTICLE_PARSER_VERSION).toBeGreaterThanOrEqual(2); });
 });
 
