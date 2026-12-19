@@ -2,7 +2,7 @@ import { starField } from "./starField";
 import { solarDisc } from "./sunDisc";
 import { lunarBody } from "./moon";
 import { polarLight } from "./aurora";
-import { arrival, INTRO_MS, settled, sunriseShot, projectedEarthRadius, preserveArrivalBeat } from "./arrival";
+import { arrival, INTRO_MS, settled, sunriseShot, projectedEarthRadius, preserveArrivalBeat, openingSunPosition } from "./arrival";
 import { useEffect, useRef, useState } from "react";
 import { bands, type Controls, type View } from "./globeV3";
 import { heatPoints } from "./heatPoints";
@@ -1351,7 +1351,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     // ---- 动画循环 ----
     const timer = new THREE.Timer();
     let dx = 0, dy = 0, skyX = 0, skyY = 0, previousArrivalMs = -1;
-    const shotSun = { center: new THREE.Vector2(), weight: 0, focus: 0 };
+    const shotSun = { center: new THREE.Vector2(), weight: 0, radiusScale: 1 };
     const realSun = new THREE.Vector3();
     const shotLightWorld = new THREE.Vector3(.24, .96, -.12).normalize();
     const shotLight = new THREE.Vector3(), lightAxis = new THREE.Quaternion();
@@ -1367,7 +1367,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       skyShift.set(0,0);
       group.scale.setScalar(1);
       camera.position.z = st.targetDist;
-      camera.zoom = 1; camera.clearViewOffset(); shotSun.weight = 0; shotSun.focus = 0; introRim.value = 0;
+      camera.zoom = 1; camera.clearViewOffset(); shotSun.weight = 0; shotSun.radiusScale = 1; introRim.value = 0;
       st.lastLabelKey = null;
       for (const key of ["point","x","y","nav","left","right","canvas-scale"]) root.style.removeProperty("--arrival-"+key);
       performance.mark("earth-arrived");
@@ -1416,15 +1416,9 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       const shiftX = -.11 * shot.close;
       const shiftY = -disk * .89 * shot.close;
       camera.setViewOffset(w,h,-shiftX*w/2,shiftY*h/2,w,h);
-      // Position the sun at the actual silhouette, so the existing sphere
-      // depth-tests its rise. The same clock moves the camera and the panels.
-      shotSun.center.set(shiftX + disk * .24 / camera.aspect + skyX*frame.center,
-        shiftY + disk * Math.sqrt(1-.24**2) + .16*(shot.rise*2-1) + skyY*frame.center);
-      // The startup point becomes the Sun, not a miniature Earth. Only
-      // after the solar hold does the camera reveal the horizon beneath it.
-      shotSun.center.x = THREE.MathUtils.lerp(shotSun.center.x, skyX*frame.center, shot.focusSun);
-      shotSun.center.y = THREE.MathUtils.lerp(shotSun.center.y, .31 + skyY*frame.center, shot.focusSun);
-      shotSun.focus = shot.focusSun;
+      const sunPosition = openingSunPosition(shot,disk,camera.aspect,shiftX,shiftY,skyX*frame.center,skyY*frame.center);
+      shotSun.center.set(sunPosition.x,sunPosition.y);
+      shotSun.radiusScale = shot.sunSize;
       shotSun.weight = shot.cinematicSun;
       st.lastLabelKey = null;
       const css = root.style;

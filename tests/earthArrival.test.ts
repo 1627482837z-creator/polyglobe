@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { arrival, INTRO_MS, settled, sunriseShot, projectedEarthRadius, preserveArrivalBeat } from "../client/src/arrival";
+import { arrival, INTRO_MS, settled, sunriseShot, projectedEarthRadius, preserveArrivalBeat, openingSunPosition } from "../client/src/arrival";
 import { surfaceSize } from "../client/src/earthQuality";
 
 test("the reveal, dolly and UI never reverse or overshoot", () => {
@@ -29,7 +29,8 @@ test("one surface resolution respects GPU limits, viewport and memory", () => {
 test("sunrise camera returns exactly to the normal projection and UTC Sun", () => {
   expect(sunriseShot(0)).toMatchObject({close:0,zoom:1,rise:0,cinematicSun:1});
   expect(sunriseShot(1200).zoom).toBeGreaterThan(3);
-  expect(sunriseShot(3000)).toEqual({close:0,zoom:1,rise:1,focusSun:0,warmth:0,cinematicSun:0});
+  expect(sunriseShot(3000)).toMatchObject({close:0,zoom:1,rise:1,focusSun:0,warmth:0,cinematicSun:0});
+  expect(sunriseShot(3000).sunSize).toBeCloseTo(1, 3);
   expect(arrival(2400).nav).toBeLessThan(.15);
 });
 
@@ -55,4 +56,22 @@ test("a slow GPU frame cannot skip the Sun-only or horizon shots", () => {
   expect(preserveArrivalBeat(500, 980)).toBe(980);
   expect(preserveArrivalBeat(1190, 1810)).toBe(1420);
   expect(preserveArrivalBeat(500, 516)).toBe(516);
+});
+
+test("the distant point grows in place before the horizon enters and the Sun stays above it", () => {
+  for (const aspect of [.46, 1, 1.8]) {
+    for (let ms=0; ms<=2250; ms+=5) {
+      const s = sunriseShot(ms);
+      const disk = .55 * s.zoom;
+      const shiftY = -.89 * disk * s.close;
+      const center = openingSunPosition(s,disk,aspect,-.11*s.close,shiftY,0,0);
+      if (arrival(ms).surface > 0) {
+        expect(center.y).toBeGreaterThan(shiftY + disk * Math.sqrt(1-.24**2));
+      }
+    }
+  }
+  expect(openingSunPosition(sunriseShot(0),.55,.46,0,0,.3,-.2)).toEqual({x:.3,y:-.2});
+  expect(sunriseShot(0).sunSize).toBeLessThan(.05);
+  expect(sunriseShot(490).sunSize).toBeGreaterThan(1.4);
+  expect(arrival(275).sun + arrival(275).point).toBeGreaterThan(.8);
 });
