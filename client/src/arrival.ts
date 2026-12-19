@@ -7,11 +7,11 @@ export function arrival(ms: number) {
     return x*x*x*(x*(6*x-15)+10);
   };
   return {
-    scale: .005 + .995*ramp(.045,.38), distance: 1 + .1*(1-ramp(.08,.87)),
-    point: 1-ramp(.065,.21), stars:ramp(.01,.51), moon:ramp(.25,.69), aurora:ramp(.44,.78), surface:ramp(.065,.465),
-    sun:ramp(.17,.56), air:ramp(.17,.63), clouds:ramp(.26,.67), lights:ramp(.36,.71),
-    center:1-ramp(.27,.82), markers:ramp(.70,.85), labels:ramp(.76,.92),
-    nav:ramp(.78,.95), left:ramp(.79,.98), right:ramp(.83,1),
+    scale: 1, distance: 1 + .1*(1-ramp(.08,.87)),
+    point: 1-ramp(.06,.155), stars:ramp(.01,.34), moon:ramp(.78,1), aurora:ramp(.84,1), surface:ramp(.31,.57),
+    sun:ramp(.04,.36), air:ramp(.295,.47), clouds:ramp(.38,.72), lights:ramp(.66,.92),
+    center:1-ramp(.56,.85), markers:ramp(.80,.91), labels:ramp(.83,.96),
+    nav:ramp(.82,.98), left:ramp(.86,1), right:ramp(.88,1),
   };
 }
 export const settled = arrival(INTRO_MS);
@@ -23,11 +23,13 @@ export function sunriseShot(ms: number) {
     const x = Math.min(1, Math.max(0, (t - from) / (to - from)));
     return x*x*x*(x*(6*x-15)+10);
   };
-  const close = ramp(.09,.36) * (1-ramp(.40,.86));
+  const close = ramp(.20,.33) * (1-ramp(.55,.87));
   return {
     close, zoom: 1 + 2.25 * close,
-    rise: ramp(.22,.61),
-    cinematicSun: 1 - ramp(.68,.94),
+    rise: ramp(.36,.61),
+    focusSun: 1 - ramp(.19,.36),
+    warmth: ramp(.30,.38) * (1-ramp(.58,.83)),
+    cinematicSun: 1 - ramp(.73,.96),
   };
 }
 
@@ -35,4 +37,12 @@ export function sunriseShot(ms: number) {
 export function projectedEarthRadius(radius: number, distance: number, zoom: number, fieldOfView: number) {
   return radius * zoom / Math.max(.001, Math.sqrt(Math.max(0, distance*distance-radius*radius))
     * Math.tan(fieldOfView*Math.PI/360));
+}
+
+// A slow frame cannot leap over a shot. On regular frame pacing this does
+// not stretch the 3 s timeline; on stalls it presents the missed beat first.
+const INTRO_BEATS = [{start: 500, end: 880}, {start: 1420, end: 1770}] as const;
+export function preserveArrivalBeat(previousMs: number, nextMs: number) {
+  const missed = INTRO_BEATS.find(beat => previousMs < beat.start && nextMs > beat.end);
+  return missed?.start ?? nextMs;
 }

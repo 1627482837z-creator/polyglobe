@@ -2,7 +2,7 @@ import { starField } from "./starField";
 import { solarDisc } from "./sunDisc";
 import { lunarBody } from "./moon";
 import { polarLight } from "./aurora";
-import { arrival, INTRO_MS, settled, sunriseShot, projectedEarthRadius } from "./arrival";
+import { arrival, INTRO_MS, settled, sunriseShot, projectedEarthRadius, preserveArrivalBeat } from "./arrival";
 import { useEffect, useRef, useState } from "react";
 import { bands, type Controls, type View } from "./globeV3";
 import { heatPoints } from "./heatPoints";
@@ -744,7 +744,9 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           outgoingLight += vec3(1.,.63,.31) * (.76 * uNightGain * lights * smoothstep(.025,.115,lights) * dark);
           // Short, backlit exposure for the cinematic pass, not the normal globe.
           float dawnBand = pow(horizon, 5.)*smoothstep(.20,.74,sunAmt)*uIntroGrade;
-          outgoingLight *= mix(1., .34 + .21*smoothstep(.1,.95,sunAmt),uIntroGrade);
+          float luminance = dot(outgoingLight,vec3(.2126,.7152,.0722));
+          vec3 dawnLand = mix(outgoingLight, luminance*vec3(.91,.86,.81),.71);
+          outgoingLight = mix(outgoingLight, dawnLand*(.30+.25*smoothstep(.1,.95,sunAmt)),uIntroGrade);
           outgoingLight += vec3(.82,.23,.095)*dawnBand*.76;
           vec3 haze = mix(vec3(.026,.125,.30),vec3(.19,.093,.069),.68*dusk);
           // The preview's external shell carries most of the limb color.
@@ -752,7 +754,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           outgoingLight = outgoingLight * (1.-.21*rim*dayF*hazeStrength) + haze*rim*mix(.115,1.,dayF)*hazeStrength;
           if (uReveal < 1.) {
             float crescent = pow(max(0.,1. - clamp(dot(normal,normalize(vViewPosition)),0.,1.)),2.);
-            vec3 seed = vec3(.002,.005,.012) + vec3(.09,.26,.51)*crescent*(.2+.8*max(0.,sunAmt));
+            vec3 seed = vec3(.002,.004,.008) + mix(vec3(.04,.12,.26),vec3(.42,.095,.014),uIntroGrade)*crescent*(.2+.8*max(0.,sunAmt));
             outgoingLight = mix(seed,outgoingLight,uReveal);
           }
           #include <opaque_fragment>`,
@@ -1348,8 +1350,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
 
     // ---- 动画循环 ----
     const timer = new THREE.Timer();
-    let dx = 0, dy = 0, skyX = 0, skyY = 0;
-    const shotSun = { center: new THREE.Vector2(), weight: 0 };
+    let dx = 0, dy = 0, skyX = 0, skyY = 0, previousArrivalMs = -1;
+    const shotSun = { center: new THREE.Vector2(), weight: 0, focus: 0 };
     const realSun = new THREE.Vector3();
     const shotLightWorld = new THREE.Vector3(.24, .96, -.12).normalize();
     const shotLight = new THREE.Vector3(), lightAxis = new THREE.Quaternion();
@@ -1361,10 +1363,11 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       pendingMarker?.material.dispose();
       pendingMarker = undefined;
       frame = settled;
+      group.visible = true;
       skyShift.set(0,0);
       group.scale.setScalar(1);
       camera.position.z = st.targetDist;
-      camera.zoom = 1; camera.clearViewOffset(); shotSun.weight = 0; introRim.value = 0;
+      camera.zoom = 1; camera.clearViewOffset(); shotSun.weight = 0; shotSun.focus = 0; introRim.value = 0;
       st.lastLabelKey = null;
       for (const key of ["point","x","y","nav","left","right","canvas-scale"]) root.style.removeProperty("--arrival-"+key);
       performance.mark("earth-arrived");
@@ -1390,10 +1393,14 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         root.dataset.arrival = "running";
         performance.mark("earth-start");
       }
-      const elapsed = now-start;
+      const rawElapsed = now-start;
+      const elapsed = preserveArrivalBeat(previousArrivalMs,rawElapsed);
+      if (elapsed < rawElapsed) start = now-elapsed;
+      previousArrivalMs = elapsed;
       if (elapsed >= INTRO_MS) { finish(); return; }
       frame = arrival(elapsed);
       skyShift.set(skyX*frame.center,skyY*frame.center);
+      group.visible = frame.surface > 0;
       group.scale.setScalar(frame.scale);
       camera.position.z = st.targetDist * frame.distance;
       const shot = sunriseShot(elapsed);
@@ -1403,7 +1410,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       const cover = Math.max(1, innerWidth/w, innerHeight/h);
       const canvasScale = 1 + (cover * 1.045 - 1) * Math.min(1,shot.close*1.4);
       camera.zoom = shot.zoom / canvasScale;
-      introRim.value = shot.close * Number(!!propsRef.current.layers.sun);
+      introRim.value = shot.warmth * Number(!!propsRef.current.layers.sun);
       const r = RADIUS * frame.scale;
       const disk = projectedEarthRadius(r,camera.position.z,camera.zoom,camera.fov);
       const shiftX = -.11 * shot.close;
@@ -1413,6 +1420,11 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       // depth-tests its rise. The same clock moves the camera and the panels.
       shotSun.center.set(shiftX + disk * .24 / camera.aspect + skyX*frame.center,
         shiftY + disk * Math.sqrt(1-.24**2) + .16*(shot.rise*2-1) + skyY*frame.center);
+      // The startup point becomes the Sun, not a miniature Earth. Only
+      // after the solar hold does the camera reveal the horizon beneath it.
+      shotSun.center.x = THREE.MathUtils.lerp(shotSun.center.x, skyX*frame.center, shot.focusSun);
+      shotSun.center.y = THREE.MathUtils.lerp(shotSun.center.y, .31 + skyY*frame.center, shot.focusSun);
+      shotSun.focus = shot.focusSun;
       shotSun.weight = shot.cinematicSun;
       st.lastLabelKey = null;
       const css = root.style;
@@ -1748,7 +1760,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         sunUniform.value.applyQuaternion(lightBlend.copy(neutralRotation).slerp(lightAxis,shotSun.weight));
       }
       if(p.layers.moon) moon.load();
-      aurora.setEnabled(!!p.layers.aurora);
+      aurora.setEnabled(!opening && !!p.layers.aurora);
       const solarFade=solar.update(realSun,group.quaternion,camera.aspect,!!p.layers.sun,frame.sun,dt,st.reducedMotion,skyShift,opening ? shotSun : undefined);
       const moonFade=moon.update(utc,sunUniform.value,camera,!!p.layers.moon,frame.moon,dt,st.reducedMotion,skyShift);
       const auroraActive=aurora.update(utc,dt,st.reducedMotion,frame.aurora,p.detailOpen || p.readerOpen);

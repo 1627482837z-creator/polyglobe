@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { arrival, INTRO_MS, settled, sunriseShot, projectedEarthRadius } from "../client/src/arrival";
+import { arrival, INTRO_MS, settled, sunriseShot, projectedEarthRadius, preserveArrivalBeat } from "../client/src/arrival";
 import { surfaceSize } from "../client/src/earthQuality";
 
 test("the reveal, dolly and UI never reverse or overshoot", () => {
@@ -29,7 +29,7 @@ test("one surface resolution respects GPU limits, viewport and memory", () => {
 test("sunrise camera returns exactly to the normal projection and UTC Sun", () => {
   expect(sunriseShot(0)).toMatchObject({close:0,zoom:1,rise:0,cinematicSun:1});
   expect(sunriseShot(1200).zoom).toBeGreaterThan(3);
-  expect(sunriseShot(3000)).toEqual({close:0,zoom:1,rise:1,cinematicSun:0});
+  expect(sunriseShot(3000)).toEqual({close:0,zoom:1,rise:1,focusSun:0,warmth:0,cinematicSun:0});
   expect(arrival(2400).nav).toBeLessThan(.15);
 });
 
@@ -38,4 +38,21 @@ test("camera framing scales with its own projection and not with the CSS enlarge
   const canvas = projectedEarthRadius(2, 6, 2.8/2.3, 42);
   expect(canvas * 2.3).toBeCloseTo(full, 10);
   expect(Number.isFinite(projectedEarthRadius(2, 2, 1, 42))).toBe(true);
+});
+
+
+test("solar focus has a separate hold before Earth, then daylight and UI reveal", () => {
+  expect(arrival(600).surface).toBe(0);
+  expect(arrival(600).sun).toBeGreaterThan(.49);
+  expect(sunriseShot(500).focusSun).toBe(1);
+  expect(sunriseShot(1500).rise).toBeGreaterThan(.5);
+  expect(sunriseShot(1500).warmth).toBeGreaterThan(.8);
+  expect(arrival(2100).nav).toBe(0);
+});
+
+test("a slow GPU frame cannot skip the Sun-only or horizon shots", () => {
+  expect(preserveArrivalBeat(410, 980)).toBe(500);
+  expect(preserveArrivalBeat(500, 980)).toBe(980);
+  expect(preserveArrivalBeat(1190, 1810)).toBe(1420);
+  expect(preserveArrivalBeat(500, 516)).toBe(516);
 });

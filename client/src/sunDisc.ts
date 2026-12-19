@@ -59,9 +59,9 @@ export function solarDisc() {
   let visibility = 0;
   return { mesh, update(sun: THREE.Vector3, rotation: THREE.Quaternion, aspect: number,
     enabled: boolean, reveal: number, dt: number, reduced: boolean, shift: THREE.Vector2,
-    shot?: { center: THREE.Vector2; weight: number }) {
+    shot?: { center: THREE.Vector2; weight: number; focus?: number }) {
     const delta = (enabled ? reveal : 0) - visibility;
-    visibility += reduced ? delta : THREE.MathUtils.clamp(delta, -dt*2, dt*2);
+    visibility += reduced || shot ? delta : THREE.MathUtils.clamp(delta, -dt*2, dt*2);
     if (visibility === 0) {
       mesh.visible = false;
       gain.value = 0;
@@ -70,7 +70,7 @@ export function solarDisc() {
     direction.copy(sun).applyQuaternion(rotation);
     projectSun(direction, aspect, center).add(shift);
     if (shot) center.lerp(shot.center,shot.weight);
-    const radius = (aspect < 1 ? .071 : .061) * (1 - (shot?.weight ?? 0) * .34);
+    const radius = (aspect < 1 ? .071 : .061) * (1 - (shot?.weight ?? 0) * .34 + (shot?.focus ?? 0) * .52);
     size.set(radius * Math.min(1, 1/aspect), radius * Math.min(1, aspect));
     // Facing the Sun, the observer would have it behind the camera.
     const utcGain = 1 - THREE.MathUtils.smoothstep(direction.z, .95, .99);
