@@ -44,6 +44,8 @@ const BLOCKED_HOSTS = [
   "chosun.com",
   "laodong.vn",
   "stuff.co.nz",
+  // 本地可提取但 Railway 出口页面变体无正文（2026-12-19 线上复测仍 no-content）
+  "kompas.com", "reliefweb.int",
 ];
 const BLOCKED_SOURCE_NAMES = new Set(["reuters", "路透社", "路透"]);
 
