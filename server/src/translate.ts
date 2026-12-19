@@ -15,7 +15,7 @@ export { resetGoogleGatewayForTests } from "./translateGateway";
  * 翻译提供方抽象（链式 fallback）。
  *
  * 标题链路（auto 时，按顺序逐个尝试，成功即停，失败留给下一家）：
- *   LLM（有 TRANSLATION_API_KEY 时） > Google 免费 > MyMemory 免费 > 火山官方（保底） > Azure 官方（保底） > 回原文
+ *   LLM（有 TRANSLATION_API_KEY 时） > Google 免费 > MyMemory 免费 > 火山官方（保底） > 阿里云官方（保底） > Azure 官方（保底） > 回原文
  * - Google：免 key 非官方接口 translate.googleapis.com/translate_a/single?client=gtx，
  *   无 SLA、可能被反爬拦（本机实测：即使带浏览器 UA 也回 Sorry 页面）。
  *   失败不抛错，只返回 null，交给下一家。
@@ -24,6 +24,11 @@ export { resetGoogleGatewayForTests } from "./translateGateway";
  *   需 TRANSLATION_VOLC_ACCESS_KEY_ID + TRANSLATION_VOLC_SECRET_ACCESS_KEY，
  *   没配 key 自动跳过；本地月度记账到 180 万字符（免费额 90%）硬停，
  *   绝不超额扣费（2026-12-19 Ethan 授权接入，子用户 xiaodi 仅翻译权限）。
+ * - 阿里云：官方机器翻译通用版 TranslateGeneral，每月前 100 万字符免费、
+ *   超出后付费；需 TRANSLATION_ALIYUN_ACCESS_KEY_ID +
+ *   TRANSLATION_ALIYUN_ACCESS_KEY_SECRET，没配 key 自动跳过；本地月度记账
+ *   到 90 万字符（免费额 90%）硬停，绝不超额扣费（2026-12-19 Ethan 授权
+ *   再加一层兜底）。
  * - Azure：官方 Microsoft Translator，F0 免费层每月 200 万字符，
  *   需 TRANSLATION_AZURE_KEY + TRANSLATION_AZURE_REGION；没配 key 时自动跳过，
  *   配了就是最后一道保底——前面全挂了才烧它的额度。
@@ -710,9 +715,14 @@ export function volcMonthKey(now = Date.now()): string {
  * 宁可少用免费额，不冒超额扣费风险。标题与正文共用同一账本，
  * 跨月新月份键自动从 0 开始。
  */
-export function reserveVolcChars(chars: number, now = Date.now()): boolean {
+export function reserveProviderChars(
+  provider: string,
+  chars: number,
+  cap: number,
+  now = Date.now(),
+): boolean {
   if (chars <= 0) return true;
-  if (chars > VOLC_MONTHLY_CHAR_CAP) return false;
+  if (chars > cap) return false;
   const month = volcMonthKey(now);
   sqliteDb.exec(
     `CREATE TABLE IF NOT EXISTS translation_usage (
@@ -723,18 +733,22 @@ export function reserveVolcChars(chars: number, now = Date.now()): boolean {
   const tx = sqliteDb.transaction(() => {
     sqliteDb
       .query(
-        "INSERT OR IGNORE INTO translation_usage (provider, month, chars, updated_at) VALUES ('volcengine', ?, 0, ?)",
+        "INSERT OR IGNORE INTO translation_usage (provider, month, chars, updated_at) VALUES (?, ?, 0, ?)",
       )
-      .run(month, now);
+      .run(provider, month, now);
     const r = sqliteDb
       .query(
         `UPDATE translation_usage SET chars = chars + ?, updated_at = ?
-         WHERE provider = 'volcengine' AND month = ? AND chars + ? <= ?`,
+         WHERE provider = ? AND month = ? AND chars + ? <= ?`,
       )
-      .run(chars, now, month, chars, VOLC_MONTHLY_CHAR_CAP);
+      .run(chars, now, provider, month, chars, cap);
     return r.changes > 0;
   });
   return tx();
+}
+
+export function reserveVolcChars(chars: number, now = Date.now()): boolean {
+  return reserveProviderChars("volcengine", chars, VOLC_MONTHLY_CHAR_CAP, now);
 }
 
 /**
@@ -868,6 +882,170 @@ async function translateBatchViaVolc(
   return out.length === texts.length ? out : null;
 }
 
+
+/** 阿里云是否配好了保底 key（AccessKey ID + Secret 缺一不可）。 */
+export function isAliyunConfigured(): boolean {
+  return Boolean(
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_ID?.trim() &&
+      process.env.TRANSLATION_ALIYUN_ACCESS_KEY_SECRET?.trim(),
+  );
+}
+
+/**
+ * 阿里云语种代码映射（官方语言代码列表，2026-12-19 核）：
+ * 简体中文是 zh、繁体 zh-tw；蒙古语 mn 仅支持与中文互译（本站正是译入
+ * 中文，够用）。表外语种返回 null，调用方诚实跳过该源。
+ */
+const ALIYUN_LANGS = new Set([
+  "zh", "zh-tw", "en", "ja", "ko", "ar", "fa", "th", "it", "es", "pt",
+  "fr", "de", "ru", "uk", "pl", "tr", "id", "vi", "hi", "ur", "mn", "nl",
+  "sv", "da", "no", "fi", "hu", "cs", "hr", "el", "he", "ro", "bg",
+  "sr", "sk", "sl", "lt", "lv", "et", "ca", "ms", "tl", "bn", "ta", "te",
+  "ml", "mr", "pa", "gu", "kn", "my", "km", "lo", "ka", "hy", "az", "kk",
+  "ky", "tg", "tk", "uz", "ps", "ku", "am", "sw", "so", "ha", "yo",
+  "ig", "zu", "xh", "af", "sq", "bs", "mk", "cy", "gl", "eu",
+]);
+export function aliyunLang(code: string): string | null {
+  if (code === "zh-Hans" || code === "zh-CN" || code === "zh") return "zh";
+  if (code === "zh-Hant" || code === "zh-TW") return "zh-tw";
+  if (code === "nb") return "no";
+  return ALIYUN_LANGS.has(code) ? code : null;
+}
+
+/** 阿里云月度硬上限：免费额 100 万字符的 90%，到线停源绝不超额扣费。 */
+export const ALIYUN_MONTHLY_CHAR_CAP = 900_000;
+
+export function reserveAliyunChars(chars: number, now = Date.now()): boolean {
+  return reserveProviderChars("aliyun", chars, ALIYUN_MONTHLY_CHAR_CAP, now);
+}
+
+/** 阿里云 RPC 签名百分号编码：RFC 3986，空格 %20、* %2A、~ 不编码。 */
+function aliyunPercentEncode(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase(),
+  );
+}
+
+/**
+ * 阿里云 OpenAPI RPC 签名（HMAC-SHA1，SignatureVersion 1.0，官方签名机制）：
+ * 参数按名排序百分号编码 → stringToSign = POST&%2F&编码(规范化参数) →
+ * 以 AccessKeySecret + "&" 为密钥 HMAC-SHA1 后 Base64。
+ * 返回可直接作 form body 的编码串（含 Signature）。导出供固定向量测试。
+ */
+export function signAliyunRequest(opts: {
+  accessKeyId: string;
+  accessKeySecret: string;
+  params: Record<string, string>;
+  date: Date;
+  nonce: string;
+}): { signature: string; body: string } {
+  const all: Record<string, string> = {
+    ...opts.params,
+    AccessKeyId: opts.accessKeyId,
+    Format: "JSON",
+    SignatureMethod: "HMAC-SHA1",
+    SignatureNonce: opts.nonce,
+    SignatureVersion: "1.0",
+    Timestamp: opts.date.toISOString().replace(/\.\d{3}Z$/, "Z"),
+    Version: "2018-10-12",
+  };
+  const canonical = Object.keys(all)
+    .sort()
+    .map((k) => `${aliyunPercentEncode(k)}=${aliyunPercentEncode(all[k])}`)
+    .join("&");
+  const stringToSign = `POST&%2F&${aliyunPercentEncode(canonical)}`;
+  const signature = createHmac("sha1", opts.accessKeySecret + "&")
+    .update(stringToSign)
+    .digest("base64");
+  const body =
+    canonical + `&Signature=${aliyunPercentEncode(signature)}`;
+  return { signature, body };
+}
+
+/**
+ * 阿里云机器翻译通用版批量翻译（保底）。官方 TranslateGeneral 单条文本
+ * 一次请求、SourceText ≤5000 字符、QPS 上限 50；内部 4 并发逐条调用，
+ * 任一条失败整批返回 null 留给下一家（已记账字符不退，见
+ * reserveProviderChars）。错误响应（Code 非 200）不当译文。
+ */
+async function translateBatchViaAliyun(
+  texts: string[],
+  sourceLang: string,
+  targetLang: string,
+): Promise<string[] | null> {
+  const accessKeyId = process.env.TRANSLATION_ALIYUN_ACCESS_KEY_ID?.trim();
+  const accessKeySecret =
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_SECRET?.trim();
+  if (!accessKeyId || !accessKeySecret) return null;
+  const src = aliyunLang(sourceLang);
+  const tgt = aliyunLang(targetLang);
+  if (!src || !tgt) return null;
+  if (texts.some((t) => t.length > 5000)) return null;
+  const out: (string | null)[] = texts.map(() => null);
+  const queue = texts.map((_, i) => i);
+  let failed = false;
+  const workers = Array.from(
+    { length: Math.min(4, queue.length) },
+    async () => {
+      while (queue.length > 0 && !failed) {
+        const i = queue.shift()!;
+        const text = texts[i];
+        if (!reserveAliyunChars(text.length)) {
+          failed = true;
+          return;
+        }
+        const { body } = signAliyunRequest({
+          accessKeyId,
+          accessKeySecret,
+          params: {
+            Action: "TranslateGeneral",
+            FormatType: "text",
+            Scene: "general",
+            SourceLanguage: src,
+            SourceText: text,
+            TargetLanguage: tgt,
+          },
+          date: new Date(),
+          nonce: createHash("sha256")
+            .update(`${Date.now()}-${i}-${Math.random()}`)
+            .digest("hex"),
+        });
+        const res = await fetch("https://mt.cn-hangzhou.aliyuncs.com/", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body,
+          signal: AbortSignal.timeout(30_000),
+        }).catch(() => null);
+        if (!res || !res.ok) {
+          failed = true;
+          return;
+        }
+        const json = (await res.json().catch(() => null)) as {
+          Code?: number | string;
+          Data?: { Translated?: string };
+        } | null;
+        const translated = json?.Data?.Translated?.trim();
+        if (
+          !json ||
+          Number(json.Code) !== 200 ||
+          !translated ||
+          isTranslationErrorText(translated)
+        ) {
+          failed = true;
+          return;
+        }
+        out[i] = translated;
+      }
+    },
+  );
+  await Promise.all(workers);
+  if (failed || out.some((x) => x === null)) return null;
+  return out as string[];
+}
+
 export type TranslateItem = {
   /** 频道 id（与 url 一起生成稳定缓存键） */
   channelId: string;
@@ -887,7 +1065,7 @@ export type TranslateResult = {
   ok: boolean;
 };
 
-type Provider = "llm" | "google" | "mymemory" | "volcengine" | "azure" | "none";
+type Provider = "llm" | "google" | "mymemory" | "volcengine" | "aliyun" | "azure" | "none";
 
 /** 解析 TRANSLATION_PROVIDER，auto 时返回完整链路（标题翻译用）。 */
 export function resolveChain(): Provider[] {
@@ -899,13 +1077,15 @@ export function resolveChain(): Provider[] {
   if (p === "google") return ["google"];
   if (p === "mymemory") return ["mymemory"];
   if (p === "volcengine") return isVolcConfigured() ? ["volcengine"] : ["none"];
+  if (p === "aliyun") return isAliyunConfigured() ? ["aliyun"] : ["none"];
   if (p === "azure") return isAzureConfigured() ? ["azure"] : ["none"];
-  // auto：LLM（有 key）> Google 免费 > MyMemory 免费 > 火山保底 > Azure 保底
-  // （火山/Azure 配了 key 才进链；火山免费额已备好且带硬上限，排 Azure 前）
+  // auto：LLM（有 key）> Google 免费 > MyMemory 免费 > 火山保底 > 阿里云保底 > Azure 保底
+  // （官方保底配了 key 才进链；火山免费额最大排最前，阿里云次之，Azure 最后）
   const chain: Provider[] = [];
   if (process.env.TRANSLATION_API_KEY) chain.push("llm");
   chain.push("google", "mymemory");
   if (isVolcConfigured()) chain.push("volcengine");
+  if (isAliyunConfigured()) chain.push("aliyun");
   if (isAzureConfigured()) chain.push("azure");
   return chain;
 }
@@ -1127,6 +1307,8 @@ export async function translateTitles(
       await tryPerItem(translateViaMyMemory);
     } else if (prov === "volcengine") {
       await tryBatch(translateBatchViaVolc, 16);
+    } else if (prov === "aliyun") {
+      await tryBatch(translateBatchViaAliyun, 16);
     } else if (prov === "azure") {
       await tryBatch(translateBatchViaAzure, 20);
     }
@@ -1145,7 +1327,7 @@ export async function translateTitles(
         ok: false,
       });
     }
-    const azureHint = isVolcConfigured() || isAzureConfigured()
+    const azureHint = isVolcConfigured() || isAliyunConfigured() || isAzureConfigured()
       ? ""
       : "（未配官方保底：配 TRANSLATION_VOLC_ACCESS_KEY_ID + TRANSLATION_VOLC_SECRET_ACCESS_KEY 可走火山机器翻译，每月前 200 万字符免费）";
     // 校验拦下的失败单独说明，别只写“免费翻译全部失败”误导排查。
@@ -1471,6 +1653,7 @@ export async function translateArticle(
     else if (prov === "google") await tryGoogleArticle();
     else if (prov === "mymemory") await tryPerItemArticle(translateViaMyMemory);
     else if (prov === "volcengine") await tryBatchArticle(translateBatchViaVolc, 16);
+    else if (prov === "aliyun") await tryBatchArticle(translateBatchViaAliyun, 16);
     else if (prov === "azure") await tryBatchArticle(translateBatchViaAzure, 20);
   }
   const chainLabel = attempted.join(" > ") || "none";

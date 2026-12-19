@@ -36,6 +36,11 @@ import {
   reserveVolcChars,
   signVolcRequest,
   VOLC_MONTHLY_CHAR_CAP,
+  isAliyunConfigured,
+  aliyunLang,
+  reserveAliyunChars,
+  signAliyunRequest,
+  ALIYUN_MONTHLY_CHAR_CAP,
 } from "./translate";
 import { sqliteDb } from "./db";
 
@@ -1280,6 +1285,124 @@ describe("火山机器翻译保底（2026-12-19 接入）", () => {
       })) as unknown as typeof fetch;
     const r = await translateTitles(
       [{ channelId: "us", url: "https://example.com/volc-2", title: "Some headline here", sourceLang: "en" }],
+      "zh-Hans",
+    );
+    expect(r.results[0].ok).toBe(false);
+    expect(r.results[0].translated).toBe("Some headline here");
+  });
+});
+
+describe("阿里云机器翻译保底（2026-12-19 接入）", () => {
+  const realFetch = globalThis.fetch;
+  const saved: Record<string, string | undefined> = {};
+  const keys = [
+    "TRANSLATION_ALIYUN_ACCESS_KEY_ID",
+    "TRANSLATION_ALIYUN_ACCESS_KEY_SECRET",
+    "TRANSLATION_PROVIDER",
+  ];
+  beforeEach(() => {
+    for (const k of keys) saved[k] = process.env[k];
+    sqliteDb.exec("DELETE FROM translation_usage WHERE provider = 'aliyun'");
+  });
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+    sqliteDb.exec("DELETE FROM translation_usage WHERE provider = 'aliyun'");
+  });
+
+  test("语种映射：zh-Hans→zh、zh-Hant→zh-tw、蒙古语 mn 支持、表外跳过", () => {
+    expect(aliyunLang("zh-Hans")).toBe("zh");
+    expect(aliyunLang("zh-Hant")).toBe("zh-tw");
+    expect(aliyunLang("mn")).toBe("mn");
+    expect(aliyunLang("fa")).toBe("fa");
+    expect(aliyunLang("nb")).toBe("no");
+    expect(aliyunLang("xx")).toBeNull();
+  });
+
+  test("RPC 签名固定向量（独立 Python 实现对照）", () => {
+    const { signature, body } = signAliyunRequest({
+      accessKeyId: "test-ak",
+      accessKeySecret: "test-secret",
+      params: {
+        Action: "TranslateGeneral",
+        FormatType: "text",
+        Scene: "general",
+        SourceLanguage: "en",
+        SourceText: "Hello world",
+        TargetLanguage: "zh",
+      },
+      date: new Date("2026-12-19T06:00:00Z"),
+      nonce: "test-nonce-123",
+    });
+    expect(signature).toBe("qL8ReV+qfXg0dwFq7NeOp8Z7tt0=");
+    expect(body).toContain("Signature=qL8ReV%2BqfXg0dwFq7NeOp8Z7tt0%3D");
+    expect(body).toContain("SourceText=Hello%20world");
+  });
+
+  test("月度硬上限：预留记账到 90 万停、跨月重置、与火山账本隔离", () => {
+    expect(ALIYUN_MONTHLY_CHAR_CAP).toBe(900_000);
+    const dec = Date.UTC(2026, 11, 19, 6, 0, 0);
+    expect(reserveAliyunChars(899_999, dec)).toBe(true);
+    expect(reserveAliyunChars(2, dec)).toBe(false);
+    expect(reserveAliyunChars(1, dec)).toBe(true);
+    expect(reserveAliyunChars(1, dec)).toBe(false);
+    const jan = Date.UTC(2027, 0, 1, 0, 0, 0);
+    expect(reserveAliyunChars(100, jan)).toBe(true);
+    sqliteDb.exec("DELETE FROM translation_usage WHERE provider = 'volcengine'");
+    expect(reserveVolcChars(100, dec)).toBe(true);
+    sqliteDb.exec("DELETE FROM translation_usage WHERE provider = 'volcengine'");
+  });
+
+  test("未配 key 时阿里云不进链、provider 指定也降级 none", () => {
+    delete process.env.TRANSLATION_ALIYUN_ACCESS_KEY_ID;
+    delete process.env.TRANSLATION_ALIYUN_ACCESS_KEY_SECRET;
+    process.env.TRANSLATION_PROVIDER = "auto";
+    expect(isAliyunConfigured()).toBe(false);
+    expect(resolveChain()).not.toContain("aliyun");
+    process.env.TRANSLATION_PROVIDER = "aliyun";
+    expect(resolveChain()).toEqual(["none"]);
+  });
+
+  test("配 key 后标题走阿里云：签名参数齐全、译文入缓存、字符记账", async () => {
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_ID = "test-ak";
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_SECRET = "test-secret";
+    process.env.TRANSLATION_PROVIDER = "aliyun";
+    let seenBody = "";
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      expect(String(url)).toBe("https://mt.cn-hangzhou.aliyuncs.com/");
+      seenBody = String(init?.body ?? "");
+      return Response.json({
+        Code: 200,
+        Message: "success",
+        Data: { Translated: "你好世界新闻" },
+      });
+    }) as typeof fetch;
+    const r = await translateTitles(
+      [{ channelId: "us", url: "https://example.com/aliyun-1", title: "Hello world news", sourceLang: "en" }],
+      "zh-Hans",
+    );
+    expect(r.results[0].ok).toBe(true);
+    expect(r.results[0].translated).toBe("你好世界新闻");
+    expect(seenBody).toContain("Action=TranslateGeneral");
+    expect(seenBody).toContain("SignatureMethod=HMAC-SHA1");
+    expect(seenBody).toContain("Signature=");
+    const row = sqliteDb
+      .query("SELECT chars FROM translation_usage WHERE provider = 'aliyun' AND month = ?")
+      .get(volcMonthKey()) as { chars: number };
+    expect(row.chars).toBe("Hello world news".length);
+  });
+
+  test("阿里云错误响应不当译文：诚实回原文不缓存", async () => {
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_ID = "test-ak";
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_SECRET = "test-secret";
+    process.env.TRANSLATION_PROVIDER = "aliyun";
+    globalThis.fetch = (async () =>
+      Response.json({ Code: 10010, Message: "账号没有开通服务" })) as unknown as typeof fetch;
+    const r = await translateTitles(
+      [{ channelId: "us", url: "https://example.com/aliyun-2", title: "Some headline here", sourceLang: "en" }],
       "zh-Hans",
     );
     expect(r.results[0].ok).toBe(false);
