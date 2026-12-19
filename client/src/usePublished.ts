@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { GlobeData } from "./api";
+import { mergeStableChannels } from "./stableSnapshot";
 
 type Snapshot = Extract<GlobeData,{unchanged:false}> & {receivedAt?:number};
 const page = crypto.randomUUID();
@@ -14,11 +15,23 @@ export function usePublished(data:Snapshot|undefined, hold=false) {
   // 一次性应用。列表在此期间停留在打开时的快照（租约过期仍按时过滤）。
   const holdRef = useRef(hold); holdRef.current = hold;
   const pendingVersion = useRef<string|null>(null);
+  // 原子切换（2026-12-19 列表跳动修复）：SSE 新版本先到、快照后到时
+  // 不立即 setLive——否则 safe 因版本不匹配失效、held 过滤掉已验证条目，
+  // 全球头条条数 16→9→16 反复。等新快照数据到达再同帧切换。
+  const pendingLive = useRef<string|null>(null);
+  useEffect(()=>{
+    if (pendingLive.current && data?.version === pendingLive.current) {
+      setLive(pendingLive.current); pendingLive.current = null;
+    }
+  },[data]);
   useEffect(()=>{
     if (hold || !pendingVersion.current) return;
     const version = pendingVersion.current; pendingVersion.current = null;
-    if (version !== "__stale__") setLive(version);
     const cache = client.getQueryData<Snapshot>(["globe"]);
+    if (version !== "__stale__") {
+      if (cache?.version === version) setLive(version);
+      else pendingLive.current = version;
+    }
     if (cache && cache.version !== version) void client.invalidateQueries({queryKey:["globe"]});
   },[hold,client]);
   const [clock,setClock] = useState(Date.now);
@@ -43,9 +56,10 @@ export function usePublished(data:Snapshot|undefined, hold=false) {
         window.clearTimeout(timer);
         timer = window.setTimeout(resume,35000);
         if (holdRef.current) { pendingVersion.current = e.data; return; }
-        setLive(e.data);
         const cache = client.getQueryData<Snapshot>(["globe"]);
-        if (cache && cache.version !== e.data) void client.invalidateQueries({queryKey:["globe"]});
+        if (cache && cache.version === e.data) { setLive(e.data); return; }
+        pendingLive.current = e.data;
+        void client.invalidateQueries({queryKey:["globe"]});
       };
       events.onerror = ()=>{
         if (current !== events) return;
@@ -97,14 +111,21 @@ export function usePublished(data:Snapshot|undefined, hold=false) {
   // 条目）直到新版就绪再切换，不用假数据、真空频道仍如实显示。
   const [held,setHeld] = useState<Snapshot|undefined>(undefined);
   useEffect(()=>{ if (safe && remaining>0) setHeld(safe); },[safe,remaining]);
+  // 稳定合并：新快照按上一份列表顺序重排，保滚动与可见顺序。
+  const prevReturned = useRef<Snapshot|undefined>(undefined);
+  const stabilize = (snap: Snapshot): Snapshot => {
+    const merged = {...snap, channels: mergeStableChannels(prevReturned.current?.channels, snap.channels)};
+    prevReturned.current = merged;
+    return merged;
+  };
   if (!navigator.onLine) return undefined;
-  if (safe && remaining>0) return safe;
+  if (safe && remaining>0) return stabilize(safe);
   if (!held?.serverTime || !held.receivedAt) return undefined;
   const heldNow = held.serverTime + Math.max(clock,Date.now()) - held.receivedAt;
   // 已验证全文仍需 live 租约与版本匹配，保留期不放宽；链接条目按预览租约过滤。
-  return {...held,refreshing:true,channels:held.channels.map(c=>({...c,items:c.items.filter(a=>
+  return stabilize({...held,refreshing:true,channels:held.channels.map(c=>({...c,items:c.items.filter(a=>
     (!a.publicationId || live===held.version) &&
-    Date.parse((a.publicationId ? a.articleVerdictExpiresAt : a.previewExpiresAt) ?? "") > heldNow)}))};
+    Date.parse((a.publicationId ? a.articleVerdictExpiresAt : a.previewExpiresAt) ?? "") > heldNow)}))});
 }
 
 // One anonymous impression per publication and page, only when visible.
