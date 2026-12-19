@@ -20,7 +20,9 @@
         };
         const events = ["pointerdown","wheel","keydown","arrivalcomplete"];
         for (const type of events) window.addEventListener(type,skip,{capture:true,passive:true});
-        const deadline = setTimeout(skip,15000);
+        const deadline = setTimeout(() => {
+          if (root.dataset.arrival === "waiting") skip();
+        },15000);
       }
     </script>
     <title>POLYGLOBE 3D · 情报图层</title>

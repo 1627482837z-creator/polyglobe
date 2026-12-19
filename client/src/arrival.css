@@ -1,14 +1,16 @@
-/* Opacities only. Preserve the final stage geometry and the glass snapshot hosts. */
+/* Keep UI layers rasterized below one 8-bit alpha step. Fully transparent panels
+   otherwise pay their first paint during the dolly. Release layers at handoff. */
 html[data-arrival] :is(.app > :not(.main), .main > :not(.stage), .stage > :not(.globe-mount)) {
-  opacity: var(--arrival-nav,0) !important;
+  will-change: opacity;
+  opacity: max(.001,var(--arrival-nav,0)) !important;
 }
-html[data-arrival] .main > .sidebar.left { opacity: var(--arrival-left,0) !important; }
-html[data-arrival] .main > .sidebar.right { opacity: var(--arrival-right,0) !important; }
+html[data-arrival] .main > .sidebar.left { opacity: max(.001,var(--arrival-left,0)) !important; }
+html[data-arrival] .main > .sidebar.right { opacity: max(.001,var(--arrival-right,0)) !important; }
 html[data-arrival] :is(.app,.app .main,.app .stage) {
-  background: #020408 !important;
   border-color: transparent;
 }
 html[data-arrival] .stage { overflow:visible; }
+html[data-arrival] .globe-mount canvas { pointer-events:none; }
 html[data-arrival] .globe-mount { translate: var(--arrival-x,0px) var(--arrival-y,0px); }
 html[data-arrival="waiting"] .globe-mount { opacity:0; }
 html[data-arrival] .globe-loading { visibility:hidden; }

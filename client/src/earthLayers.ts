@@ -9,7 +9,7 @@ export function emptyMask() {
 export function loadMask(url: string, width: number, ready: (texture: THREE.DataTexture) => void, failed?: () => void) {
   const image = new Image();
   image.decoding = "async";
-  image.fetchPriority = "low";
+  image.fetchPriority = "auto";
   image.onload = () => {
     const { naturalWidth: w, naturalHeight: h } = image;
     if (w !== width || h !== width / 2) return failed?.();

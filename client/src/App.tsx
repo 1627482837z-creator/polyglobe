@@ -1458,7 +1458,7 @@ export default function App() {
 
   const credits = (
     <div className="earth-credits">
-      <span title="NASA Blue Marble 2004 年 7 月 · 历史云图模拟漂移，不代表实时天气">NASA · 2002 历史云图</span>{renderedLayers.daylight && " · UTC 日照 · 2016 夜灯"}
+      <span title="Natural Earth 海陆边界 · NASA Earth Observatory Blue Marble 2004 年 7 月 · 历史云图模拟漂移，不代表实时天气">NASA · 2002 历史云图</span>{renderedLayers.daylight && " · UTC 日照 · 2016 夜灯"}
     </div>
   );
 

@@ -243,24 +243,24 @@ function makeLabelTexture(text: string, highlight: boolean): THREE.CanvasTexture
 
 // ---- 地球优化：真实太阳位置 / 夜面灯光 / 云层 / 海洋高光（程序化，无外部纹理）----
 /** 海洋高光图：海洋亮、陆地黑，Phong specularMap 用（海洋镜面、陆地哑光）。 */
-function makeSpecularTexture(): THREE.CanvasTexture {
-  const W = 1024, H = 512;
-  const c = document.createElement("canvas"); c.width = W; c.height = H;
-  const ctx = c.getContext("2d")!;
-  const image = ctx.createImageData(W,H);
-  const mask = decodeLandMask();
-  const spaceMask = correctedSpaceWaterMask(mask);
-  for(let y=0;y<H;y++) for(let x=0;x<W;x++){
-    const i=(y*W+x)*4;
-    const mx=Math.floor(((x+W/4)%W)*LAND_MASK_W/W);
-    const my=Math.floor(y*LAND_MASK_H/H);
-    image.data[i]=isLandCell(mask,mx,my)?0:138;
-    // Keep original red for the news shader and the repaired green for deep space.
-    image.data[i+1]=isLandCell(spaceMask,mx,my)?0:138;
-    image.data[i+3]=255;
+function makeSpecularTexture(): THREE.DataTexture {
+  // R8 keeps the full 2K coastline at the byte cost of the old 1K RGBA canvas.
+  const bits = correctedSpaceWaterMask(decodeLandMask());
+  const pixels = new Uint8Array(LAND_MASK_W * LAND_MASK_H);
+  const lookup = Array.from({length:256}, (_, b) =>
+    Uint8Array.from({length:8}, (_, bit) => b & (1 << bit) ? 0 : 138));
+  for (let y=0; y<LAND_MASK_H; y++) {
+    const row = (LAND_MASK_H-1-y)*LAND_MASK_W; // DataTexture rows start in the south.
+    for (let x=0; x<LAND_MASK_W; x+=8)
+      pixels.set(lookup[bits[(y*LAND_MASK_W+x) >> 3]],row+x);
   }
-  ctx.putImageData(image,0,0);
-  return new THREE.CanvasTexture(c);
+  const texture = new THREE.DataTexture(pixels,LAND_MASK_W,LAND_MASK_H,THREE.RedFormat);
+  texture.wrapS = THREE.RepeatWrapping;
+  texture.offset.x = .25;
+  texture.magFilter = THREE.LinearFilter;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.generateMipmaps = texture.needsUpdate = true;
+  return texture;
 }
 
 /** 欧洲密集区判定（聚合用）：英法德意西波兰等，俄罗斯/土耳其不入簇 */
@@ -270,7 +270,7 @@ export function isEuropeCluster(lat: number, lon: number): boolean {
 
 function makeGlobeTexture(anisotropy: number, grid: boolean): THREE.CanvasTexture {
 
-  const W = 1024, H = W/2;
+  const W = 512, H = W/2;
   const c = document.createElement("canvas");
   c.width = W;
   c.height = H;
@@ -375,6 +375,7 @@ function drawGraticule(ctx: CanvasRenderingContext2D, W: number, H: number) {
 // Tag only the loaded color image. The procedural fallback retains its original encoding.
 function tryBlueMarble(map: THREE.CanvasTexture, size: number, grid: boolean, wake: () => void, failed: () => void) {
   const image = new Image();
+  image.fetchPriority = 'high';
   const canvas = map.image as HTMLCanvasElement;
   let ready = false;
   const repaint = () => {
@@ -597,8 +598,9 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const root = document.documentElement;
     const finish = () => window.dispatchEvent(new Event("arrivalcomplete"));
     let opening = !!root.dataset.arrival;
-    let disposed = false, ready = false, start = -1;
+    let disposed = false, ready = false, start = -1, warmFrames = 0;
     let frame = opening ? arrival(0) : settled;
+    let pendingMarker: THREE.Sprite | undefined;
     const reveal = { value:frame.surface }, air = { value:frame.air };
     const nightGain = { value:frame.lights }, cloudGain = {value:frame.clouds};
     const loaded = new Set<string>();
@@ -614,8 +616,23 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         renderer.initTexture(tex);
       // The channel sprites can be replaced between tasks. Do not poll disposed
       // programs asynchronously. Warm the complete scene behind the loading dot.
+      camera.updateMatrixWorld();
+      updateLabelFacing();
+      for (const sprite of markerGroup.children)
+        sprite.visible = _tmpV1.copy(sprite.position).applyEuler(group.rotation).z > 0;
+      // A slow channel snapshot must not delay the globe or trigger compilation
+      // as markers fade in. Reuse an existing map for the hidden sprite pass.
+      if (!markerGroup.children.length) {
+        pendingMarker = new THREE.Sprite(new THREE.SpriteMaterial({
+          map: st.glowCache.get("#7dd3fc") ?? globeMat.map, transparent: true,
+        }));
+        scene.add(pendingMarker);
+      }
       renderer.compile(scene,camera);
       renderer.render(scene,camera);
+      pendingMarker?.removeFromParent();
+      // Allow the GPU to present the hidden warm-up before starting the clock.
+      warmFrames = 2;
       ready = true;
       invalidate.current();
     };
@@ -680,7 +697,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           float specularStrength = 1.;
           #ifdef USE_SPECULARMAP
             vec4 oceanMask = texture2D(specularMap,vSpecularMapUv);
-            specularStrength = oceanMask.g;
+            specularStrength = oceanMask.r;
           #endif
         `)
         .replace(
@@ -697,7 +714,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
             // Replace broad Phong bloom with the solar reflection over water.
             outgoingLight -= reflectedLight.directSpecular;
             float shadow = 0.;
-            if (uDaylight > .5 && sunAmt > .055) shadow = uCloudGain * modelCloudShadow(n,uSunDir,sunAmt);
+            if (sunAmt > .055) shadow = uDaylight * uCloudGain * modelCloudShadow(n,uSunDir,sunAmt);
             outgoingLight *= (1.-shadow) * mix(1.,mix(.54,1.,smoothstep(-.04,.8,sunAmt)),uDaylight);
             float water = smoothstep(.08,.45,specularStrength);
             // Fresnel-like directional highlight, limited by historical cloud shadow.
@@ -787,7 +804,6 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           float coverage = texture2D(map, vMapUv).r;
           float mu = dot(normalize(cloudNormal), sun);
           float day = daylightAt(mu+.04, enabled);
-          diffuseColor.a *= smoothstep(.055,.94,coverage) * mix(.18,1.,day);
           diffuseColor.rgb *= mix(vec3(.055,.079,.13),vec3(.92,.96,1.),day);
           diffuseColor.rgb *= mix(vec3(1.),vec3(1.,.73,.51),duskAt(mu,enabled));
           {
@@ -1362,6 +1378,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const endArrival = () => {
       if (!opening) return;
       opening = false;
+      pendingMarker?.material.dispose();
+      pendingMarker = undefined;
       frame = settled;
       group.scale.setScalar(1);
       camera.position.z = st.targetDist;
@@ -1369,12 +1387,19 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       for (const key of ["point","x","y","nav","left","right"]) root.style.removeProperty("--arrival-"+key);
       performance.mark("earth-arrived");
       st.dirty = true;
+      st.perf.windowStart = st.quality.lastFrameNow = performance.now();
+      st.perf.frames = st.quality.idx = st.quality.count = 0;
       if (start < 0 || document.hidden) invalidate.current();
     };
-    if (opening) window.addEventListener("arrivalend",endArrival);
+    const onOrientation = () => { if (opening) finish(); };
+    if (opening) {
+      window.addEventListener("arrivalend",endArrival);
+      window.addEventListener("orientationchange",onOrientation);
+    }
     const advance = (now:number) => {
       if (start < 0) {
         start = now;
+        st.perf.windowStart = st.quality.lastFrameNow = now;
         const box = mount.getBoundingClientRect();
         dx = innerWidth/2 - box.left - box.width/2;
         dy = innerHeight/2 - box.top - box.height/2;
@@ -1516,6 +1541,11 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const animate = (time?: number) => {
       st.raf=0;
       if (opening && !ready) return;
+      if (opening && warmFrames > 0) {
+        warmFrames--;
+        st.raf = requestAnimationFrame(animate);
+        return;
+      }
       // THREE.Timer 必须每帧调 update() 才会推进内部时间；
       // 之前只调 getDelta() 导致 dt 恒为 0，自动旋转与聚焦动画全都不动。
       timer.update(time);
@@ -1558,7 +1588,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         const perf = st.perf;
         perf.frames += 1;
         const elapsed = now - perf.windowStart;
-        if (elapsed >= 1000) {
+        if (!opening && elapsed >= 1000) {
           const fps = (perf.frames * 1000) / elapsed;
           perf.lastFps = fps;
           perf.frames = 0;
@@ -1956,7 +1986,9 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
 
     return () => {
       disposed = true;
+      pendingMarker?.material.dispose();
       window.removeEventListener("arrivalend",endArrival);
+      window.removeEventListener("orientationchange",onOrientation);
       setSurfaceGrid.current = null;
       mapLoader?.dispose();
       cancelNight();
@@ -2036,7 +2068,16 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
   useEffect(() => {
     const st = stateRef.current;
     if (!st) return;
-    st.dirty = true; // 场景重建，下一帧必须渲染
+    st.dirty = true;
+    st.markerGroup.visible = layers.markers;
+    st.labelGroup.visible = layers.labels;
+    st.lastLabelKey = null;
+    // A new array from a UI update must not dispose the prewarmed sprite program.
+    const sig = JSON.stringify([selectedId, layers.rates, channels.map(c =>
+      [c.id, c.name, c.lat, c.lon, c.hasNew, c.heat, c.band])]);
+    if (sig === st.labelSig) return;
+    st.labelSig = sig;
+    st.labelsVersion++;
     const getGlow = (color: string): THREE.CanvasTexture => {
       let t = st.glowCache.get(color);
       if (!t) {
@@ -2153,15 +2194,6 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         st.labelCache.delete(key);
       }
     }
-    // 标签集签名变化 → labelsVersion +1，updateLabelFacing 下次必须重算一次
-    const sig = channels.map((c) => `${c.id}|${c.hasNew ? 1 : 0}`).join(";") + `#${selectedId}`;
-    if (sig !== st.labelSig) {
-      st.labelSig = sig;
-      st.labelsVersion++;
-    }
-    st.markerGroup.visible = layers.markers;
-    st.labelGroup.visible = layers.labels;
-    st.lastLabelKey=null;
   }, [channels, selectedId, layers.markers, layers.labels,layers.rates]);
 
   // ---- 弧线：选中国家连向其他国家 ----
