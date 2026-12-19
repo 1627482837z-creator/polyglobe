@@ -37,6 +37,14 @@ function result(overrides:Partial<ArticleResult>={},page=html,landing=url):Artic
 const queued = ()=>buildCandidates(queueChannels(),[],new Map(),Date.now()).candidates;
 
 const feed = (at=Date.now()) => publicChannels(at,true).find(c=>c.channelId==="global")!.items;
+test("各国频道封顶10篇，中国不封顶",()=>{
+  const rows=(p:string)=>Array.from({length:15},(_,i)=>({...item,rank:i+1,title:`${p} report number ${i} on local affairs today`,url:`https://journal.example.org/${p}-${i}`,canonicalUrl:`https://journal.example.org/${p}-${i}`}));
+  stage("jp",rows("jp"),Date.now()); stage("cn",rows("cn"),Date.now());
+  const ch=publicChannels(Date.now(),true);
+  expect(ch.find(c=>c.channelId==="jp")!.items).toHaveLength(10);
+  expect(ch.find(c=>c.channelId==="cn")!.items).toHaveLength(15);
+  expect(queueChannels().find(c=>c.id==="jp")!.items).toHaveLength(10);
+});
 test("iKon links cannot enter verification, expose summaries or count as pending",()=>{
   const link="https://ikon.mn/n/example";
   stage("global",[{...item,source:"iKon.mn",url:link,canonicalUrl:link,claimedPublisherUrl:"https://ikon.mn",

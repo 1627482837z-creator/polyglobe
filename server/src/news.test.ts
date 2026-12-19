@@ -203,7 +203,7 @@ describe("标题匹配补原文链接（2026-12-10）", () => {
     const deps = {fetchPrimary:async()=>primary,fetchDirect:async()=>direct};
     const pool = await fetchChannelPool(ch,Date.now()+5000,deps);
     expect(pool.items.slice(0,10).map(i=>i.url)).toEqual(primary.map(i=>i.url));
-    expect(pool.items.length).toBe(15);
+    expect(pool.items.length).toBe(10); // 2026-12-19 各国频道封顶10
     const fallback = await fetchChannelPool(ch,Date.now()+5000,{...deps,fetchDirect:async()=>{throw Error("offline")}});
     expect(fallback.items.map(i=>i.url)).toEqual(primary.map(i=>i.url));
   });

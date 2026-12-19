@@ -1,6 +1,6 @@
 import { digest, publisherLink } from "./publicationGate";
 import { hostOf, domainConsistency } from "./domainAliases";
-import { stage, publicChannels, HISTORY_WINDOW } from "./publications";
+import { stage, publicChannels, HISTORY_WINDOW, channelItemCap } from "./publications";
 import { eq } from "drizzle-orm";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -195,7 +195,8 @@ export function shouldKeepOldSnapshot(oldCount: number, newCount: number): boole
   return (oldCount > 0 && newCount === 0) || (oldCount >= 6 && newCount <= oldCount / 2);
 }
 
-export function retainRecentLinks(incoming:NewsItem[],previous:NewsItem[],previousAt:number,now:number) {
+export function retainRecentLinks(incoming:NewsItem[],previous:NewsItem[],previousAt:number,now:number,cap=22) {
+  incoming = incoming.slice(0,cap);
   const key = (i:NewsItem)=>normalizeUrl(i.canonicalUrl || i.originalUrl || i.url);
   const usable = (i:NewsItem)=>publisherLink({url_key:key(i),title:i.title,source:i.source,
     claim:i.claimedPublisherUrl ?? ""},i.canonicalUrl || i.originalUrl || i.url);
@@ -206,7 +207,7 @@ export function retainRecentLinks(incoming:NewsItem[],previous:NewsItem[],previo
   const titles = new Set(incoming.filter(usable).map(i=>normalizeTitleForMatch(i.title)));
   const limit = Math.min(12,old.length)-fresh;
   for (const item of old) {
-    if (merged.length>=22 || merged.length-incoming.length>=limit) break;
+    if (merged.length>=cap || merged.length-incoming.length>=limit) break;
     const seen = item.lastSeenAt ? Date.parse(item.lastSeenAt) : previousAt;
     const title=normalizeTitleForMatch(item.title);
     if (!Number.isFinite(seen) || seen>now || now-seen>=HISTORY_WINDOW ||
@@ -278,7 +279,7 @@ export async function candidateSnapshot(since?: string, opts: { observe?: boolea
     rawChannels.map(({ ch, items }) => ({ channelId: ch.id, items })),
   );
   const channels: ChannelPayload[] = rawChannels.map(({ ch, row }, idx) => {
-    const items = clustered[idx].items;
+    const items = clustered[idx].items.slice(0, channelItemCap(ch.id));
     // NEW 只给全球新闻；L1 移除的条目不再标 NEW
     const remaining = new Set(items.map((i) => normalizeUrl(i.url)));
     const newUrls = (ch.id === NEW_ONLY_CHANNEL_ID && row ? parseNewUrls(row.newUrlsJson) : [])
@@ -538,7 +539,7 @@ export async function fetchChannelPool(ch:ChannelDef, deadline:number,
   const supplementOnly = ["ca", "ng", "ar", "ua", "mn", "za", "ke", "cl"].includes(ch.id);
   const items = mergeSupplements(base, candidates, {
     directFirst: !base.length || (hasDirectRssConfig(ch.id) && !supplementOnly),
-  });
+  }).slice(0, channelItemCap(ch.id));
   if (!items.length) throw discovery.status==="rejected" ? discovery.reason : new Error("没有可用来源");
   return {items,candidates};
 }
@@ -712,7 +713,7 @@ async function refreshNewsInner(startedAt: number,retryIds?:ReadonlySet<string>)
           ? (JSON.parse(oldRow.itemsJson) as NewsItem[])
           : [];
         const incoming = items;
-        if (oldRow) items = retainRecentLinks(incoming,oldItems,oldRow.fetchedAt,fetchedAt);
+        if (oldRow) items = retainRecentLinks(incoming,oldItems,oldRow.fetchedAt,fetchedAt,channelItemCap(ch.id));
         // 粘住未读：上次未读且仍在当前 Top 10 里的，继续保留
         // NEW 只给全球新闻：非 global 频道不计算、不写入 newUrls
         const prevUnread = oldRow ? parseNewUrls(oldRow.newUrlsJson) : [];

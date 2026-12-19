@@ -16,6 +16,9 @@ type Row = Candidate & { fingerprint: string; generation: number; retry_at: numb
 type Member = Row & { channel: string; metadata: string; seen: number };
 type Publication = Member & { id: string; checked: number; expires: number; proof: string; unread: number };
 export const HISTORY_WINDOW = 3 * DAY;
+/** 2026-12-19 Ethan：各国频道约10篇；中国与全球综合保持现状。 */
+export const channelItemCap = (channel: string) =>
+  channel === "cn" || channel === "global" ? Infinity : 10;
 
 export function stage(channel: string, items: NewsItem[], seen: number) {
   sql.transaction(() => {
@@ -90,7 +93,7 @@ export function queueChannels(now=Date.now()) {
       ? "verified-full" : r.retry_at > now ? "verified-failed" : "unverified";
     groups.get(r.channel)?.push(item);
   }
-  return Array.from(groups, ([id,items]) => ({id,items}));
+  return Array.from(groups, ([id,items]) => ({id,items:items.slice(0,channelItemCap(id))}));
 }
 
 export async function verifyCandidate(c: QueueCandidate, read = fetchArticle) {
@@ -247,10 +250,10 @@ export function publicChannels(now=Date.now(), includeLinks=false) {
     for (const items of groups.values()) items.sort((a,b)=>tier(a)-tier(b)||a.rank-b.rank);
   }
   const clustered = clusterChannels(Array.from(groups,([channelId,items])=>({channelId,items})));
-  return clustered.map(({channelId,items}) => ({
+  return clustered.map(({channelId,items:all}) => { const items=all.slice(0,channelItemCap(channelId)); return {
     channelId, items:items.map((it,i)=>({...it,rank:i+1})),
     newUrls:channelId === "global" ? items.filter(i=>unread.has(i.publicationId!)).map(i=>normalizeUrl(i.url)) : [],
-  }));
+  }; });
 }
 
 export function readPublished(id:string,now=Date.now()) {
