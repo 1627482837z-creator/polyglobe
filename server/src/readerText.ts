@@ -152,7 +152,11 @@ export function stripTailBoilerplate(input: string[]): string[] {
   // 其余位置的单段样板（文中间歇推广、作者栏、相关列表）逐段删。
   paras = paras.filter((t) => !isTailJunk(t));
   // 尾部残留的样板行再清一遍（截断后新尾部）。
-  while (paras.length > 2 && isTailJunk(paras[paras.length - 1])) paras.pop();
+  // 中文署名行通用形态：尾部短行「策划/撰文/校检…：姓名」迭代清除。
+  const creditLine = /^[\u4e00-\u9fff]{2,4}[：:][\u4e00-\u9fff·\s]{2,24}$/;
+  while (paras.length > 2 &&
+      (isTailJunk(paras[paras.length - 1]) || creditLine.test(paras[paras.length - 1])))
+    paras.pop();
   return paras;
 }
 
