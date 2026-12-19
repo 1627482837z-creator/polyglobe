@@ -37,6 +37,11 @@ import {
   type TimeFilter,
 } from "./newsFilter";
 import { UiIcon } from "./components/UiIcon";
+import {
+  missingTranslationItems,
+  pruneFailedTranslations,
+  type TransState,
+} from "./translationState";
 import { FeedTabs, type Feed } from "./components/FeedTabs";
 import { LayerPanel, SnapshotStatus, useDesktopLayout } from "./components/ObservationBar";
 import { GlassCard } from "./components/liquid-glass/index";
@@ -897,10 +902,6 @@ export default function App() {
   // failed 失败（原文大字 + 灰色“翻译暂不可用”），不再悄悄回原文。
   // 本地增量触发保留：区分选语言（全量）vs 开/切详情卡（只补翻未翻过的标题），
   // ref 记上一次 effect 跑过的语言与详情频道。
-  type TransState =
-    | { status: "pending" }
-    | { status: "ok"; text: string }
-    | { status: "failed" };
   const [translations, setTranslations] = useState<Record<string, TransState>>({});
   const translationsRef = useRef<Record<string, TransState>>({});
   const lastTranslateLangRef = useRef<string>("orig");
@@ -961,10 +962,22 @@ export default function App() {
   useEffect(() => {
     setTranslateNoticeDismissed(false);
     setTranslateWarning(null);
-    // 切换目标语言：旧语言译文全部作废，重新翻译
+    // 切换目标语言：旧语言译文全部作废，重新翻译。
+    // 快照版本变化不清译文（2026-12-19 修复：曾把全球头条译文冲回英文）。
     translationsRef.current = {};
     setTranslations({});
-  }, [targetLang,data?.version]);
+  }, [targetLang]);
+  // 新快照版本：只清 failed 让失败条目重试，ok/pending 保留。
+  const lastVersionRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const v = data?.version;
+    if (!v || lastVersionRef.current === v) return;
+    const first = lastVersionRef.current === undefined;
+    lastVersionRef.current = v;
+    if (first) return;
+    translationsRef.current = pruneFailedTranslations(translationsRef.current);
+    setTranslations(translationsRef.current);
+  }, [data?.version]);
 
   // 每次渲染记下当前可见的三处标题；翻译 effect 只在选语言 / 开详情时读它。
   // 注意详情区用 detailChannel（detailId 派生），不用 renderDetailChannel：
@@ -1053,6 +1066,23 @@ export default function App() {
       .then((r) => applyTranslateResults(lang, [r]))
       .catch(() => applyTranslateFailure(lang, items));
   }, [targetLang, detailChannel, translateItems, mergeTranslations, applyTranslateResults, applyTranslateFailure]);
+
+  // 全球头条增量补翻：数据后到/新快照新条目/失败清掉后，只翻无状态条目。
+  useEffect(() => {
+    if (targetLang === "orig" || !globalChannel) return;
+    const lang = targetLang;
+    const items = missingTranslationItems(
+      translateItems(globalChannel.items, "global", globalChannel.lang),
+      translationsRef.current,
+    );
+    if (items.length === 0) return;
+    const pending: Record<string, TransState> = {};
+    for (const it of items) pending[it.url] = { status: "pending" };
+    mergeTranslations(pending);
+    translateTitles(items, lang)
+      .then((r) => applyTranslateResults(lang, [r]))
+      .catch(() => applyTranslateFailure(lang, items));
+  }, [targetLang, globalChannel, data?.version, translateItems, mergeTranslations, applyTranslateResults, applyTranslateFailure]);
 
   // 桌面悬停迷你对照：本国第一条加入翻译队列（只加一条，不扩大范围）
   const hoverId = hover?.id ?? null;
