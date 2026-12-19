@@ -1,22 +1,22 @@
 import * as THREE from "three";
 
-// A fixed, synthetic celestial field. Position is expressed in the camera's
-// tangent plane. Neither the globe transform nor the camera dolly rotates it.
+// Deterministic synthetic sky on a unit sphere, independent of Earth spin.
 export function starField(compact:boolean) {
   let seed=0x524154;
   const rand=()=>((seed=Math.imul(1664525,seed)+1013904223>>>0)/4294967296);
-  const count=compact?1190:2680;
+  const count=compact?12000:30000;
   const pos=[],light=[];
   for(let i=0;i<count;i++){
-    const x=rand()*2-1;
-    const band=rand()<.42;
-    const y=band ? .58*x+.39+.08*Math.sin(5*x)+(rand()+rand()+rand()-1.5)*.34 : rand()*2-1;
+    const lon=rand()*Math.PI*2;
+    const band=rand()<.35;
+    const y=band ? .44*Math.sin(lon)+(rand()+rand()+rand()-1.5)*.24 : rand()*2-1;
+    const r=Math.sqrt(1-y*y);
     const strength=Math.pow(rand(),6);
     // Sparse bright stars, many fainter members along a broken galactic band.
-    const flux=(.12+.75*strength)*(band?.63+.23*Math.sin(17*x+4*y):1);
+    const flux=(.12+.75*strength)*(band?.63+.23*Math.sin(17*lon+4*y):1);
     const temp=rand();
     const color=temp<.16?[1,.80,.62]:temp<.49?[1,.97,.91]:[.72+.21*rand(),.84,.99];
-    pos.push(x,y,.94+1.65*strength);
+    pos.push(r*Math.sin(lon),y,r*Math.cos(lon));
     light.push(color[0]*flux,color[1]*flux,color[2]*flux,rand());
   }
   const geometry=new THREE.BufferGeometry();
@@ -31,11 +31,15 @@ export function starField(compact:boolean) {
       uniform float gain,dpr,density;
       uniform vec2 shift;
       void main(){
-        gl_Position=vec4(position.xy+shift,.9998,1.);
-        gl_PointSize=max(1.,position.z*dpr*1.55);
+        vec3 ray=mat3(modelViewMatrix)*position;
+        gl_Position=projectionMatrix*vec4(ray,1.);
+        gl_Position.xy+=shift*gl_Position.w;
+        gl_Position.z=.9998*gl_Position.w;
+        float size=.94+1.65*max(max(radiance.r,radiance.g),radiance.b);
+        gl_PointSize=max(1.,size*dpr*1.55);
         float fine=1.-smoothstep(density-.14,density,radiance.w);
-        flux=radiance.rgb*gain*mix(fine,1.,smoothstep(1.4,2.4,position.z));
-        if(fine==0. && position.z<=1.4) gl_Position.x=2.;
+        flux=radiance.rgb*gain*mix(fine,1.,smoothstep(1.4,2.4,size));
+        if(fine==0. && size<=1.4) gl_Position.x=2.;
       }`,
     fragmentShader:`
       varying vec3 flux;

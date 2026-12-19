@@ -4,8 +4,10 @@ html[data-arrival] :is(.app > :not(.main), .main > :not(.stage), .stage > :not(.
   will-change: opacity;
   opacity: max(.001,var(--arrival-nav,0)) !important;
 }
-html[data-arrival] .main > .sidebar.left { opacity: max(.001,var(--arrival-left,0)) !important; translate: calc(-22px * (1 - var(--arrival-left,0))) 0; }
-html[data-arrival] .main > .sidebar.right { opacity: max(.001,var(--arrival-right,0)) !important; translate: calc(22px * (1 - var(--arrival-right,0))) 0; }
+/* Keep the glass sampling bounds still during the camera handoff. The
+   staggered opacity curves reveal each panel without moving its backdrop. */
+html[data-arrival] .main > .sidebar.left { opacity: max(.001,var(--arrival-left,0)) !important; }
+html[data-arrival] .main > .sidebar.right { opacity: max(.001,var(--arrival-right,0)) !important; }
 html[data-arrival] :is(.app,.app .main,.app .stage) {
   border-color: transparent;
 }

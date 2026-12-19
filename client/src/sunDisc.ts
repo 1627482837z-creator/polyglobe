@@ -1,19 +1,7 @@
 import * as THREE from "three";
 
-// Illustrative sky projection. Preserve the light-facing side, compress long
-// distances into the visible sky, and let the globe occult the far-side Sun.
-// Never normalize a zero-length projection at solar conjunction.
-export function projectSun(direction: THREE.Vector3, aspect: number, center: THREE.Vector2) {
-  const x = direction.x;
-  const y = direction.y * Math.max(1.12, aspect);
-  const depth = .17 + .94 * THREE.MathUtils.smoothstep(-direction.z, .52, 1);
-  const divisor = ((x / .878) ** 6 + (y / .863) ** 6 + depth ** 6) ** (1 / 6);
-  return center.set(x / divisor, y / divisor);
-}
-
 /** A distant disc and a short corona in one depth-tested sky pass. */
 export function solarDisc() {
-  const direction = new THREE.Vector3();
   const center = new THREE.Vector2();
   const size = new THREE.Vector2();
   const gain = { value: 0 };
@@ -25,7 +13,7 @@ export function solarDisc() {
       varying vec2 p;
       void main() {
         p = position.xy * 4.6;
-        gl_Position = vec4(center + p * size, .998, 1.);
+        gl_Position = vec4(center + p * size, .9996, 1.);
       }`,
     fragmentShader: `
       uniform float gain;
@@ -58,7 +46,7 @@ export function solarDisc() {
   mesh.raycast = () => {};
   let visibility = 0;
   let wasCinematic = false;
-  return { mesh, update(sun: THREE.Vector3, rotation: THREE.Quaternion, aspect: number,
+  return { mesh, update(eyeToSun: THREE.Vector3, camera: THREE.PerspectiveCamera,
     enabled: boolean, reveal: number, dt: number, reduced: boolean, shift: THREE.Vector2,
     shot?: { center: THREE.Vector2; gain: number; radiusScale?: number }) {
     // Fade the opening disc in its own shot. The real Sun may be on the
@@ -74,16 +62,27 @@ export function solarDisc() {
     }
     if (shot) {
       center.copy(shot.center);
-    } else {
-      direction.copy(sun).applyQuaternion(rotation);
-      projectSun(direction, aspect, center).add(shift);
+      const aspect = camera.aspect;
+      const radius = (aspect < 1 ? .071 : .061) * (shot.radiusScale ?? 1);
+      size.set(radius * Math.min(1, 1/aspect), radius * Math.min(1, aspect));
+      gain.value = visibility;
+      mesh.visible = true;
+      return delta !== 0;
     }
-    const radius = (aspect < 1 ? .071 : .061) * (shot?.radiusScale ?? 1);
-    size.set(radius * Math.min(1, 1/aspect), radius * Math.min(1, aspect));
-    // Facing the Sun, the observer would have it behind the camera.
-    const utcGain = 1 - THREE.MathUtils.smoothstep(direction.z, .95, .99);
-    gain.value = visibility * (shot ? 1 : utcGain);
-    mesh.visible = gain.value > 0;
+    // Perspective projection in the observer frame. Keep off-screen objects
+    // off screen, including directions behind the eye. Only radius is enlarged.
+    const depth = -eyeToSun.z;
+    if (depth <= 0) {
+      mesh.visible = false;
+      gain.value = 0;
+      return delta !== 0;
+    }
+    const projection = camera.projectionMatrix.elements;
+    center.set(projection[0]*eyeToSun.x/depth, projection[5]*eyeToSun.y/depth).add(shift);
+    const radius = 5 * 695700 / depth;
+    size.set(radius * projection[0], radius * projection[5]);
+    mesh.visible = Math.abs(center.x) <= 1 + 4.6*size.x && Math.abs(center.y) <= 1 + 4.6*size.y;
+    gain.value = mesh.visible ? visibility : 0;
     return delta !== 0;
   }};
 }

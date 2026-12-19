@@ -11,7 +11,7 @@ export function wrapLongitude(deg: number): number {
  * Meeus, Astronomical Algorithms, ch. 25 (apparent declination) and 28 (EoT).
  * Not a navigation ephemeris; no network or user's timezone dependency.
  */
-export function subsolarPoint(date: Date): { lat: number; lon: number } {
+export function subsolarPoint(date: Date) {
   const timestamp = date.getTime();
   const t = (timestamp - J2000_MS) / (36_525 * DAY_MS);
   const meanLon = wrapLongitude(280.46646 + t * (36000.76983 + 0.0003032 * t));
@@ -36,5 +36,7 @@ export function subsolarPoint(date: Date): { lat: number; lon: number } {
     - 0.5 * y * y * Math.sin(4 * meanLonRad)
     - 1.25 * eccentricity ** 2 * Math.sin(2 * meanAnomaly);
   const utcFraction = ((timestamp % DAY_MS) + DAY_MS) % DAY_MS / DAY_MS;
-  return { lat, lon: wrapLongitude(180 - 360 * utcFraction - equation / DEG) };
+  const distanceAU = 1.000001018 * (1 - eccentricity ** 2)
+    / (1 + eccentricity * Math.cos(meanAnomaly + center * DEG));
+  return { lat, lon: wrapLongitude(180 - 360 * utcFraction - equation / DEG), km: distanceAU * 149597870.7 };
 }

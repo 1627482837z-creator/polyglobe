@@ -1,6 +1,10 @@
 import { wrapLongitude } from "./solar";
 
 const rad = Math.PI/180;
+// Greenwich mean sidereal angle in degrees. UTC approximates UT1 for this view.
+export function siderealDegrees(time: number) {
+  return wrapLongitude(280.46061837 + 360.98564736629 * (time / 86400000 - 10957.5));
+}
 // Geocentric lunar coordinates, principal terms of the lunar series.
 // UTC approximates UT1. Only for the visual environment, not navigation.
 export function sublunarPoint(time: number) {
@@ -18,7 +22,7 @@ export function sublunarPoint(time: number) {
   const ob = (23.43929 - .000000356*d)*rad;
   const ra = Math.atan2(Math.sin(lon)*Math.cos(ob)-Math.tan(lat)*Math.sin(ob),Math.cos(lon));
   const dec = Math.asin(Math.sin(lat)*Math.cos(ob)+Math.cos(lat)*Math.sin(ob)*Math.sin(lon));
-  const sidereal = 280.46061837 + 360.98564736629*d;
+  const sidereal = siderealDegrees(time);
   const km = 385001 - 20905*Math.cos(m) - 3699*Math.cos(2*elong-m)
     - 2956*Math.cos(2*elong) - 570*Math.cos(2*m);
   return {lon:wrapLongitude(ra/rad-sidereal),lat:dec/rad,km};

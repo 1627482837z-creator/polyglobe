@@ -1,37 +1,41 @@
-/** One clock for the 3D scene and the HTML surround. Fractions never overshoot. */
-export const INTRO_MS = 3000;
+/** One monotonic shot clock. Quintic ramps join with zero velocity and acceleration. */
+export const INTRO_MS = 3540;
+function ramp(t: number, from: number, to: number) {
+  const x = Math.max(0, Math.min(1, (t - from) / (to - from)));
+  return x*x*x*(x*(6*x-15)+10);
+}
+const mix = (a:number, b:number, t:number) => a+(b-a)*t;
+
 export function arrival(ms: number) {
-  const t = Math.max(0, Math.min(1, ms / INTRO_MS));
-  const ramp = (start:number,end:number) => {
-    const x = Math.min(1,Math.max(0,(t-start)/(end-start)));
-    return x*x*x*(x*(6*x-15)+10);
-  };
+  const t = ms / INTRO_MS;
   return {
-    scale: 1, distance: 1 + .1*(1-ramp(.08,.87)),
-    point: 1-ramp(.045,.10), stars:ramp(.01,.34), moon:ramp(.78,1), aurora:ramp(.84,1), surface:ramp(.31,.57),
-    sun:ramp(.027,.105), air:ramp(.295,.47), clouds:ramp(.38,.72), lights:ramp(.66,.92),
-    center:1-ramp(.56,.85), markers:ramp(.80,.91), labels:ramp(.83,.96),
-    nav:ramp(.82,.98), left:ramp(.86,1), right:ramp(.88,1),
+    scale: 1, distance: 1 + .1*(1-ramp(t,.12,.82)),
+    point: 1-ramp(t,.035,.108), stars:ramp(t,.02,.33), moon:ramp(t,.76,.94),
+    aurora:ramp(t,.82,1), surface:ramp(t,.19,.52), sun:ramp(t,.012,.091),
+    air:ramp(t,.19,.405), clouds:ramp(t,.315,.66), lights:ramp(t,.54,.845),
+    center:1-ramp(t,.49,.82), markers:ramp(t,.745,.88), labels:ramp(t,.79,.935),
+    nav:ramp(t,.755,.935), left:ramp(t,.805,.975), right:ramp(t,.845,1),
+    spin:ramp(t,.81,1),
   };
 }
 export const settled = arrival(INTRO_MS);
 
-/** Cinematic framing only; normal UTC sunlight and camera resume at the endpoint. */
 export function sunriseShot(ms: number) {
-  const t = Math.max(0, Math.min(1, ms / INTRO_MS));
-  const ramp = (from: number, to: number) => {
-    const x = Math.min(1, Math.max(0, (t - from) / (to - from)));
-    return x*x*x*(x*(6*x-15)+10);
-  };
-  const close = ramp(.20,.33) * (1-ramp(.55,.87));
+  const t = ms / INTRO_MS;
+  const pullback = ramp(t,.455,.825);
+  const close = 1-pullback;
   return {
-    close, zoom: 1 + 2.25 * close,
-    rise: ramp(.36,.61),
-    focusSun: 1 - ramp(.20,.303),
-    sunSize: (.043 + 1.407 * ramp(.025,.165)) * (1 - .56 * ramp(.21,.38)) + .362 * ramp(.61,.96),
-    warmth: ramp(.30,.38) * (1-ramp(.58,.83)),
-    cinematicSun: 1 - ramp(.76,1),
-    introDiscGain: 1 - ramp(.83,.99),
+    close, pullback,
+    // Interpolate field magnification in log space. The perceived pullback
+    // eases to rest rather than racing through its last few degrees.
+    zoom: Math.pow(3.24,close),
+    horizon:ramp(t,.19,.438),
+    rise:ramp(t,.39,.595),
+    focusSun:1-ramp(t,.16,.42),
+    sunSize:.043+1.377*ramp(t,.012,.155)-.58*ramp(t,.17,.44)+.16*pullback,
+    warmth:ramp(t,.19,.36)*(1-ramp(t,.47,.77)),
+    cinematicSun:1-ramp(t,.52,.845),
+    introDiscGain:1-ramp(t,.79,.95),
   };
 }
 
@@ -42,21 +46,30 @@ export function projectedEarthRadius(radius: number, distance: number, zoom: num
 }
 
 // A slow frame cannot leap over a shot. On regular frame pacing this does
-// not stretch the 3 s timeline; on stalls it presents the missed beat first.
+// not stretch the shot duration; on stalls it presents the missed beat first.
 const INTRO_BEATS = [{start: 500, end: 880}, {start: 1420, end: 1770}] as const;
 export function preserveArrivalBeat(previousMs: number, nextMs: number) {
   const missed = INTRO_BEATS.find(beat => previousMs < beat.start && nextMs > beat.end);
   return missed?.start ?? nextMs;
 }
 
-/** Use the same visible solar disc from the seed point to the sunrise.
- * Its center stays just above the true silhouette; only its lower edge
- * can be occluded during the reveal, instead of the whole sun dropping out. */
-export function openingSunPosition(shot: ReturnType<typeof sunriseShot>, disk: number,
-  aspect: number, shiftX: number, shiftY: number, skyX: number, skyY: number) {
-  const x = shiftX + disk * .24 / aspect;
-  const limb = shiftY + disk * Math.sqrt(1 - .24**2);
-  const y = limb + (.008 + .12 * shot.rise) * Math.min(1,aspect);
-  const tracking = 1 - shot.focusSun;
-  return { x: skyX + x * tracking, y: skyY + y * tracking };
+// Positions here are measured on the displayed stage, before undoing CSS cover.
+// Both the horizon and the Sun follow one screen-space track. The projected
+// sphere equation gives the lens offset; no world-space Earth translation.
+export function sunriseFraming(shot: ReturnType<typeof sunriseShot>, disk: number,
+  finalDisk: number, aspect: number, cover: number) {
+  const short = Math.min(1,aspect);
+  const radius = (aspect < 1 ? .071 : .061) * short;
+  // A portrait stage has spare sky above the globe; leave room for labels.
+  const gap = radius * 1.34 + .15 * short * (1-ramp(aspect,.55,.95));
+  // Allow room for the whole disc even on a nearly square desktop stage.
+  const endX = Math.min(.86*aspect, Math.max(.375*finalDisk,
+    Math.sqrt(Math.max(0,finalDisk**2-(.967-gap-radius)**2))));
+  const endLimb = Math.sqrt(Math.max(0, finalDisk**2-endX**2));
+  const x = mix(.19*short*(1-shot.focusSun), endX, shot.pullback);
+  const y = mix((.103*(1-shot.focusSun)+.084*shot.rise)*short,
+    Math.min(.967-radius,endLimb+gap), shot.pullback);
+  const limb = mix(mix(-1.25*cover, .072*short, shot.horizon), endLimb, shot.pullback);
+  const offset = limb - Math.sqrt(Math.max(0,disk**2-x**2));
+  return { x:x/aspect/cover, y:y/cover, shiftY:offset/cover };
 }
