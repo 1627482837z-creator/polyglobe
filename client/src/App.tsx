@@ -2176,7 +2176,7 @@ export default function App() {
                 {renderReader.channelId ? (channels.find(c => c.id === renderReader.channelId)?.name ?? renderReader.channelId) + "频道" : "站内阅读"}
               </span>
               <span role="status">
-                {renderReader.status==="preview" ? "原文阅读" : renderReader.status==="ready" ? (renderReader.article?.unverified ? (renderReader.article.summaryOnly ? "未验证摘要" : "未验证全文") : renderReader.article?.summaryOnly ? "仅摘要" : "已验证全文") : renderReader.status==="error" ? "暂不可读" : "正在读取原文"}
+                {renderReader.status==="preview" ? "原文阅读" : renderReader.status==="ready" ? (renderReader.article?.unverified ? (renderReader.article.summaryOnly ? "仅摘要，非全文" : "未验证全文") : renderReader.article?.summaryOnly ? "仅摘要，非全文" : "已验证全文") : renderReader.status==="error" ? "暂不可读" : "正在读取原文"}
               </span>
               <button type="button" className="btn small reader-size" aria-pressed={largeText}
                 aria-label="大字阅读" title="大字阅读" onClick={() => setLargeText(v => !v)}>大字</button>
@@ -2221,7 +2221,7 @@ export default function App() {
                   <span>{fmtItemTime(renderReader.item)}</span>
                   {renderReader.article?.unverified && (
                     <span className="reader-unverified-badge" role="status">
-                      {renderReader.article.summaryOnly ? "未验证摘要，可能不完整" : "未验证全文，可能不完整"}
+                      {renderReader.article.summaryOnly ? "仅摘要，非全文" : "未验证全文，可能不完整"}
                     </span>
                   )}
                   {renderReader.channelId && (
@@ -2327,6 +2327,7 @@ export default function App() {
                       {renderReader.article.canonicalUrl &&
                         renderReader.article.canonicalUrl !== renderReader.article.finalUrl &&
                         `（规范地址：${new URL(renderReader.article.canonicalUrl).hostname}）`}
+                      {renderReader.article.summaryOnly && "（全文可能需登录或订阅）"}
                     </div>
                   </>
                 )}
@@ -2340,6 +2341,7 @@ export default function App() {
                     ? "站内抓取失败：" + renderReader.error + "。可前往媒体网站阅读原文。"
                     : "站内暂时没有可用全文，可前往媒体网站阅读原文。"}</p>
                   <a className="btn" href={renderReader.item.url} target="_blank" rel="noopener noreferrer">打开原文 ↗ · {renderReader.item.sourceDomain}</a>
+                  {renderReader.item.summary && <p className="reader-translate-hint">上方为媒体摘要，非全文；原文可能需登录或订阅。</p>}
                 </section>}
               </div>
             </div>
