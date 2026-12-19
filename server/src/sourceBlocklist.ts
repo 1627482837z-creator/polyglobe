@@ -46,6 +46,9 @@ const BLOCKED_HOSTS = [
   "stuff.co.nz",
   // 本地可提取但 Railway 出口页面变体无正文（2026-12-19 线上复测仍 no-content）
   "kompas.com", "reliefweb.int",
+  // USA Today：付费墙 402 且 RSS 无摘要，只剩标题（2026-12-19 Ethan 批准
+  // 审计方案，Guardian US 替代）
+  "usatoday.com",
 ];
 const BLOCKED_SOURCE_NAMES = new Set(["reuters", "路透社", "路透"]);
 

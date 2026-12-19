@@ -40,6 +40,8 @@ import { UiIcon } from "./components/UiIcon";
 import {
   missingTranslationItems,
   pruneFailedTranslations,
+  readerTranslationKey,
+  rememberReaderTranslation,
   type TransState,
 } from "./translationState";
 import { FeedTabs, type Feed } from "./components/FeedTabs";
@@ -678,7 +680,7 @@ export default function App() {
   // 点开文章默认显示原文；只有用户点了“翻译正文”才调 /api/translate-article
   // 翻当前这一篇（走缓存，译过的直接取缓存，不重复调接口）。翻译结果留在
   // readerTranslated 里，用 readerShowTranslated 在原文/译文之间切换，
-  // 切换不调接口；换文章时全部重置。
+  // 切换不调接口；译文进前端缓存，重开同一篇直接显示译文。
   const [readerTranslated, setReaderTranslated] = useState<string[] | null>(null);
   const [largeText, setLargeText] = useState(false);
   const [readerShowTranslated, setReaderShowTranslated] = useState(false);
@@ -687,12 +689,22 @@ export default function App() {
   // 服务端已区分），前端不再写死“免费额度不足”误导排查
   const [readerTranslateWarning, setReaderTranslateWarning] = useState<string | null>(null);
   const readerRequest = useRef(0);
+  // 译文前端缓存：重开已翻译文章直接显示译文，不重复请求（见 translationState.ts）
+  const readerTranslationCache = useRef(new Map<string, string[]>());
   useEffect(() => {
     readerRequest.current++;
-    setReaderTranslated(null);
-    setReaderShowTranslated(false);
+    const item = reader?.item;
+    const hit = item && targetLang !== "orig"
+      ? readerTranslationCache.current.get(readerTranslationKey(item, targetLang))
+      : undefined;
+    // 正文段数已变（如滚动直播更新）时不套旧译文，避免张冠李戴
+    const cached = hit && (!reader?.article || hit.length === reader.article.paragraphs.length)
+      ? hit : undefined;
+    setReaderTranslated(cached ?? null);
+    setReaderShowTranslated(!!cached);
     setReaderTranslating(false);
     setReaderTranslateWarning(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reader?.item.url, reader?.article, targetLang]);
   const channelLangOf = useCallback(
     (item: NewsItem, id?: string | null) =>
@@ -729,6 +741,11 @@ export default function App() {
         );
         return;
       }
+      rememberReaderTranslation(
+        readerTranslationCache.current,
+        readerTranslationKey(r.item, targetLang),
+        res.translated,
+      );
       setReaderTranslated(res.translated);
       setReaderShowTranslated(true);
     } catch (err) {

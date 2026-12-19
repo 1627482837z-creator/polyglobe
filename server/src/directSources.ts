@@ -159,9 +159,13 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
   ],
   us: [
     { id: "npr-rss", name: "NPR", url: "https://feeds.npr.org/1001/rss.xml", language: "en", priority: 1 },
-    { id: "pbs-rss", name: "PBS NewsHour", url: "https://www.pbs.org/newshour/feeds/rss/headlines", language: "en", priority: 2 },
-    // ABC 作第三源兜底（NPR 对 Railway 出口 403）；直播条由正文抽取自然过滤
-    { id: "abc-us-rss", name: "ABC News", url: "https://abcnews.go.com/abcnews/topstories", language: "en", priority: 3 },
+    // Guardian US 替代 USA Today（付费墙 402 已拉黑）：2026-12-19 审计
+    // RSS 33 条全带摘要、正文抽样 5/5；Guardian AU 曾对 Railway 出口 403，
+    // US 版上线后须复测正文，全 403 则撤下（见替代源审计报告）
+    { id: "guardian-us-rss", name: "The Guardian US", url: "https://www.theguardian.com/us-news/rss", language: "en", priority: 2 },
+    { id: "pbs-rss", name: "PBS NewsHour", url: "https://www.pbs.org/newshour/feeds/rss/headlines", language: "en", priority: 3 },
+    // ABC 作兜底源（NPR 对 Railway 出口 403）；直播/视频条由 liveVideoFilter 过滤
+    { id: "abc-us-rss", name: "ABC News", url: "https://abcnews.go.com/abcnews/topstories", language: "en", priority: 4 },
   ],
   fr: [
     // 线上实测只有 franceinfo 正文可读；France 24/RFI 的 RSS 虽 200，
@@ -263,8 +267,11 @@ export function validateDirectRssConfig(
   const problems: string[] = [];
   const ids = new Set<string>();
   for (const [channelId, sources] of Object.entries(config)) {
-    if (sources.length < 1 || sources.length > 3)
-      problems.push(`${channelId}: 每频道应配置 1-3 个源，实际 ${sources.length}`);
+    // us 例外 4 源：NPR 对 Railway 出口 403 只作摘要补充，Guardian US
+    // 2026-12-19 审计后加入替代 USA Today（Ethan 批准），其余频道仍 1-3 源
+    const maxSources = channelId === "us" ? 4 : 3;
+    if (sources.length < 1 || sources.length > maxSources)
+      problems.push(`${channelId}: 每频道应配置 1-${maxSources} 个源，实际 ${sources.length}`);
     const priorities = new Set<number>();
     for (const src of sources) {
       if (!src.id || ids.has(src.id)) problems.push(`${channelId}: 源 id 缺失或重复 ${src.id}`);

@@ -12,6 +12,7 @@ import { currentEditionProof } from "./publisherIdentity";
 import type { NewsItem } from "./schema";
 import type { QueueCandidate } from "./verifyQueue";
 import { isBlockedSource } from "./sourceBlocklist";
+import { isLiveVideoItem } from "./liveVideoFilter";
 
 type Row = Candidate & { fingerprint: string; generation: number; retry_at: number; reason: string | null };
 type Member = Row & { channel: string; metadata: string; seen: number };
@@ -28,7 +29,7 @@ export function stage(channel: string, items: NewsItem[], seen: number) {
       (fingerprint,url_key,title,source,claim,discovered,reason) VALUES (?,?,?,?,?,?,?)`);
     const link = sql.query("INSERT OR IGNORE INTO vf_members VALUES(?,?,?,?)");
     for (const item of items) {
-      if (isBlockedSource(item)) continue; // 来源拉黑：不入池（见 sourceBlocklist.ts）
+      if (isBlockedSource(item) || isLiveVideoItem(item)) continue; // 来源拉黑/直播视频：不入池
       const key = realUrlKey(item) || realUrlKey({ ...item, canonicalUrl: item.url });
       const c = { url_key: key || item.url, title: item.title, source: item.source, claim: item.claimedPublisherUrl || "" };
       const fp = fingerprint(c);
@@ -61,7 +62,7 @@ function seal(fp:string, checked:number, expires:number, proof:string) {
   return digest(JSON.stringify([POLICY,fp,checked,expires,proof]));
 }
 function valid(r: Publication) {
-  if (isPublisherOnly(r.url_key) || isBlockedSource({source:r.source,url:r.url_key})) return false;
+  if (isPublisherOnly(r.url_key) || isBlockedSource({source:r.source,url:r.url_key}) || isLiveVideoItem({title:r.title,url:r.url_key})) return false;
   if (r.fingerprint !== fingerprint(r) || r.id !== seal(r.fingerprint,r.checked,r.expires,r.proof)) return false;
   try {
     const p = JSON.parse(r.proof);
@@ -89,7 +90,7 @@ export function queueChannels(now=Date.now()) {
   const rows = sql.query("SELECT c.*,m.*" + members + "WHERE m.seen>? ORDER BY m.rowid").all(now-DAY) as Member[];
   const groups = new Map(CHANNELS.map(ch => [ch.id, [] as NewsItem[]]));
   for (const r of rows) {
-    if (isPublisherOnly(r.url_key) || isBlockedSource({source:r.source,url:r.url_key})) continue;
+    if (isPublisherOnly(r.url_key) || isBlockedSource({source:r.source,url:r.url_key}) || isLiveVideoItem({title:r.title,url:r.url_key})) continue;
     const item: NewsItem & { fingerprint:string } = { ...JSON.parse(r.metadata),source:r.source,title:r.title,fingerprint:r.fingerprint };
     item.readerState = r.reason === "unresolved" ? "unresolvable" : ready.has(r.fingerprint)
       ? "verified-full" : r.retry_at > now ? "verified-failed" : "unverified";
@@ -226,7 +227,7 @@ export function publicChannels(now=Date.now(), includeLinks=false) {
     const ready = new Set(rows.map(membership));
     const candidates = sql.query("SELECT c.*,m.*"+members+"WHERE m.seen>? AND m.seen<=? ORDER BY m.rowid").all(now-HISTORY_WINDOW,now) as Member[];
     for (const r of candidates) {
-      if (isBlockedSource({source:r.source,url:r.url_key}) || ready.has(membership(r)) || r.fingerprint !== fingerprint(r) ||
+      if (isBlockedSource({source:r.source,url:r.url_key}) || isLiveVideoItem({title:r.title,url:r.url_key}) || ready.has(membership(r)) || r.fingerprint !== fingerprint(r) ||
           /mismatch|conflict|unresolved|integrity|not-found|unsafe|invalid-url|foreign-text/.test(r.reason ?? "")) continue;
       const m = JSON.parse(r.metadata);
       const url = publisherLink(r,m.canonicalUrl || m.originalUrl || m.url);

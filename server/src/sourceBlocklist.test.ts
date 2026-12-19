@@ -30,3 +30,10 @@ describe("全失败源拉黑（2026-12-19 审计）", () => {
       expect(isBlockedSource({ source: "X", url: u })).toBe(false);
   });
 });
+
+describe("USA Today 拉黑（2026-12-19 Guardian US 替代）", () => {
+  test("usatoday.com 命中，Guardian US 不命中", () => {
+    expect(isBlockedSource({ source: "USA Today", url: "https://www.usatoday.com/story/news/1/" })).toBe(true);
+    expect(isBlockedSource({ source: "The Guardian US", url: "https://www.theguardian.com/us-news/2026/dec/19/x" })).toBe(false);
+  });
+});

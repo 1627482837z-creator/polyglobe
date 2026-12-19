@@ -33,14 +33,14 @@ function spec(label: string, run: SupplementSpec["run"], priority = 1): Suppleme
 beforeEach(() => resetSourceHealthForTest());
 
 describe("配置化直连源（第一阶段第一、二批 + 部分健康第一批）", () => {
-  test("配置校验通过：31 频道各 1-3 源，id 唯一、https、优先级不重复", () => {
+  test("配置校验通过：31 频道各 1-3 源（us 例外 4 源），id 唯一、https、优先级不重复", () => {
     expect(validateDirectRssConfig()).toEqual([]);
     expect(Object.keys(DIRECT_RSS_SOURCES).sort()).toEqual(
       ["ar", "au", "br", "ca", "cl", "de", "eg", "es", "fr", "id", "in", "ir", "it", "jp", "ke", "kr", "kz", "mn", "mx", "ng", "nz", "pk", "pl", "ru", "sa", "th", "tr", "ua", "us", "vn", "za"],
     );
     for (const [channelId, sources] of Object.entries(DIRECT_RSS_SOURCES))
       expect(sources).toHaveLength(
-        ["au", "us", "ru", "it", "ir", "mx"].includes(channelId) ? 3 : ["fr", "ca", "ng", "ar", "ua"].includes(channelId) ? 1 : 2,
+        channelId === "us" ? 4 : ["au", "ru", "it", "ir", "mx"].includes(channelId) ? 3 : ["fr", "ca", "ng", "ar", "ua"].includes(channelId) ? 1 : 2,
       );
   });
 
