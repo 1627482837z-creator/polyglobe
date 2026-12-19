@@ -31,6 +31,7 @@ export function sunriseShot(ms: number) {
     sunSize: (.043 + 1.407 * ramp(.025,.165)) * (1 - .56 * ramp(.21,.38)) + .362 * ramp(.61,.96),
     warmth: ramp(.30,.38) * (1-ramp(.58,.83)),
     cinematicSun: 1 - ramp(.76,1),
+    introDiscGain: 1 - ramp(.83,.99),
   };
 }
 

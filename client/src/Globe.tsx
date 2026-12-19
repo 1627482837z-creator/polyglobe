@@ -1351,7 +1351,9 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     // ---- 动画循环 ----
     const timer = new THREE.Timer();
     let dx = 0, dy = 0, skyX = 0, skyY = 0, previousArrivalMs = -1;
-    const shotSun = { center: new THREE.Vector2(), weight: 0, radiusScale: 1 };
+    const shotSun = { center: new THREE.Vector2(), weight: 0, radiusScale: 1, gain: 1 };
+    const homeSun = { center: new THREE.Vector2(), radiusScale: 1, gain: 1 };
+    let hasHomeSun = false;
     const realSun = new THREE.Vector3();
     const shotLightWorld = new THREE.Vector3(.24, .96, -.12).normalize();
     const shotLight = new THREE.Vector3(), lightAxis = new THREE.Quaternion();
@@ -1368,6 +1370,12 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       group.scale.setScalar(1);
       camera.position.z = st.targetDist;
       camera.zoom = 1; camera.clearViewOffset(); shotSun.weight = 0; shotSun.radiusScale = 1; introRim.value = 0;
+      if (start >= 0 && !spaceViewRef.current) {
+        const disk = projectedEarthRadius(RADIUS,camera.position.z,1,camera.fov);
+        const endpoint = openingSunPosition(sunriseShot(INTRO_MS),disk,camera.aspect,0,0,0,0);
+        homeSun.center.set(endpoint.x,endpoint.y);
+        hasHomeSun = true;
+      }
       st.lastLabelKey = null;
       for (const key of ["point","x","y","nav","left","right","canvas-scale"]) root.style.removeProperty("--arrival-"+key);
       performance.mark("earth-arrived");
@@ -1419,6 +1427,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       const sunPosition = openingSunPosition(shot,disk,camera.aspect,shiftX,shiftY,skyX*frame.center,skyY*frame.center);
       shotSun.center.set(sunPosition.x,sunPosition.y);
       shotSun.radiusScale = shot.sunSize;
+      shotSun.gain = spaceViewRef.current ? shot.introDiscGain : 1;
       shotSun.weight = shot.cinematicSun;
       st.lastLabelKey = null;
       const css = root.style;
@@ -1755,7 +1764,10 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       }
       if(p.layers.moon) moon.load();
       aurora.setEnabled(!opening && !!p.layers.aurora);
-      const solarFade=solar.update(realSun,group.quaternion,camera.aspect,!!p.layers.sun,frame.sun,dt,st.reducedMotion,skyShift,opening ? shotSun : undefined);
+      // Keep the home view's Sun at the end of the opening path. The Earth
+      // lighting above always resumes the real UTC direction independently.
+      const displaySun = opening ? shotSun : hasHomeSun && !spaceViewRef.current ? homeSun : undefined;
+      const solarFade=solar.update(realSun,group.quaternion,camera.aspect,!!p.layers.sun,frame.sun,dt,st.reducedMotion,skyShift,displaySun);
       const moonFade=moon.update(utc,sunUniform.value,camera,!!p.layers.moon,frame.moon,dt,st.reducedMotion,skyShift);
       const auroraActive=aurora.update(utc,dt,st.reducedMotion,frame.aurora,p.detailOpen || p.readerOpen);
       const density=sky.uniforms.density;

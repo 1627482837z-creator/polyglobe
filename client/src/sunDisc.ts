@@ -57,24 +57,32 @@ export function solarDisc() {
   mesh.renderOrder = -11; // After the sky and behind the Moon.
   mesh.raycast = () => {};
   let visibility = 0;
+  let wasCinematic = false;
   return { mesh, update(sun: THREE.Vector3, rotation: THREE.Quaternion, aspect: number,
     enabled: boolean, reveal: number, dt: number, reduced: boolean, shift: THREE.Vector2,
-    shot?: { center: THREE.Vector2; weight: number; radiusScale?: number }) {
-    const delta = (enabled ? reveal : 0) - visibility;
+    shot?: { center: THREE.Vector2; gain: number; radiusScale?: number }) {
+    // Fade the opening disc in its own shot. The real Sun may be on the
+    // opposite side, so moving one bright sprite between them clips Earth.
+    if (wasCinematic && !shot) visibility = 0;
+    wasCinematic = !!shot;
+    const delta = (enabled ? reveal * (shot?.gain ?? 1) : 0) - visibility;
     visibility += reduced || shot ? delta : THREE.MathUtils.clamp(delta, -dt*2, dt*2);
     if (visibility === 0) {
       mesh.visible = false;
       gain.value = 0;
       return delta !== 0;
     }
-    direction.copy(sun).applyQuaternion(rotation);
-    projectSun(direction, aspect, center).add(shift);
-    if (shot) center.lerp(shot.center,shot.weight);
+    if (shot) {
+      center.copy(shot.center);
+    } else {
+      direction.copy(sun).applyQuaternion(rotation);
+      projectSun(direction, aspect, center).add(shift);
+    }
     const radius = (aspect < 1 ? .071 : .061) * (shot?.radiusScale ?? 1);
     size.set(radius * Math.min(1, 1/aspect), radius * Math.min(1, aspect));
     // Facing the Sun, the observer would have it behind the camera.
     const utcGain = 1 - THREE.MathUtils.smoothstep(direction.z, .95, .99);
-    gain.value = visibility * THREE.MathUtils.lerp(utcGain,1,shot?.weight ?? 0);
+    gain.value = visibility * (shot ? 1 : utcGain);
     mesh.visible = gain.value > 0;
     return delta !== 0;
   }};
