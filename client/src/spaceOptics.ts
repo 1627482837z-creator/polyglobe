@@ -47,9 +47,11 @@ export const spaceSurface = /* glsl */ `
     halfVector *= inversesqrt(max(dot(halfVector,halfVector),1e-5));
     float alignment = max(dot(n,halfVector),0.);
     float fresnel = .028 + .972*pow(1.-clamp(dot(eye,halfVector),0.,1.),5.);
-    float core = pow(alignment,440.);
+    // Slope variance of a gently rippled sea. Clamp grazing reflectance to avoid clipping.
+    const float roughness = .085;
+    float core = exp((alignment-1.)*2./(roughness*roughness));
     float skirt = pow(alignment,81.);
     return water * smoothstep(.02,.24,incoming) * smoothstep(.06,.30,observer) *
-           (.51*core+.145*skirt)*clamp(fresnel/.028,1.,1.6);
+           (.36*core+.085*skirt)*clamp(fresnel/.028,1.,1.6);
   }
 `;

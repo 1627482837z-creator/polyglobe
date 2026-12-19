@@ -9,8 +9,11 @@ import { correctedSpaceWaterMask } from "./spaceWaterMask";
 import { CLOUD_SHELL_RATIO, fullGlobeLimb, spaceSurface } from "./spaceOptics";
 import nightUrl from "./viirs-2016.webp?url";
 import cloudsUrl from "./clouds-2002.webp?url";
-import blueMarbleUrl from "./bmng-july-2004-2k.webp?url";
-import compactSurfaceUrl from "./bmng-july-2004-1k.webp?url";
+import surface2 from "./earth-2k.webp?url";
+import surface4 from "./earth-4k.webp?url";
+import surface8 from "./earth-8k.webp?url";
+import relief from "./relief-2k.jpg?url";
+import { surfaceSize } from "./earthQuality";
 import compactCloudsUrl from "./clouds-2002-768.webp?url";
 import { decodeLandMask, isLandCell, LAND_MASK_W, LAND_MASK_H } from "./landMask";
 import { clusterThresholds, collisionPadding, fitDistance, labelVisibility } from "./labelVisibility";
@@ -264,9 +267,9 @@ export function isEuropeCluster(lat: number, lon: number): boolean {
   return lat >= 35 && lat <= 62 && lon >= -12 && lon <= 32;
 }
 
-function makeGlobeTexture(anisotropy: number, mobile:boolean, grid: boolean): THREE.CanvasTexture {
-  const W = mobile ? 1024 : 2048;
-  const H = W/2;
+function makeGlobeTexture(anisotropy: number, grid: boolean): THREE.CanvasTexture {
+
+  const W = 1024, H = W/2;
   const c = document.createElement("canvas");
   c.width = W;
   c.height = H;
@@ -333,12 +336,16 @@ function makeGlobeTexture(anisotropy: number, mobile:boolean, grid: boolean): TH
   ctx.fillRect(0, iceY(-64), W, H - iceY(-64));
   if (grid) drawGraticule(ctx, W, H);
   const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.generateMipmaps = true;
   tex.anisotropy = Math.max(1, Math.min(8, anisotropy));
   return tex;
 }
 
 function drawGraticule(ctx: CanvasRenderingContext2D, W: number, H: number) {
-  ctx.strokeStyle = "rgba(125,211,252,0.22)";
+  ctx.strokeStyle = "rgba(155,208,235,0.095)";
   ctx.lineWidth = 1;
   for (let lon = -180; lon <= 180; lon += 15) {
     const x = ((lon + 180) / 360) * W;
@@ -355,7 +362,7 @@ function drawGraticule(ctx: CanvasRenderingContext2D, W: number, H: number) {
     ctx.stroke();
   }
   // 赤道加粗
-  ctx.strokeStyle = "rgba(125,211,252,0.4)";
+  ctx.strokeStyle = "rgba(155,208,235,0.15)";
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   ctx.moveTo(0, H / 2);
@@ -365,7 +372,7 @@ function drawGraticule(ctx: CanvasRenderingContext2D, W: number, H: number) {
 
 // Blue Marble: Next Generation, July 2004, NASA Earth Observatory.
 // Tag only the loaded color image. The procedural fallback retains its original encoding.
-function tryBlueMarble(map: THREE.CanvasTexture, grid: boolean, wake: () => void) {
+function tryBlueMarble(map: THREE.CanvasTexture, size: number, grid: boolean, wake: () => void) {
   const image = new Image();
   const canvas = map.image as HTMLCanvasElement;
   let ready = false;
@@ -383,8 +390,15 @@ function tryBlueMarble(map: THREE.CanvasTexture, grid: boolean, wake: () => void
     map.needsUpdate = true;
     wake();
   };
-  image.onload = () => { ready = true; repaint(); };
-  image.src = canvas.width === 1024 ? compactSurfaceUrl : blueMarbleUrl;
+  image.onload = () => {
+    if (image.naturalWidth !== size || image.naturalHeight !== size / 2) return;
+    map.dispose(); // release a fallback allocation if interaction started before load
+    canvas.width = size;
+    canvas.height = size/2;
+    ready = true;
+    repaint();
+  };
+  image.src = size === 8192 ? surface8 : size === 4096 ? surface4 : surface2;
   return {
     setGrid(next: boolean) {
       if (next === grid) return;
@@ -573,11 +587,21 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     group.add(dir,dir.target);
     const texStart = performance.now();
 
+    const caps = renderer.capabilities;
+    const memory = (navigator as Navigator & {deviceMemory?:number}).deviceMemory ?? 4;
+    const size = surfaceSize(mobile, Math.min(width,height)*baseDpr, caps.maxTextureSize,
+      memory, navigator.hardwareConcurrency, caps.getMaxAnisotropy());
+    const terrain = new THREE.TextureLoader().load(relief, () => invalidate.current());
+    terrain.wrapS = THREE.RepeatWrapping;
+    terrain.offset.x = .25;
+    terrain.anisotropy = Math.min(4,caps.getMaxAnisotropy());
     // 地球本体
     const globeMat = new THREE.MeshPhongMaterial({
-      map: makeGlobeTexture(renderer.capabilities.getMaxAnisotropy(),mobile,!spaceViewRef.current),
+      map: makeGlobeTexture(renderer.capabilities.getMaxAnisotropy(),!spaceViewRef.current),
       // 海洋镜面、陆地哑光：specularMap 海洋亮陆地黑
       specularMap: makeSpecularTexture(),
+      normalMap: terrain,
+      normalScale: new THREE.Vector2(.24,.24),
       shininess: 22,
       specular: new THREE.Color(0x2a4a73),
 
@@ -625,7 +649,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           float specularStrength = 1.;
           #ifdef USE_SPECULARMAP
             vec4 oceanMask = texture2D(specularMap,vSpecularMapUv);
-            specularStrength = mix(oceanMask.r,oceanMask.g,uSpaceOptics);
+            specularStrength = oceanMask.g;
           #endif
         `)
         .replace(
@@ -636,17 +660,19 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           float dusk = duskAt(sunAmt, uDaylight);
           float horizon = 1. - clamp(dot(normal,normalize(vViewPosition)), 0., 1.);
           float rim = pow(horizon, 3.25);
-          if (uSpaceOptics > .5) {
+          {
             vec3 n = normalize(vLocalNormal);
             vec3 eye = normalize(vLocalEye);
-            // Remove the original broad Phong bloom only in space view.
+            // Replace broad Phong bloom with the solar reflection over water.
             outgoingLight -= reflectedLight.directSpecular;
             float shadow = 0.;
             if (sunAmt > .055) shadow = modelCloudShadow(n,uSunDir,sunAmt);
             outgoingLight *= (1.-shadow) * mix(.60,1.,smoothstep(.0,.8,sunAmt));
             float water = smoothstep(.08,.45,specularStrength);
             // Fresnel-like directional highlight, limited by historical cloud shadow.
-            outgoingLight += vec3(.99,.92,.81)*modeledOceanGlint(n,eye,uSunDir,water)*(1.-1.65*shadow);
+            float shelf = smoothstep(.018,.155,diffuseColor.b);
+            outgoingLight *= mix(vec3(1.025,1.018,1.),mix(vec3(.72,.88,1.02),vec3(.80,1.08,1.08),shelf),water);
+            outgoingLight += vec3(.99,.94,.84)*modeledOceanGlint(n,eye,uSunDir,water)*uDaylight*(1.-1.65*shadow);
           }
           // Linear light. Keep some terrain detail without washing out the night.
           vec3 diffuseTint = mix(vec3(.19,.245,.36), vec3(1.,.995,.98), dayF);
@@ -1837,7 +1863,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       invalidate.current();
     });
     const mapLoader = globeMat.map instanceof THREE.CanvasTexture
-      ? tryBlueMarble(globeMat.map, !spaceViewRef.current, () => {
+      ? tryBlueMarble(globeMat.map, size, !spaceViewRef.current, () => {
           // Only raise ambient light after the sRGB image replaces the fallback.
           ambient.intensity = 3.6;
           invalidate.current();
@@ -1906,6 +1932,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       // 2.0 第二阶段：缓存纹理中未挂在场景上的（理论上不应有，逐出时已 dispose）
       // 在此统一释放；Texture.dispose() 多次调用是安全的（只重复派发事件）。
       nightUniform.value.dispose();
+      terrain.dispose();
       globeMat.specularMap?.dispose();
       st.labelCache.forEach((t) => t.dispose());
       st.glowCache.forEach((t) => t.dispose());
