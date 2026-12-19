@@ -1524,7 +1524,7 @@ export default function App() {
           </label>
           {prefs.layers.sun && <small>太阳方向按 UTC 计算，位置和大小为示意。转动地球可改变视角，关闭太阳不影响昼夜光照。</small>}
           {prefs.layers.moon && <small>月相按 UTC 估算，月球位置与距离为示意。月面来自 NASA LRO。</small>}
-          {prefs.layers.aurora && <small>{auroraStatus} · 仅夜侧高纬可见，色彩和高度为示意。</small>}
+          {prefs.layers.aurora && <small>{auroraStatus} · 夜侧高纬最明显，帷幕形态、流动和颜色为模拟。</small>}
           {prefs.layers.daylight && <small>夜灯来自 NASA 2016 年卫星合成图，云层为历史影像，均非实时。</small>}
           {prefs.layers.particles && <small>粒子密度示意窗口内头条量，扩散方向无实际含义。减少动态效果时暂停。</small>}
       </LayerPanel>
@@ -1819,6 +1819,7 @@ export default function App() {
                 iss={issPos}
                 rotationSpeed={prefs.rotationSpeed}
                 detailOpen={detailId !== null}
+                readerOpen={readerModal.mounted}
                 // 点地球上的国家（标记或标签）：选中 + 转到居中 + 直接打开头条详情卡
                 onSelect={(id) => { if (!spaceView) void openDetail(id); }}
                 // 点中空白球面：回到全球综合总览，空闲后恢复自动旋转
@@ -1846,11 +1847,12 @@ export default function App() {
           {spaceView && (
             <aside className="space-view-caption" aria-label="图层说明">
               <strong>地球 · 深空观景</strong>
+              {renderedLayers.aurora && auroraStatus && <span role="status" className="polar-status">{auroraStatus}</span>}
               <span>虚拟视角 · 历史云图与夜灯{renderedLayers.sun && renderedLayers.moon ? " · 日月非等比" : renderedLayers.sun ? " · 太阳非等比" : renderedLayers.moon ? " · 月球非等比" : ""}</span>
               <span className="space-view-hint">拖动旋转 · 滚轮或捏合缩放 · Esc 退出</span>
             </aside>
           )}
-          {renderedLayers.aurora && auroraStatus && <span role="status" className="polar-status">{auroraStatus}</span>}
+          {!spaceView && renderedLayers.aurora && auroraStatus && <span role="status" className="polar-status">{auroraStatus}</span>}
           <div className="hud">
             {selectedChannel ? (
               <>

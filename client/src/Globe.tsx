@@ -65,6 +65,7 @@ export type GlobeProps = {
   rotationSpeed?: number;
   /** 详情卡是否打开：打开时暂停自动旋转 */
   detailOpen?: boolean;
+  readerOpen?: boolean;
   onSelect: (id: string) => void;
   /** 点中空白球面（非国家）时的回调 */
   onEmptyClick?: () => void;
@@ -420,7 +421,7 @@ function tryBlueMarble(map: THREE.CanvasTexture, size: number, grid: boolean, wa
   };
 }
 
-export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, layers, spaceView = false, onAuroraStatus, iss, rotationSpeed = 1, detailOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
+export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, layers, spaceView = false, onAuroraStatus, iss, rotationSpeed = 1, detailOpen = false, readerOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   // R-11：WebGL 初始化失败（无 WebGL2/驱动异常）时，effect 里抛错不会被
   // 错误边界捕获——改成记 state、在渲染阶段 throw，边界才能兜底显示。
@@ -550,8 +551,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     selMarker: THREE.Sprite | null;
     raf: number;
   } | null>(null);
-  const propsRef = useRef({ channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, onSelect, onEmptyClick, onHover, onQualityTier });
-  propsRef.current = { channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, onSelect, onEmptyClick, onHover, onQualityTier };
+  const propsRef = useRef({ channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, readerOpen, onSelect, onEmptyClick, onHover, onQualityTier });
+  propsRef.current = { channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, readerOpen, onSelect, onEmptyClick, onHover, onQualityTier };
 
   // ---- 初始化场景（只一次）----
   useEffect(() => {
@@ -1704,11 +1705,11 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       aurora.setEnabled(!!p.layers.aurora);
       const solarFade=solar.update(sunUniform.value,group.quaternion,camera.aspect,!!p.layers.sun,frame.sun,dt,st.reducedMotion,skyShift);
       const moonFade=moon.update(utc,sunUniform.value,camera,!!p.layers.moon,frame.moon,dt,st.reducedMotion,skyShift);
-      const auroraFade=aurora.update(utc,dt,st.reducedMotion,frame.aurora);
+      const auroraActive=aurora.update(utc,dt,st.reducedMotion,frame.aurora,p.detailOpen || p.readerOpen);
       const density=sky.uniforms.density;
       const changingSky=density.value!==densityTarget;
       density.value=st.reducedMotion?densityTarget:density.value+THREE.MathUtils.clamp(densityTarget-density.value,-dt,dt);
-      const active = solarFade || moonFade || auroraFade || changingSky || opening || wasFocusing || wasInertial || movingDrag || rotating || zooming;
+      const active = solarFade || moonFade || auroraActive || changingSky || opening || wasFocusing || wasInertial || movingDrag || rotating || zooming;
       const targetRegion=clusterRef.current?0:1;
       const targetDetail=camera.position.z<5.5 || (p.selectedId && p.selectedId!=="global")?1:0;
       const fading=region!==targetRegion || detail!==targetDetail;
@@ -1719,9 +1720,11 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         st.lastLabelKey=null;
       }
       const showHeat = p.layers.particles && !st.reducedMotion && particleRatio > 0;
-      const particles = showHeat && !st.pointers.size;
+      // Share the low-frequency idle wake-up. Dragging and auto-rotation
+      // already drive the curtain at the globe's normal frame rate.
+      const ambientMotion = (showHeat && !st.pointers.size) || aurora.moving;
       const tick=Math.floor(now/40);
-      if (active || fading || st.dirty || (particles && lastTick!==tick)) {
+      if (active || fading || st.dirty || (ambientMotion && lastTick!==tick)) {
         if (frame.labels > 0) updateLabelFacing();
         else for (const label of labelGroup.children) label.visible=false;
         // 弧线微动：减速模式下固定 0.3 不脉动。
@@ -1799,10 +1802,10 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       if(active || fading || (st.perfDebug.action && ["rotate","zoom"].includes(st.perfDebug.action.type))){
         if (!st.raf) st.raf=requestAnimationFrame(animate);
       }else{
-        if(!particles) lastRender=0;
+        if(!ambientMotion) lastRender=0;
         const resume=p.layers.autoRotate && !st.reducedMotion && !p.detailOpen && !st.pointers.size;
         const delay=resume?Math.max(1,st.lastInteract+3001-now,st.holdUntil+1-now):Infinity;
-        if(particles||resume) wakeTimer=window.setTimeout(startLoop,Math.min(delay,particles?Math.max(1,40-now%40):Infinity));
+        if(ambientMotion||resume) wakeTimer=window.setTimeout(startLoop,Math.min(delay,ambientMotion?Math.max(1,40-now%40):Infinity));
       }
     };
     // 自适应像素比应用（2.0 第二阶段）：改像素比后必须 setSize 才会生效。
@@ -2039,7 +2042,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
   // 缓存，5 分钟轮询只重建变化的，失效的逐出并 dispose。缓存拥有 map 的生命周期，
   // 重建精灵时只 dispose 材质、不碰 map，否则共享纹理会被误删致黑块。
   // “全球综合”不画标签：直接跳过建纹理，不再建完又 dispose。）
-  useEffect(()=>{invalidate.current();},[channels,selectedId,layers,iss,focus,detailOpen,rotationSpeed,highlight,onHemisphere]);
+  useEffect(()=>{invalidate.current();},[channels,selectedId,layers,iss,focus,detailOpen,readerOpen,rotationSpeed,highlight,onHemisphere]);
   useEffect(() => {
     const st = stateRef.current;
     if (!st) return;
