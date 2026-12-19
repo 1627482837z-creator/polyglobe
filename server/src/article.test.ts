@@ -148,6 +148,12 @@ expect(() => extractArticleRegex(`<html><head><title>t</title></head><body><p>${
 test("相关阅读标题后截断", () => {
 expect(cleanTextParagraphs([P1, P2, "相关阅读", "无关标题段落内容足够长也不该被收进正文里面来啊"])).toEqual([P1, P2]);
 });
+test("央视新闻联播模板：隐藏 text_area 正文可提取", () => {
+const html = `<html><body><div class="text_area" id="text_area" style="display:none"><p>${P1}</p><p>${P2}</p><p>第三段继续报道政策落实情况，各地结合实际推进工作，确保群众得到实实在在的好处和便利。</p></div></body></html>`;
+const out = extractDomContainer(html, "https://news.cctv.com/2026/12/19/ARTItest.shtml", "测试");
+expect(out.paragraphs.length).toBeGreaterThanOrEqual(3);
+expect(out.paragraphs.join("")).toContain("正文第一段");
+});
 test("解析器版本已递增", () => { expect(ARTICLE_PARSER_VERSION).toBeGreaterThanOrEqual(2); });
 });
 

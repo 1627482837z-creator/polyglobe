@@ -53,7 +53,7 @@ import {
 
 /** 解析器版本：提取规则变更时递增，正文内存缓存与译文缓存键含版本，
  * 旧污染正文/译文缓存随版本升级自动失效重解析（硬性要求2）。 */
-export const ARTICLE_PARSER_VERSION = 3; // v3: 尾部样板簇清洗（订阅推广/Google提示/相关列表/作者栏）
+export const ARTICLE_PARSER_VERSION = 4; // v4: 央视 text_area 模板容器（新闻联播/国内模板隐藏正文）
 
 export type ArticleContentStatus =
   | "SUCCESS_FULL" | "SUCCESS_SUMMARY" | "TIMEOUT" | "PAYWALL"
@@ -408,7 +408,7 @@ function precleanDocument(document: any): void {
 
 const SITE_CONTAINER_SELECTORS: [string, string[]][] = [
   ["chinanews.com", [".left_zw", "#cont_1_1_2", ".content", "#detail"]],
-  ["cctv.com", [".cnt_bd", "#content_area", ".content_area", "#detail"]],
+  ["cctv.com", ["#text_area", ".text_area", ".cnt_bd", "#content_area", ".content_area", "#detail"]],
   ["xinhuanet.com", ["#detail", ".detail", "#content"]],
   ["people.com.cn", [".rm_txt_con", ".box_con", "#rwb_zw", ".article"]],
   ["bbc.", ["article", "[data-component='text-block']"]],
