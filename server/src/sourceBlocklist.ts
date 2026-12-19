@@ -3,7 +3,48 @@
  * 命中的条目不进入抓取池、公开列表、头条与验证队列；
  * 不改判定/质量门，只是来源层排除，口径诚实标注于此。
  */
-const BLOCKED_HOSTS = ["reuters.com", "reutersagency.com"];
+const BLOCKED_HOSTS = [
+  "reuters.com", "reutersagency.com",
+  // 2026-12-19 全频道抓取审计（314 条逐条点开）：以下域名样本全失败，
+  // 403 反爬/付费墙/JS 挑战/JS 渲染无正文，不绕过，按 Ethan 指令拉黑。
+  // 混合成功源（Guardian/Dawn/Sky/Jornada/RNZ 等）不拉黑。
+  "apnews.com",
+  "iol.co.za",
+  "alarabiya.net",
+  "standardmedia.co.ke",
+  "guardian.ng",
+  "misionesonline.net",
+  "nv.ua",
+  "reporterre.net",
+  "saharareporters.com",
+  "thehill.com",
+  "vechirniy.kyiv.ua",
+  "bangkokbiznews.com",
+  "businesswire.com",
+  "castanet.net",
+  "economist.com",
+  "nefes.com.tr",
+  "newstatesman.com",
+  "nicematin.com",
+  "poder360.com.br",
+  "rfi.fr",
+  "scmp.com",
+  "thairath.co.th",
+  "thecable.ng",
+  "vanguardngr.com",
+  "zeit.de",
+  "ndtv.com",
+  "lemonde.fr",
+  "telegraph.co.uk",
+  "thetimes.com",
+  "sfchronicle.com",
+  "wyborcza.pl",
+  "ura.news",
+  "novostivolgograda.ru",
+  "chosun.com",
+  "laodong.vn",
+  "stuff.co.nz",
+];
 const BLOCKED_SOURCE_NAMES = new Set(["reuters", "路透社", "路透"]);
 
 function hostOf(value: string | undefined | null): string {

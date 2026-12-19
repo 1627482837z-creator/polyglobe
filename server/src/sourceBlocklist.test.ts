@@ -16,8 +16,17 @@ describe("路透社拉黑（2026-12-19 Ethan 指令）", () => {
     const items = [
       { source: "BBC", url: "https://www.bbc.com/a" },
       { source: "Reuters", url: "https://www.reuters.com/b" },
-      { source: "AP News", url: "https://apnews.com/c" },
+      { source: "Dawn", url: "https://www.dawn.com/c" },
     ];
-    expect(filterBlockedSources(items).map((i) => i.source)).toEqual(["BBC", "AP News"]);
+    expect(filterBlockedSources(items).map((i) => i.source)).toEqual(["BBC", "Dawn"]);
+  });
+});
+
+describe("全失败源拉黑（2026-12-19 审计）", () => {
+  test("403/付费墙/JS挑战域名命中，混合成功源不命中", () => {
+    for (const u of ["https://apnews.com/a","https://www.iol.co.za/a","https://www.lemonde.fr/a","https://ura.news/a","https://www.chosun.com/a"])
+      expect(isBlockedSource({ source: "X", url: u })).toBe(true);
+    for (const u of ["https://www.theguardian.com/a","https://www.dawn.com/a","https://www.bbc.com/a","https://news.cctv.com/a"])
+      expect(isBlockedSource({ source: "X", url: u })).toBe(false);
   });
 });
