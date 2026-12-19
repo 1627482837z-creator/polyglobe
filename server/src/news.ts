@@ -32,6 +32,7 @@ import { clusterChannels } from "./events";
 import { recordReaderObservation } from "./readerObservation";
 import { rememberGroups } from "./readerCoverage";
 import { effectiveNow, freezeMarker, recordRefreshOutcome } from "./freeze";
+import { filterBlockedSources, isBlockedSource } from "./sourceBlocklist";
 
 /** R-02：单次刷新总超时预算 120 秒（服务端 idleTimeout 也是 120 秒）。 */
 export const REFRESH_BUDGET_MS = 110_000;
@@ -196,11 +197,11 @@ export function shouldKeepOldSnapshot(oldCount: number, newCount: number): boole
 }
 
 export function retainRecentLinks(incoming:NewsItem[],previous:NewsItem[],previousAt:number,now:number,cap=22) {
-  incoming = incoming.slice(0,cap);
+  incoming = filterBlockedSources(incoming).slice(0,cap);
   const key = (i:NewsItem)=>normalizeUrl(i.canonicalUrl || i.originalUrl || i.url);
   const usable = (i:NewsItem)=>publisherLink({url_key:key(i),title:i.title,source:i.source,
     claim:i.claimedPublisherUrl ?? ""},i.canonicalUrl || i.originalUrl || i.url);
-  const old = previous.filter(usable);
+  const old = previous.filter(i=>usable(i) && !isBlockedSource(i));
   const fresh = new Set(incoming.filter(usable).map(key)).size;
   if (!shouldKeepOldSnapshot(old.length,fresh)) return incoming;
   const merged = [...incoming], urls = new Set(incoming.map(key));
@@ -528,13 +529,13 @@ export async function fetchChannelPool(ch:ChannelDef, deadline:number,
     fetchChannelItemsWithFallback(ch,deadline,deps),
     Promise.resolve().then(()=>(deps.fetchDirect ?? fetchDirectCandidates)(ch.id)),
   ]);
-  const candidates = official.status==="fulfilled" ? official.value.filter(({item})=>{
+  const candidates = official.status==="fulfilled" ? official.value.filter(({item})=>!isBlockedSource(item)).filter(({item})=>{
     const url=item.canonicalUrl || item.originalUrl || item.url;
     return !!publisherLink({url_key:normalizeUrl(url),title:item.title,source:item.source,
       claim:item.claimedPublisherUrl ?? ""},url);
   }) : [];
   if (official.status==="rejected") console.warn("[news] 直连源暂不可用",ch.id,official.reason);
-  const base = discovery.status==="fulfilled" ? discovery.value.items : [];
+  const base = discovery.status==="fulfilled" ? filterBlockedSources(discovery.value.items) : [];
   // 新接单源频道保留完整的聚合列表，仅在聚合不可用时扩大直供占比。
   const supplementOnly = ["ca", "ng", "ar", "ua", "mn", "za", "ke", "cl"].includes(ch.id);
   const items = mergeSupplements(base, candidates, {
