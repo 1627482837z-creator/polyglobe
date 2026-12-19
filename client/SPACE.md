@@ -21,3 +21,7 @@
 ## 本地回归
 
 使用 bun test tests/sunDisc.test.ts tests/auroraCurtain.test.ts tests/spaceEnvironment.test.ts tests/earthArrival.test.ts 检查坐标、时间、网格、图层链接、星场和开场时间轴。再以生产构建检查拖动与缩放、减少动态效果、切换图层以及打开新闻详情时的冻结底图。极光测试可用 ?view=59,-128,6,0&layers=00010000&aurora=1&moon=1，实际可见性取决于 UTC 和预报。
+
+### 日出开场
+
+开场约 3 秒，沿用主视图同一颗地球、原有贴图和云层。演示日出只影响开场镜头，结束后无缝回到 UTC 太阳方向，不是当地太阳实况。网站不新增媒体文件、纹理请求或后端任务。

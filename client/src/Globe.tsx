@@ -2,7 +2,7 @@ import { starField } from "./starField";
 import { solarDisc } from "./sunDisc";
 import { lunarBody } from "./moon";
 import { polarLight } from "./aurora";
-import { arrival, INTRO_MS, settled } from "./arrival";
+import { arrival, INTRO_MS, settled, sunriseShot, projectedEarthRadius } from "./arrival";
 import { useEffect, useRef, useState } from "react";
 import { bands, type Controls, type View } from "./globeV3";
 import { heatPoints } from "./heatPoints";
@@ -605,6 +605,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     let pendingMarker: THREE.Sprite | undefined;
     const reveal = { value:frame.surface }, air = { value:frame.air };
     const nightGain = { value:frame.lights }, cloudGain = {value:frame.clouds};
+    const introRim = { value: 0 };
     const loaded = new Set<string>();
     const assetReady = (key:string) => {
       if (disposed) return;
@@ -689,6 +690,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       shader.uniforms.uSpaceOptics = spaceOptics;
       shader.uniforms.uCloudMask = cloudShadowTexture;
       shader.uniforms.uCloudOffset = cloudOffset;
+      shader.uniforms.uIntroGrade = introRim;
       shader.vertexShader = shader.vertexShader
         .replace("#include <common>", "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec3 vLocalEye;\nvarying vec2 vGlobeUv;\n")
         .replace(
@@ -698,7 +700,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       shader.fragmentShader = shader.fragmentShader
         .replace(
           "#include <common>",
-          "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec3 vLocalEye;\nvarying vec2 vGlobeUv;\nuniform vec3 uSunDir;\nuniform float uDaylight; uniform sampler2D uNight;\nuniform float uSpaceOptics;\nuniform sampler2D uCloudMask;\nuniform float uCloudOffset; uniform float uReveal, uNightGain, uCloudGain;\n" + solarShading + spaceSurface,
+          "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec3 vLocalEye;\nvarying vec2 vGlobeUv;\nuniform vec3 uSunDir;\nuniform float uDaylight; uniform sampler2D uNight;\nuniform float uSpaceOptics;\nuniform sampler2D uCloudMask;\nuniform float uCloudOffset; uniform float uReveal, uNightGain, uCloudGain, uIntroGrade;\n" + solarShading + spaceSurface,
         )
         .replace("#include <specularmap_fragment>", `
           float specularStrength = 1.;
@@ -726,17 +728,24 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
             float water = smoothstep(.08,.45,specularStrength);
             // Fresnel-like directional highlight, limited by historical cloud shadow.
             float shelf = smoothstep(.018,.155,diffuseColor.b);
-            outgoingLight *= mix(vec3(1.025,1.018,1.),mix(vec3(.72,.88,1.02),vec3(.80,.95,.84),shelf),water);
+            // Retain the same map and mask. Deep ocean stays blue-black, while
+            // shallow water keeps a gentle cyan shelf and the existing sun glint.
+            vec3 sea = mix(vec3(.52,.73,.98),vec3(.77,.92,.94),shelf);
+            outgoingLight *= mix(vec3(1.025,1.018,1.),sea,water);
             outgoingLight += vec3(.99,.94,.84)*modeledOceanGlint(n,eye,uSunDir,water)*uDaylight*(1.-1.65*shadow);
           }
           // Linear light. Keep some terrain detail without washing out the night.
-          vec3 diffuseTint = mix(vec3(.045,.072,.145), vec3(1.,.995,.98), dayF);
-          outgoingLight *= diffuseTint * mix(vec3(1.), vec3(1.12,.93,.80), dusk);
+          vec3 diffuseTint = mix(vec3(.038,.066,.136), vec3(1.,.992,.973), dayF);
+          outgoingLight *= diffuseTint * mix(vec3(1.), vec3(1.18,.91,.74), dusk);
           // Low sky radiance keeps unlit coasts distinct from the space background.
           outgoingLight += vec3(.0008,.0019,.0048) * (1. - dayF);
           float lights = texture2D(uNight, vGlobeUv).r;
           float dark = uDaylight * (1. - smoothstep(-.24,-.026,sunAmt));
           outgoingLight += vec3(1.,.63,.31) * (.76 * uNightGain * lights * smoothstep(.025,.115,lights) * dark);
+          // Short, backlit exposure for the cinematic pass, not the normal globe.
+          float dawnBand = pow(horizon, 5.)*smoothstep(.20,.74,sunAmt)*uIntroGrade;
+          outgoingLight *= mix(1., .34 + .21*smoothstep(.1,.95,sunAmt),uIntroGrade);
+          outgoingLight += vec3(.82,.23,.095)*dawnBand*.76;
           vec3 haze = mix(vec3(.026,.125,.30),vec3(.19,.093,.069),.68*dusk);
           // The preview's external shell carries most of the limb color.
           float hazeStrength = uSpaceOptics > .5 ? .18 : ${thinAir ? "0.46" : "1.0"};
@@ -760,13 +769,17 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         fragmentShader: thinAir ? thinAtmosphere + fullGlobeLimb + `
           uniform vec3 sun;
           uniform float enabled, air;
-          uniform float spaceOptics;
+          uniform float spaceOptics, introRim;
           varying vec3 localN, localEye;
           void main(){
             vec3 view = normalize(localEye);
             gl_FragColor = spaceOptics > .5
               ? fullGlobeLimbAt(localN*${atmosphereShellRatio.toFixed(3)}, view, sun, enabled)
               : thinAtmosphereAt(normalize(localN), view, sun, enabled);
+            // Decorative sunrise warmth only during the cinematic close-up.
+            float sunriseMu = dot(normalize(localN), sun);
+            float edgeSun = smoothstep(.30,.84,sunriseMu);
+            gl_FragColor.rgb += vec3(.66,.18,.045) * gl_FragColor.a * introRim * edgeSun;
             gl_FragColor *= air;
           }` : solarShading + `
           uniform vec3 sun;
@@ -815,8 +828,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           diffuseColor.rgb *= mix(vec3(1.),vec3(1.,.73,.51),duskAt(mu,enabled));
           {
             // Keep thin lows translucent, with denser, sunlit cloud cores.
-            diffuseColor.a = opacity*smoothstep(.075,.86,coverage)*mix(.045,1.12,day);
-            diffuseColor.rgb *= mix(.76,1.06,smoothstep(.16,.88,coverage));
+            diffuseColor.a = opacity*smoothstep(.115,.79,coverage)*mix(.064,1.10,day);
+            diffuseColor.rgb *= mix(.69,1.10,smoothstep(.18,.82,coverage));
           }
         `);
     };
@@ -836,6 +849,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     group.add(aurora.mesh);
     if (propsRef.current.layers.moon) moon.load();
     const skyShift=sky.uniforms.shift.value;
+    halo.material.uniforms.introRim = introRim;
     let densityTarget=1;
 
     const markerGroup = new THREE.Group();
@@ -1335,6 +1349,12 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     // ---- 动画循环 ----
     const timer = new THREE.Timer();
     let dx = 0, dy = 0, skyX = 0, skyY = 0;
+    const shotSun = { center: new THREE.Vector2(), weight: 0 };
+    const realSun = new THREE.Vector3();
+    const shotLightWorld = new THREE.Vector3(.24, .96, -.12).normalize();
+    const shotLight = new THREE.Vector3(), lightAxis = new THREE.Quaternion();
+    const lightBlend = new THREE.Quaternion(), neutralRotation = new THREE.Quaternion();
+    const inverseGlobe = new THREE.Quaternion();
     const endArrival = () => {
       if (!opening) return;
       opening = false;
@@ -1344,8 +1364,9 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       skyShift.set(0,0);
       group.scale.setScalar(1);
       camera.position.z = st.targetDist;
+      camera.zoom = 1; camera.clearViewOffset(); shotSun.weight = 0; introRim.value = 0;
       st.lastLabelKey = null;
-      for (const key of ["point","x","y","nav","left","right"]) root.style.removeProperty("--arrival-"+key);
+      for (const key of ["point","x","y","nav","left","right","canvas-scale"]) root.style.removeProperty("--arrival-"+key);
       performance.mark("earth-arrived");
       st.dirty = true;
       st.perf.windowStart = st.quality.lastFrameNow = performance.now();
@@ -1375,10 +1396,29 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       skyShift.set(skyX*frame.center,skyY*frame.center);
       group.scale.setScalar(frame.scale);
       camera.position.z = st.targetDist * frame.distance;
+      const shot = sunriseShot(elapsed);
+      const w = Math.max(1,mount.clientWidth), h = Math.max(1,mount.clientHeight);
+      // Enlarge the viewport itself during the close-up to avoid a visible
+      // rectangular crop from the stage's normal narrow column.
+      const cover = Math.max(1, innerWidth/w, innerHeight/h);
+      const canvasScale = 1 + (cover * 1.045 - 1) * Math.min(1,shot.close*1.4);
+      camera.zoom = shot.zoom / canvasScale;
+      introRim.value = shot.close * Number(!!propsRef.current.layers.sun);
+      const r = RADIUS * frame.scale;
+      const disk = projectedEarthRadius(r,camera.position.z,camera.zoom,camera.fov);
+      const shiftX = -.11 * shot.close;
+      const shiftY = -disk * .89 * shot.close;
+      camera.setViewOffset(w,h,-shiftX*w/2,shiftY*h/2,w,h);
+      // Position the sun at the actual silhouette, so the existing sphere
+      // depth-tests its rise. The same clock moves the camera and the panels.
+      shotSun.center.set(shiftX + disk * .24 / camera.aspect + skyX*frame.center,
+        shiftY + disk * Math.sqrt(1-.24**2) + .16*(shot.rise*2-1) + skyY*frame.center);
+      shotSun.weight = shot.cinematicSun;
       st.lastLabelKey = null;
       const css = root.style;
       css.setProperty("--arrival-x",dx*frame.center+"px");
       css.setProperty("--arrival-y",dy*frame.center+"px");
+      css.setProperty("--arrival-canvas-scale",String(canvasScale));
       for (const key of ["point","nav","left","right"] as const)
         css.setProperty("--arrival-"+key,String(frame[key]));
     };
@@ -1671,7 +1711,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         // 自动旋转：开关开、未拖动、未聚焦动画、详情卡未打开、
         // 空闲超 3 秒，且不在聚焦/关卡后的保持期内。
         // 减速模式下不自转（2026-12-11 修）：CSS 的 animation:none 管不到 rAF。
-        p.layers.autoRotate &&
+        !opening && p.layers.autoRotate &&
         !st.reducedMotion &&
         !st.pointers.size &&
         !p.detailOpen &&
@@ -1687,7 +1727,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       const rotating =
         !st.focusAnim &&
         !st.inertia &&
-        p.layers.autoRotate &&
+        !opening && p.layers.autoRotate &&
         !st.reducedMotion &&
         !st.pointers.size &&
         !p.detailOpen &&
@@ -1700,10 +1740,16 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         solarVector(minute,sunA);
         solarVector(minute+60000,sunB);
       }
-      sunUniform.value.lerpVectors(sunA,sunB,(utc-minute)/60000).normalize();
+      realSun.lerpVectors(sunA,sunB,(utc-minute)/60000).normalize();
+      sunUniform.value.copy(realSun);
+      if (opening && p.layers.sun && shotSun.weight > 0) {
+        shotLight.copy(shotLightWorld).applyQuaternion(inverseGlobe.copy(group.quaternion).invert());
+        lightAxis.setFromUnitVectors(realSun,shotLight);
+        sunUniform.value.applyQuaternion(lightBlend.copy(neutralRotation).slerp(lightAxis,shotSun.weight));
+      }
       if(p.layers.moon) moon.load();
       aurora.setEnabled(!!p.layers.aurora);
-      const solarFade=solar.update(sunUniform.value,group.quaternion,camera.aspect,!!p.layers.sun,frame.sun,dt,st.reducedMotion,skyShift);
+      const solarFade=solar.update(realSun,group.quaternion,camera.aspect,!!p.layers.sun,frame.sun,dt,st.reducedMotion,skyShift,opening ? shotSun : undefined);
       const moonFade=moon.update(utc,sunUniform.value,camera,!!p.layers.moon,frame.moon,dt,st.reducedMotion,skyShift);
       const auroraActive=aurora.update(utc,dt,st.reducedMotion,frame.aurora,p.detailOpen || p.readerOpen);
       const density=sky.uniforms.density;

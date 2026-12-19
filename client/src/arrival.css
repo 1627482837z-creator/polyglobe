@@ -4,14 +4,14 @@ html[data-arrival] :is(.app > :not(.main), .main > :not(.stage), .stage > :not(.
   will-change: opacity;
   opacity: max(.001,var(--arrival-nav,0)) !important;
 }
-html[data-arrival] .main > .sidebar.left { opacity: max(.001,var(--arrival-left,0)) !important; }
-html[data-arrival] .main > .sidebar.right { opacity: max(.001,var(--arrival-right,0)) !important; }
+html[data-arrival] .main > .sidebar.left { opacity: max(.001,var(--arrival-left,0)) !important; translate: calc(-22px * (1 - var(--arrival-left,0))) 0; }
+html[data-arrival] .main > .sidebar.right { opacity: max(.001,var(--arrival-right,0)) !important; translate: calc(22px * (1 - var(--arrival-right,0))) 0; }
 html[data-arrival] :is(.app,.app .main,.app .stage) {
   border-color: transparent;
 }
 html[data-arrival] .stage { overflow:visible; }
 html[data-arrival] .globe-mount canvas { pointer-events:none; }
-html[data-arrival] .globe-mount { translate: var(--arrival-x,0px) var(--arrival-y,0px); }
+html[data-arrival] .globe-mount { translate: var(--arrival-x,0px) var(--arrival-y,0px); scale: var(--arrival-canvas-scale,1); }
 html[data-arrival="waiting"] .globe-mount { opacity:0; }
 html[data-arrival] .globe-loading { visibility:hidden; }
 html[data-arrival] .main, html[data-arrival] .stage { animation: none; }
