@@ -16,8 +16,9 @@ export function viewLink(url: URL, view: View, layers: GlobeLayers, id: string |
   url.searchParams.delete("perf");
   url.searchParams.set("view",[view.lat.toFixed(4),view.lon.toFixed(4),view.z.toFixed(4),+view.cluster].join(","));
   url.searchParams.set("layers",layerKeys.map(k=>+layers[k]).join(""));
-  if (layers.moon !== undefined) url.searchParams.set("moon",String(+layers.moon));
-  if (layers.aurora !== undefined) url.searchParams.set("aurora",String(+layers.aurora));
+  for (const key of ["sun","moon","aurora"] as const) {
+    if (layers[key] !== undefined) url.searchParams.set(key,String(+layers[key]));
+  }
   url.searchParams.set("country",id || "global");
   url.searchParams.set("time",time);
   return url.href;
@@ -27,7 +28,7 @@ export function readLayers(value: string | null, fallback: GlobeLayers, params?:
   const layers = {...fallback};
   if (value && /^[01]+$/.test(value) && value.length===layerKeys.length)
     layerKeys.forEach((k,i)=>{ layers[k]=value[i]==="1"; });
-  for (const key of ["moon","aurora"] as const) {
+  for (const key of ["sun","moon","aurora"] as const) {
     const bit=params?.get(key);
     if (bit==="0" || bit==="1") layers[key]=bit==="1";
   }

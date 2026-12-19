@@ -99,7 +99,7 @@ type Prefs = {
 };
 
 const DEFAULT_PREFS: Prefs = {
-  layers: { moon:true, aurora:false, markers:true, labels:true, daylight:true, arcs:false, iss:false, particles:false, rates:false, autoRotate:true },
+  layers: { sun:true, moon:true, aurora:false, markers:true, labels:true, daylight:true, arcs:false, iss:false, particles:false, rates:false, autoRotate:true },
   rotationSpeed: 1,
   targetLang: "orig",
   selectedId: "global",
@@ -1493,7 +1493,7 @@ export default function App() {
       <LayerPanel desktop={desktop} count={Object.values(prefs.layers).filter(Boolean).length - Number(prefs.layers.autoRotate)}>
         {([
           ["markers","国家标记"],["labels","国家标签"],["arcs","聚焦弧线"],
-          ["daylight","昼夜光照"],["moon","月球"],["aurora","极光"],["particles","热度粒子"],["iss","ISS 标记"],
+          ["daylight","昼夜光照"],["sun","太阳"],["moon","月球"],["aurora","极光"],["particles","热度粒子"],["iss","ISS 标记"],
           ["rates","翻译成功率"],["autoRotate","自动旋转"],
         ] as [keyof GlobeLayers,string][]
         ).map(([key, label]) => (
@@ -1522,6 +1522,7 @@ export default function App() {
               {Object.entries({all:"全部","1h":"1 小时","6h":"6 小时","24h":"24 小时","date-only":"仅日期",uncertain:"时间不确定"}).map(([key,name])=><option key={key} value={key}>{name}</option>)}
             </select>
           </label>
+          {prefs.layers.sun && <small>太阳方向按 UTC 计算，位置和大小为示意。转动地球可改变视角，关闭太阳不影响昼夜光照。</small>}
           {prefs.layers.moon && <small>月相按 UTC 估算，月球位置与距离为示意。月面来自 NASA LRO。</small>}
           {prefs.layers.aurora && <small>{auroraStatus} · 仅夜侧高纬可见，色彩和高度为示意。</small>}
           {prefs.layers.daylight && <small>夜灯来自 NASA 2016 年卫星合成图，云层为历史影像，均非实时。</small>}
@@ -1845,7 +1846,7 @@ export default function App() {
           {spaceView && (
             <aside className="space-view-caption" aria-label="图层说明">
               <strong>地球 · 深空观景</strong>
-              <span>虚拟视角 · 历史云图与夜灯{renderedLayers.moon && " · 月球非等比"}</span>
+              <span>虚拟视角 · 历史云图与夜灯{renderedLayers.sun && renderedLayers.moon ? " · 日月非等比" : renderedLayers.sun ? " · 太阳非等比" : renderedLayers.moon ? " · 月球非等比" : ""}</span>
               <span className="space-view-hint">拖动旋转 · 滚轮或捏合缩放 · Esc 退出</span>
             </aside>
           )}

@@ -44,11 +44,11 @@ test("OVATION validates timestamps, grid completeness, range and orientation",()
 });
 
 test("legacy eight-bit links retain optional layers and new links round trip",()=>{
-  const layers={moon:false,aurora:true,markers:true,labels:true,arcs:false,daylight:true,particles:false,iss:false,autoRotate:true,rates:false};
+  const layers={sun:false,moon:false,aurora:true,markers:true,labels:true,arcs:false,daylight:true,particles:false,iss:false,autoRotate:true,rates:false};
   const url=new URL(viewLink(new URL("https://example.org/"),{lat:1,lon:2,z:6,cluster:false},layers,"global","all"));
   const bits=url.searchParams.get("layers");
   expect(bits).toBe("11010010");
-  const defaults={...layers,moon:true,aurora:false};
+  const defaults={...layers,sun:true,moon:true,aurora:false};
   expect(readLayers(bits,defaults)).toEqual(defaults);
   expect(readLayers(bits,defaults,url.searchParams)).toEqual(layers);
 });

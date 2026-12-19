@@ -1,4 +1,5 @@
 import { starField } from "./starField";
+import { solarDisc } from "./sunDisc";
 import { lunarBody } from "./moon";
 import { polarLight } from "./aurora";
 import { arrival, INTRO_MS, settled } from "./arrival";
@@ -34,6 +35,7 @@ export type GlobeChannel = {
 };
 
 export type GlobeLayers = {
+  sun?: boolean;
   moon?: boolean;
   aurora?: boolean;
   markers: boolean;
@@ -671,7 +673,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const cloudShadowTexture = { value: emptyMask() };
     const cloudOffset = { value: 0 };
     const sunTimer = window.setInterval(() => {
-      if (!document.hidden && (propsRef.current.layers.daylight || propsRef.current.layers.moon || propsRef.current.layers.aurora)) invalidate.current();
+      const layers = propsRef.current.layers;
+      if (!document.hidden && (layers.daylight || layers.sun || layers.moon || layers.aurora)) invalidate.current();
     }, 60000);
     const thinAir = atmosphereMode(window.location.search) === "thin";
     globeMat.customProgramCacheKey = () => thinAir ? "polyglobe-globe-thin" : "polyglobe-globe";
@@ -825,9 +828,10 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     group.add(heat.points);
 
     const sky=starField(mobile);
+    const solar=solarDisc();
     const moon=lunarBody(mobile,()=>invalidate.current());
     const aurora=polarLight(RADIUS,mobile,sunUniform,()=>invalidate.current(),label=>onAuroraStatus?.(label));
-    scene.add(sky.points,moon.mesh);
+    scene.add(sky.points,solar.mesh,moon.mesh);
     group.add(aurora.mesh);
     if (propsRef.current.layers.moon) moon.load();
     const skyShift=sky.uniforms.shift.value;
@@ -1698,12 +1702,13 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       sunUniform.value.lerpVectors(sunA,sunB,(utc-minute)/60000).normalize();
       if(p.layers.moon) moon.load();
       aurora.setEnabled(!!p.layers.aurora);
+      const solarFade=solar.update(sunUniform.value,group.quaternion,camera.aspect,!!p.layers.sun,frame.sun,dt,st.reducedMotion,skyShift);
       const moonFade=moon.update(utc,sunUniform.value,camera,!!p.layers.moon,frame.moon,dt,st.reducedMotion,skyShift);
       const auroraFade=aurora.update(utc,dt,st.reducedMotion,frame.aurora);
       const density=sky.uniforms.density;
       const changingSky=density.value!==densityTarget;
       density.value=st.reducedMotion?densityTarget:density.value+THREE.MathUtils.clamp(densityTarget-density.value,-dt,dt);
-      const active = moonFade || auroraFade || changingSky || opening || wasFocusing || wasInertial || movingDrag || rotating || zooming;
+      const active = solarFade || moonFade || auroraFade || changingSky || opening || wasFocusing || wasInertial || movingDrag || rotating || zooming;
       const targetRegion=clusterRef.current?0:1;
       const targetDetail=camera.position.z<5.5 || (p.selectedId && p.selectedId!=="global")?1:0;
       const fading=region!==targetRegion || detail!==targetDetail;
