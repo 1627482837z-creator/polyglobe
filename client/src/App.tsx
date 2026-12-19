@@ -54,6 +54,11 @@ const LS_THEME = "pg-theme";
 const LS_PREFS = "pg-prefs";
 const LS_SEARCH_HISTORY = "pg-search-history";
 const LS_SCROLL = "pg-scroll";
+const LS_REFRESH_COOLDOWN = "pg-refresh-cooldown-until";
+// 手动刷新降级为兜底（2026-12-19 Ethan 拍板）：首访自动刷新已覆盖日常更新，
+// 手动按钮只在快照满 30 分钟时真触发，触发后冷却 5 分钟，防连点冲击采集/翻译。
+const REFRESH_MIN_SNAPSHOT_AGE_MS = 30 * 60_000;
+const REFRESH_COOLDOWN_MS = 5 * 60_000;
 
 // 玻璃只在面板边缘保留少量折射。底色由主题的 --glass-tint 统一提供。
 const panelGlass = {
@@ -264,6 +269,16 @@ export default function App() {
   const [toast, setToast] = useState<{ msg: string; kind: "info" | "success" | "error" } | null>(null);
   const [toastLeaving, setToastLeaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshCooldownUntil, setRefreshCooldownUntil] = useState<number>(() => {
+    const saved = Number(localStorage.getItem(LS_REFRESH_COOLDOWN));
+    return Number.isFinite(saved) && saved > Date.now() ? saved : 0;
+  });
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (refreshCooldownUntil <= Date.now()) return;
+    const timer = window.setInterval(() => setNowTick(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, [refreshCooldownUntil]);
   const [mobileLeftOpen, setMobileLeftOpen] = useState(false);
   const [mobileRightOpen, setMobileRightOpen] = useState(false);
   // 移动端详情筛选默认折叠（2026-12-18 续修）：三排按钮太占屏，
@@ -728,12 +743,25 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [detailId, reader, closeDetail, closeReader]);
 
-  // ---------- 立即刷新 ----------
+  // ---------- 立即刷新（兜底冷却，2026-12-19） ----------
+  const snapshotAgeMs = data?.asOf ? Math.max(0, nowTick - Date.parse(data.asOf)) : null;
+  const refreshCooling = refreshCooldownUntil > nowTick;
+  const refreshFresh = snapshotAgeMs !== null && snapshotAgeMs < REFRESH_MIN_SNAPSHOT_AGE_MS;
   const handleRefresh = useCallback(async () => {
+    const ageMs = data?.asOf ? Math.max(0, Date.now() - Date.parse(data.asOf)) : null;
+    const ageMin = ageMs === null ? null : Math.floor(ageMs / 60_000);
+    if (refreshCooldownUntil > Date.now() || (ageMs !== null && ageMs < REFRESH_MIN_SNAPSHOT_AGE_MS)) {
+      showToast(ageMin === null ? "已是最新" : `已是最新，${ageMin} 分钟前更新`);
+      return;
+    }
     setRefreshing(true);
     showToast("正在刷新新闻…");
     try {
       await refreshNews();
+      const until = Date.now() + REFRESH_COOLDOWN_MS;
+      setRefreshCooldownUntil(until);
+      setNowTick(Date.now());
+      localStorage.setItem(LS_REFRESH_COOLDOWN, String(until));
       await Promise.all([
         queryClient.invalidateQueries({queryKey:["globe"]}),
         queryClient.invalidateQueries({queryKey:["hot-topics"]}),
@@ -743,7 +771,7 @@ export default function App() {
     } finally {
       setRefreshing(false);
     }
-  }, [queryClient, showToast]);
+  }, [queryClient, showToast, data?.asOf, refreshCooldownUntil]);
 
   // ---------- 搜索 ----------
   const commitSearch = useCallback(() => {
@@ -1515,8 +1543,13 @@ export default function App() {
               </option>
             ))}
           </select>
-          <button type="button" className="btn toolbar-action" onClick={handleRefresh}>
-            <UiIcon name="refresh" className={refreshing ? "pg-spinning" : undefined} />立即刷新
+          <button type="button" className="btn toolbar-action" onClick={handleRefresh}
+            aria-disabled={refreshCooling || refreshFresh}
+            style={refreshCooling || refreshFresh ? {opacity:0.55} : undefined}
+            title={refreshCooling || refreshFresh
+              ? `已是最新${snapshotAgeMs === null ? "" : `，${Math.floor(snapshotAgeMs / 60_000)} 分钟前更新`}`
+              : "立即刷新"}>
+            <UiIcon name="refresh" className={refreshing ? "pg-spinning" : undefined} />{refreshCooling || refreshFresh ? "已是最新" : "立即刷新"}
           </button>
           <button type="button" className="btn toolbar-action"
             onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
