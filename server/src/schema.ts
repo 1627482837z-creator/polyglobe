@@ -153,6 +153,20 @@ export const articleTranslations = sqliteTable(
  * verified-full 已验证全文 / summary-only 仅有合格摘要（永不计全文）/
  * verified-failed 已验证失败且无合格摘要 / unverified 有真实地址未验证 /
  * publisher-only 仅提供原文链接，不排队 / unresolvable 尚未取得真实原文地址。 */
+/** 官方翻译源月度字符记账（0021 建表）：火山后付费防超额，
+ * (provider, month) 复合主键，month 为 Asia/Shanghai 自然月 YYYY-MM；
+ * 预留式记账到硬上限停源，跨月新行自动重置。 */
+export const translationUsage = sqliteTable(
+  "translation_usage",
+  {
+    provider: text("provider").notNull(),
+    month: text("month").notNull(),
+    chars: integer("chars").notNull().default(0),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.provider, t.month] })],
+);
+
 export type ReaderState =
   | "verified-full"
   | "summary-only"

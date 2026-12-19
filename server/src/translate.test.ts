@@ -30,7 +30,14 @@ import {
   translateTitles,
   validateArticleTranslateInput,
   MAX_ARTICLE_TRANSLATE_CHARS,
+  isVolcConfigured,
+  volcLang,
+  volcMonthKey,
+  reserveVolcChars,
+  signVolcRequest,
+  VOLC_MONTHLY_CHAR_CAP,
 } from "./translate";
+import { sqliteDb } from "./db";
 
 runMigrations();
 
@@ -1158,5 +1165,124 @@ describe("段内广告 JS 剥离（2026-12-12 PPTV 正文翻译失败修复）",
     expect(r2.ok).toBe(true);
     expect(r2.fromCache).toBe(true);
     expect(r2.translated[0]).toBe(r.translated[0]);
+  });
+});
+
+describe("火山机器翻译保底（2026-12-19 接入）", () => {
+  const realFetch = globalThis.fetch;
+  const saved: Record<string, string | undefined> = {};
+  const keys = [
+    "TRANSLATION_VOLC_ACCESS_KEY_ID",
+    "TRANSLATION_VOLC_SECRET_ACCESS_KEY",
+    "TRANSLATION_PROVIDER",
+  ];
+  beforeEach(() => {
+    for (const k of keys) saved[k] = process.env[k];
+    sqliteDb.exec("DELETE FROM translation_usage WHERE provider = 'volcengine'");
+  });
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+    sqliteDb.exec("DELETE FROM translation_usage WHERE provider = 'volcengine'");
+  });
+
+  test("语种映射：zh-Hans→zh、蒙古语 mn 支持、表外语种跳过", () => {
+    expect(volcLang("zh-Hans")).toBe("zh");
+    expect(volcLang("zh-CN")).toBe("zh");
+    expect(volcLang("mn")).toBe("mn");
+    expect(volcLang("fa")).toBe("fa");
+    expect(volcLang("xx")).toBeNull();
+  });
+
+  test("签名 V4 固定向量（独立 Python 实现对照）", () => {
+    const { authorization, xDate } = signVolcRequest({
+      accessKeyId: "test-ak",
+      secretAccessKey: "test-secret",
+      host: "translate.volcengineapi.com",
+      query: "Action=TranslateText&Version=2020-06-01",
+      body: '{"SourceLanguage":"en","TargetLanguage":"zh","TextList":["Hello world"]}',
+      date: new Date("2026-12-19T06:00:00Z"),
+    });
+    expect(xDate).toBe("20261219T060000Z");
+    expect(authorization).toBe(
+      "HMAC-SHA256 Credential=test-ak/20261219/cn-north-1/translate/request, " +
+        "SignedHeaders=content-type;host;x-date, " +
+        "Signature=3573b111914ddcc3c1a135b6463b62756ba653dacf6d4bdc59bae0ad38cb0169",
+    );
+  });
+
+  test("月度硬上限：预留记账到 180 万停、跨月重置", () => {
+    expect(VOLC_MONTHLY_CHAR_CAP).toBe(1_800_000);
+    const dec = Date.UTC(2026, 11, 19, 6, 0, 0);
+    expect(volcMonthKey(dec)).toBe("2026-12");
+    expect(reserveVolcChars(1_799_999, dec)).toBe(true);
+    expect(reserveVolcChars(2, dec)).toBe(false);
+    expect(reserveVolcChars(1, dec)).toBe(true);
+    expect(reserveVolcChars(1, dec)).toBe(false);
+    const jan = Date.UTC(2027, 0, 1, 0, 0, 0); // 上海时间 2027-01-01 08:00
+    expect(volcMonthKey(jan)).toBe("2027-01");
+    expect(reserveVolcChars(100, jan)).toBe(true);
+  });
+
+  test("未配 key 时火山不进链、provider 指定也降级 none", () => {
+    delete process.env.TRANSLATION_VOLC_ACCESS_KEY_ID;
+    delete process.env.TRANSLATION_VOLC_SECRET_ACCESS_KEY;
+    process.env.TRANSLATION_PROVIDER = "auto";
+    expect(isVolcConfigured()).toBe(false);
+    expect(resolveChain()).not.toContain("volcengine");
+    process.env.TRANSLATION_PROVIDER = "volcengine";
+    expect(resolveChain()).toEqual(["none"]);
+  });
+
+  test("配 key 后标题走火山：请求签名头齐全、译文入缓存、字符记账", async () => {
+    process.env.TRANSLATION_VOLC_ACCESS_KEY_ID = "test-ak";
+    process.env.TRANSLATION_VOLC_SECRET_ACCESS_KEY = "test-secret";
+    process.env.TRANSLATION_PROVIDER = "volcengine";
+    let seenAuth = "";
+    let seenBody = "";
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      expect(String(url)).toContain("translate.volcengineapi.com/?Action=TranslateText&Version=2020-06-01");
+      seenAuth = String((init?.headers as Record<string, string>)["Authorization"] ?? "");
+      seenBody = String(init?.body ?? "");
+      return Response.json({
+        TranslationList: [{ Translation: "你好世界新闻" }],
+        ResponseMetadata: { Error: null },
+      });
+    }) as typeof fetch;
+    const r = await translateTitles(
+      [{ channelId: "us", url: "https://example.com/volc-1", title: "Hello world news", sourceLang: "en" }],
+      "zh-Hans",
+    );
+    expect(r.results[0].ok).toBe(true);
+    expect(r.results[0].translated).toBe("你好世界新闻");
+    expect(seenAuth).toStartWith("HMAC-SHA256 Credential=test-ak/");
+    expect(JSON.parse(seenBody)).toEqual({
+      SourceLanguage: "en",
+      TargetLanguage: "zh",
+      TextList: ["Hello world news"],
+    });
+    const row = sqliteDb
+      .query("SELECT chars FROM translation_usage WHERE provider = 'volcengine' AND month = ?")
+      .get(volcMonthKey()) as { chars: number };
+    expect(row.chars).toBe("Hello world news".length);
+  });
+
+  test("火山错误响应不当译文：诚实回原文不缓存", async () => {
+    process.env.TRANSLATION_VOLC_ACCESS_KEY_ID = "test-ak";
+    process.env.TRANSLATION_VOLC_SECRET_ACCESS_KEY = "test-secret";
+    process.env.TRANSLATION_PROVIDER = "volcengine";
+    globalThis.fetch = (async () =>
+      Response.json({
+        ResponseMetadata: { Error: { Code: "-415", Message: "unsupported" } },
+      })) as unknown as typeof fetch;
+    const r = await translateTitles(
+      [{ channelId: "us", url: "https://example.com/volc-2", title: "Some headline here", sourceLang: "en" }],
+      "zh-Hans",
+    );
+    expect(r.results[0].ok).toBe(false);
+    expect(r.results[0].translated).toBe("Some headline here");
   });
 });

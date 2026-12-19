@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { db } from "./db";
+import { db, sqliteDb } from "./db";
 import { normalizeUrl } from "./rss";
 import { decodeEntities } from "./decodeEntities";
 import { normalizeParagraphs } from "./htmlNormalize";
@@ -15,11 +15,15 @@ export { resetGoogleGatewayForTests } from "./translateGateway";
  * 翻译提供方抽象（链式 fallback）。
  *
  * 标题链路（auto 时，按顺序逐个尝试，成功即停，失败留给下一家）：
- *   LLM（有 TRANSLATION_API_KEY 时） > Google 免费 > MyMemory 免费 > Azure 官方（保底） > 回原文
+ *   LLM（有 TRANSLATION_API_KEY 时） > Google 免费 > MyMemory 免费 > 火山官方（保底） > Azure 官方（保底） > 回原文
  * - Google：免 key 非官方接口 translate.googleapis.com/translate_a/single?client=gtx，
  *   无 SLA、可能被反爬拦（本机实测：即使带浏览器 UA 也回 Sorry 页面）。
  *   失败不抛错，只返回 null，交给下一家。
  * - MyMemory：原有免费免 key（匿名约 5000 字符/天/IP，超限后诚实降级为原文）。
+ * - 火山：官方机器翻译 TranslateText，每月前 200 万字符免费、超出后付费；
+ *   需 TRANSLATION_VOLC_ACCESS_KEY_ID + TRANSLATION_VOLC_SECRET_ACCESS_KEY，
+ *   没配 key 自动跳过；本地月度记账到 180 万字符（免费额 90%）硬停，
+ *   绝不超额扣费（2026-12-19 Ethan 授权接入，子用户 xiaodi 仅翻译权限）。
  * - Azure：官方 Microsoft Translator，F0 免费层每月 200 万字符，
  *   需 TRANSLATION_AZURE_KEY + TRANSLATION_AZURE_REGION；没配 key 时自动跳过，
  *   配了就是最后一道保底——前面全挂了才烧它的额度。
@@ -657,6 +661,213 @@ async function translateBatchViaAzure(
   return out;
 }
 
+/** 火山是否配好了保底 key（Access Key ID + Secret 缺一不可）。 */
+export function isVolcConfigured(): boolean {
+  return Boolean(
+    process.env.TRANSLATION_VOLC_ACCESS_KEY_ID?.trim() &&
+      process.env.TRANSLATION_VOLC_SECRET_ACCESS_KEY?.trim(),
+  );
+}
+
+/**
+ * 火山语种代码映射（官方语言支持表，2026-12-19 核）：
+ * 简体中文是 zh（不是 zh-Hans/zh-CN）；频道语种 en/ja/ko/ar/fa/th/it/es/
+ * pt/fr/de/ru/uk/pl/tr/id/vi/hi/ur/mn 官方均支持全向互译（含蒙古语 mn）。
+ * 表外语种返回 null，调用方诚实跳过该源，不发注定 -415 的请求。
+ */
+const VOLC_LANGS = new Set([
+  "zh", "zh-Hant", "en", "ja", "ko", "ar", "fa", "th", "it", "es", "pt",
+  "fr", "de", "ru", "uk", "pl", "tr", "id", "vi", "hi", "ur", "mn", "nl",
+  "sv", "da", "nb", "no", "fi", "hu", "cs", "hr", "el", "he", "ro", "bg",
+  "sr", "sk", "sl", "lt", "lv", "et", "ca", "ms", "tl", "bn", "ta", "te",
+  "ml", "mr", "pa", "gu", "kn", "my", "km", "lo", "ka", "hy", "az", "kk",
+  "ky", "tg", "tk", "uz", "ps", "ku", "ckb", "am", "sw", "so", "ha", "yo",
+  "ig", "zu", "xh", "af", "sq", "bs", "mk", "cy", "gl", "eu",
+]);
+export function volcLang(code: string): string | null {
+  if (code === "zh-Hans" || code === "zh-CN" || code === "zh") return "zh";
+  return VOLC_LANGS.has(code) ? code : null;
+}
+
+/** 火山月度硬上限：免费额 200 万字符的 90%，到线停源绝不超额扣费。 */
+export const VOLC_MONTHLY_CHAR_CAP = 1_800_000;
+
+/** 计费自然月键（Asia/Shanghai，火山按自然月结算）。 */
+export function volcMonthKey(now = Date.now()): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+  }).formatToParts(new Date(now));
+  const y = parts.find((p) => p.type === "year")!.value;
+  const m = parts.find((p) => p.type === "month")!.value;
+  return `${y}-${m}`;
+}
+
+/**
+ * 预留式记账：发请求前先把本批字符数原子记入当月账本，
+ * 记不下（超硬上限）返回 false 整批跳过。请求失败也已记账——
+ * 宁可少用免费额，不冒超额扣费风险。标题与正文共用同一账本，
+ * 跨月新月份键自动从 0 开始。
+ */
+export function reserveVolcChars(chars: number, now = Date.now()): boolean {
+  if (chars <= 0) return true;
+  if (chars > VOLC_MONTHLY_CHAR_CAP) return false;
+  const month = volcMonthKey(now);
+  sqliteDb.exec(
+    `CREATE TABLE IF NOT EXISTS translation_usage (
+       provider TEXT NOT NULL, month TEXT NOT NULL,
+       chars INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+       PRIMARY KEY (provider, month))`,
+  );
+  const tx = sqliteDb.transaction(() => {
+    sqliteDb
+      .query(
+        "INSERT OR IGNORE INTO translation_usage (provider, month, chars, updated_at) VALUES ('volcengine', ?, 0, ?)",
+      )
+      .run(month, now);
+    const r = sqliteDb
+      .query(
+        `UPDATE translation_usage SET chars = chars + ?, updated_at = ?
+         WHERE provider = 'volcengine' AND month = ? AND chars + ? <= ?`,
+      )
+      .run(chars, now, month, chars, VOLC_MONTHLY_CHAR_CAP);
+    return r.changes > 0;
+  });
+  return tx();
+}
+
+/**
+ * 火山 OpenAPI 签名 V4（HMAC-SHA256，官方鉴权签名文档）：
+ * CanonicalRequest → StringToSign → 派生 signing key → Authorization。
+ * 导出供单元测试用固定向量验证。
+ */
+export function signVolcRequest(opts: {
+  accessKeyId: string;
+  secretAccessKey: string;
+  host: string;
+  query: string;
+  body: string;
+  date: Date;
+}): { authorization: string; xDate: string } {
+  const xDate = opts.date.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+  const shortDate = xDate.slice(0, 8);
+  const region = "cn-north-1";
+  const service = "translate";
+  const signedHeaders = "content-type;host;x-date";
+  const canonicalHeaders =
+    `content-type:application/json\n` +
+    `host:${opts.host}\n` +
+    `x-date:${xDate}\n`;
+  const payloadHash = createHash("sha256").update(opts.body).digest("hex");
+  const canonicalRequest = [
+    "POST",
+    "/",
+    opts.query,
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join("\n");
+  const scope = `${shortDate}/${region}/${service}/request`;
+  const stringToSign = [
+    "HMAC-SHA256",
+    xDate,
+    scope,
+    createHash("sha256").update(canonicalRequest).digest("hex"),
+  ].join("\n");
+  const hmac = (key: string | Buffer, data: string) =>
+    createHmac("sha256", key).update(data).digest();
+  const kDate = hmac(opts.secretAccessKey, shortDate);
+  const kRegion = hmac(kDate, region);
+  const kService = hmac(kRegion, service);
+  const kSigning = hmac(kService, "request");
+  const signature = createHmac("sha256", kSigning)
+    .update(stringToSign)
+    .digest("hex");
+  return {
+    xDate,
+    authorization:
+      `HMAC-SHA256 Credential=${opts.accessKeyId}/${scope}, ` +
+      `SignedHeaders=${signedHeaders}, Signature=${signature}`,
+  };
+}
+
+/**
+ * 火山机器翻译批量翻译（保底）。官方限制：单批 ≤16 条、总长 ≤5000 字符，
+ * 内部按双限分批；任一批失败整批返回 null 留给下一家（已记账字符不退，
+ * 见 reserveVolcChars）。错误响应（ResponseMetadata.Error）不当译文。
+ */
+async function translateBatchViaVolc(
+  texts: string[],
+  sourceLang: string,
+  targetLang: string,
+): Promise<string[] | null> {
+  const accessKeyId = process.env.TRANSLATION_VOLC_ACCESS_KEY_ID?.trim();
+  const secretAccessKey = process.env.TRANSLATION_VOLC_SECRET_ACCESS_KEY?.trim();
+  if (!accessKeyId || !secretAccessKey) return null;
+  const src = volcLang(sourceLang);
+  const tgt = volcLang(targetLang);
+  if (!src || !tgt) return null;
+  const host = "translate.volcengineapi.com";
+  const query = "Action=TranslateText&Version=2020-06-01";
+  const out: string[] = [];
+  let batch: string[] = [];
+  let batchChars = 0;
+  const batches: string[][] = [];
+  for (const t of texts) {
+    if (batch.length >= 16 || (batch.length > 0 && batchChars + t.length > 5000)) {
+      batches.push(batch);
+      batch = [];
+      batchChars = 0;
+    }
+    batch.push(t);
+    batchChars += t.length;
+  }
+  if (batch.length > 0) batches.push(batch);
+  for (const b of batches) {
+    const chars = b.reduce((n, t) => n + t.length, 0);
+    if (!reserveVolcChars(chars)) return null;
+    const body = JSON.stringify({
+      SourceLanguage: src,
+      TargetLanguage: tgt,
+      TextList: b,
+    });
+    const { authorization, xDate } = signVolcRequest({
+      accessKeyId,
+      secretAccessKey,
+      host,
+      query,
+      body,
+      date: new Date(),
+    });
+    const res = await fetch(`https://${host}/?${query}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Host: host,
+        "X-Date": xDate,
+        Authorization: authorization,
+      },
+      body,
+      signal: AbortSignal.timeout(30_000),
+    }).catch(() => null);
+    if (!res || !res.ok) return null;
+    const json = (await res.json().catch(() => null)) as {
+      TranslationList?: { Translation?: string }[];
+      ResponseMetadata?: { Error?: { Code?: string; Message?: string } | null };
+    } | null;
+    if (!json || json.ResponseMetadata?.Error) return null;
+    const list = json.TranslationList;
+    if (!Array.isArray(list) || list.length !== b.length) return null;
+    for (const item of list) {
+      const text = item?.Translation?.trim();
+      if (!text || isTranslationErrorText(text)) return null;
+      out.push(text);
+    }
+  }
+  return out.length === texts.length ? out : null;
+}
+
 export type TranslateItem = {
   /** 频道 id（与 url 一起生成稳定缓存键） */
   channelId: string;
@@ -676,7 +887,7 @@ export type TranslateResult = {
   ok: boolean;
 };
 
-type Provider = "llm" | "google" | "mymemory" | "azure" | "none";
+type Provider = "llm" | "google" | "mymemory" | "volcengine" | "azure" | "none";
 
 /** 解析 TRANSLATION_PROVIDER，auto 时返回完整链路（标题翻译用）。 */
 export function resolveChain(): Provider[] {
@@ -687,11 +898,14 @@ export function resolveChain(): Provider[] {
   }
   if (p === "google") return ["google"];
   if (p === "mymemory") return ["mymemory"];
+  if (p === "volcengine") return isVolcConfigured() ? ["volcengine"] : ["none"];
   if (p === "azure") return isAzureConfigured() ? ["azure"] : ["none"];
-  // auto：LLM（有 key）> Google 免费 > MyMemory 免费 > Azure 保底（配了 key 才进链）
+  // auto：LLM（有 key）> Google 免费 > MyMemory 免费 > 火山保底 > Azure 保底
+  // （火山/Azure 配了 key 才进链；火山免费额已备好且带硬上限，排 Azure 前）
   const chain: Provider[] = [];
   if (process.env.TRANSLATION_API_KEY) chain.push("llm");
   chain.push("google", "mymemory");
+  if (isVolcConfigured()) chain.push("volcengine");
   if (isAzureConfigured()) chain.push("azure");
   return chain;
 }
@@ -911,6 +1125,8 @@ export async function translateTitles(
       await tryPerItem(translateViaGoogle);
     } else if (prov === "mymemory") {
       await tryPerItem(translateViaMyMemory);
+    } else if (prov === "volcengine") {
+      await tryBatch(translateBatchViaVolc, 16);
     } else if (prov === "azure") {
       await tryBatch(translateBatchViaAzure, 20);
     }
@@ -929,9 +1145,9 @@ export async function translateTitles(
         ok: false,
       });
     }
-    const azureHint = isAzureConfigured()
+    const azureHint = isVolcConfigured() || isAzureConfigured()
       ? ""
-      : "（未配 Azure 保底：配 TRANSLATION_AZURE_KEY + TRANSLATION_AZURE_REGION 可走微软官方 F0 免费层，每月 200 万字符）";
+      : "（未配官方保底：配 TRANSLATION_VOLC_ACCESS_KEY_ID + TRANSLATION_VOLC_SECRET_ACCESS_KEY 可走火山机器翻译，每月前 200 万字符免费）";
     // 校验拦下的失败单独说明，别只写“免费翻译全部失败”误导排查。
     const validationHint = validationRejected
       ? "；其中部分译文未通过质量校验，未缓存"
@@ -1254,6 +1470,7 @@ export async function translateArticle(
     if (prov === "llm") await tryBatchArticle(translateBatchViaLlm, 50);
     else if (prov === "google") await tryGoogleArticle();
     else if (prov === "mymemory") await tryPerItemArticle(translateViaMyMemory);
+    else if (prov === "volcengine") await tryBatchArticle(translateBatchViaVolc, 16);
     else if (prov === "azure") await tryBatchArticle(translateBatchViaAzure, 20);
   }
   const chainLabel = attempted.join(" > ") || "none";
