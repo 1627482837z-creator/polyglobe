@@ -4,6 +4,7 @@ import { getSourceHealth } from "./directSources";
 import { fetchArticle, ArticleError } from "./article";
 import { truncateForReading } from "./readerTruncate";
 import { sameArticleUrl } from "./articleUrl";
+import { createReadingLeases, findSnapshotMember, pickReadUrl, NO_DIRECT_URL } from "./translateMembership";
 import type { ChannelPayload } from "./news";
 
 import { existsSync } from "node:fs";
@@ -175,6 +176,11 @@ function visibleTopics(channels:ChannelPayload[]) {
   });
 }
 const unavailable = () => json({error:"此报道已下线或尚未通过验证。"},404);
+// 404 区分真实原因（2026-12-19）：不在当前列表/标识无效/租约过期/无直连
+// 链接分别报错，不再一律“已下线”误导排查。code 供前端与日志识别。
+const unavailableReason = (code: string, message: string) => json({error:message, code},404);
+// 阅读租约：打开文章成功时登记条目，阅读期间快照切换/轮换仍可翻译。
+const readingLeases = createReadingLeases();
 let lastPriorityScan = 0;
 const server = Bun.serve({
   port: PORT,
@@ -257,29 +263,44 @@ const server = Bun.serve({
           return json({ error: "缺少 url" }, 400);
         if (!body.targetLang) return json({ error: "缺少 targetLang" }, 400);
         const id = (body as {publicationId?:string}).publicationId;
-        // 已验证走 publicationId；未验证（折中方案）只允许当前快照内条目：
-        // itemUrls 必须命中快照条目的 url/originalUrl/canonicalUrl，服务端
-        // 按快照链接取正文（命中打开时缓存）再翻译，不接受客户端段落、
-        // 不做开放代理。翻译链/质量校验/缓存沿用 translateArticle。
-        // 成员校验只在开始时查一次（2026-12-19 阅读钉住）：翻译期间快照
-        // 切换/条目轮换不再丢弃已翻好的结果——此前完成后再复查成员，
-        // 把正在读的 BBC 误报“已下线”。finalUrl 与客户端 url 按规范化
-        // 域名比较（www/裸域等同），不按字符串相等。
+        const storyId = (body as {storyId?:unknown}).storyId;
+        // 成员校验只在开始时查一次（2026-12-19 阅读钉住），认人三层
+        // （同日翻译校验修复）：已验证走 publicationId；否则 storyId 优先
+        // 匹配当前快照，其次 itemUrls 规范化比较（www/尾斜杠等同），
+        // 最后阅读租约（打开时登记、30 分钟）兜底条目轮换出快照。
+        // 服务端按快照/租约链接取正文，不接受客户端段落、不做开放代理；
+        // 翻译链/质量校验/缓存沿用 translateArticle。失败按 code 区分
+        // 原因，不再一律误报“已下线”。
         let article: {finalUrl:string; paragraphs:string[]} | null = null;
-        if (id) {
-          if (!member(id)) return unavailable();
+        if (id && member(id)) {
           article = readPublished(id, effectiveNow());
-          if (!article || !sameArticleUrl(article.finalUrl, body.url)) return unavailable();
+          if (article && !sameArticleUrl(article.finalUrl, body.url))
+            return unavailableReason("url-mismatch","报道链接与已验证正文不一致，无法翻译。");
+          if (!article)
+            return unavailableReason("publication-body-unavailable","已验证正文暂不可用，无法翻译；可打开原文阅读。");
         } else {
           const itemUrls = ((body as {itemUrls?:unknown}).itemUrls ?? []) as unknown;
-          const urls = Array.isArray(itemUrls) ? itemUrls.filter((u):u is string=>typeof u==="string") : [];
-          const item = snapshot().channels.flatMap(c=>c.items).find(i=>
-            urls.includes(i.url) || (!!i.originalUrl && urls.includes(i.originalUrl)) ||
-            (!!i.canonicalUrl && urls.includes(i.canonicalUrl)));
-          if (!item) return unavailable();
-          const readUrl = [item.canonicalUrl,item.originalUrl,item.url]
-            .find(u=>u && !u.includes("news.google.com"));
-          if (!readUrl) return unavailable();
+          const urls = Array.isArray(itemUrls)
+            ? itemUrls.filter((u):u is string=>typeof u==="string")
+            : [];
+          // body.url 是打开时服务端返回的 finalUrl，一并作认人候选；
+          // 命中仍须是快照/租约条目，取正文只用服务端链接。
+          let found = findSnapshotMember(
+            snapshot().channels.flatMap(c=>c.items),
+            {storyId, itemUrls:[...urls, body.url]},
+          );
+          if (!found.ok) {
+            const lease = readingLeases.recall(storyId);
+            if (lease) found = lease;
+          }
+          if (!found.ok) {
+            return id
+              ? unavailableReason("publication-not-in-snapshot","此报道已不在当前新闻列表中，无法翻译；可打开原文阅读。")
+              : unavailableReason(found.code, found.message);
+          }
+          const item = found.item;
+          const readUrl = pickReadUrl(item);
+          if (!readUrl) return unavailableReason(NO_DIRECT_URL.code, NO_DIRECT_URL.message);
           try {
             article = await fetchArticle(readUrl,{title:item.title,source:item.source},{origin:"user"});
           } catch (err) {
@@ -287,7 +308,8 @@ const server = Bun.serve({
               return json({error:err.message,code:err.code,category:err.category},err.status);
             throw err;
           }
-          // 正文由服务端按快照链接取回，finalUrl 以服务端为准，不信客户端
+          readingLeases.remember(item);
+          // 正文由服务端按快照/租约链接取回，finalUrl 以服务端为准
         }
         try {
           // 翻译只翻阅读显示部分：直播/超长截断与 /api/article 同口径
@@ -318,8 +340,10 @@ const server = Bun.serve({
       if (pathname === "/api/article" && req.method === "GET") {
         const id = url.searchParams.get("id");
         if (id) {
-          if (!member(id)) return unavailable();
+          const live = member(id);
+          if (!live) return unavailable();
           const article = readPublished(id, effectiveNow());
+          if (article) readingLeases.remember(live);
           // 阅读层限长：验证判定已看完整原文，下发时直播/超长截断并标注
           return article ? json({...article,
             ...truncateForReading(article.finalUrl, article.paragraphs),
@@ -331,9 +355,10 @@ const server = Bun.serve({
         // 的链接（url/originalUrl/canonicalUrl 任一命中），不做开放代理。
         const rawUrl = url.searchParams.get("url");
         if (!rawUrl) return unavailable();
-        const item = snapshot().channels.flatMap(c=>c.items).find(i=>
-          i.url===rawUrl || i.originalUrl===rawUrl || i.canonicalUrl===rawUrl);
-        if (!item) return unavailable();
+        const found = findSnapshotMember(
+          snapshot().channels.flatMap(c=>c.items), {itemUrls:[rawUrl]});
+        if (!found.ok) return unavailableReason(found.code, found.message);
+        const item = found.item;
         try {
           const article = await fetchArticle(rawUrl,
             {title:item.title, source:item.source},
@@ -343,6 +368,8 @@ const server = Bun.serve({
           recordUserVerification(
             [item.url, item.originalUrl ?? "", item.canonicalUrl ?? "", article.finalUrl],
             item.title, item.source, article);
+          // 登记阅读租约：晋升触发快照切换后，翻译仍凭 storyId 认人。
+          readingLeases.remember(item);
           // 截断在验证判定之后、只作用于本次阅读响应
           return json({...article,
             ...truncateForReading(article.finalUrl, article.paragraphs),

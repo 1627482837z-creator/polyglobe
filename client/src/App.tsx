@@ -719,6 +719,7 @@ export default function App() {
         channelLangOf(r.item, r.channelId),
         r.item.publicationId,
         [r.item.url, r.item.originalUrl, r.item.canonicalUrl].filter(Boolean) as string[],
+        r.item.storyId,
       );
       if (request !== readerRequest.current) return;
       if (!res.ok) {
