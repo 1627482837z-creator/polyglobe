@@ -401,9 +401,9 @@ export default function App() {
   const globeQuery = useQuery({
     queryKey: ["globe"],
     queryFn: fetchGlobeCached,
-    refetchInterval: query => query.state.data?.refreshing ? 5_000 : false,
+    refetchInterval: query => !reader && query.state.data?.refreshing ? 5_000 : false,
   });
-  const data = usePublished(globeQuery.data);
+  const data = usePublished(globeQuery.data, reader !== null);
   useExposures(data?.version);
   const shells = useMemo(()=>globeQuery.data?.channels.map(c=>({...c,items:[],hasNew:false,newUrls:[],newCount:0})) ?? [],[globeQuery.data]);
   const channels: Channel[] = data?.channels ?? shells;
@@ -539,6 +539,30 @@ export default function App() {
 
   // ---------- 站内阅读 ----------
   const articleRequest = useRef(0);
+  // 打开文章的徽章回写失效合并延后（2026-12-19 阅读钉住）：阅读中不
+  // invalidate globe 触发快照切换；多次打开只记一次，关阅读后补拉，
+  // 或 30 秒合并兜底（列表停旧快照、阅读层已钉住，不打断阅读）。
+  const pendingGlobeInvalidate = useRef(false);
+  const pendingGlobeTimer = useRef<number | undefined>(undefined);
+  const scheduleGlobeInvalidate = useCallback(() => {
+    if (!readerOpenRef.current) {
+      void queryClient.invalidateQueries({ queryKey: ["globe"] });
+      return;
+    }
+    pendingGlobeInvalidate.current = true;
+    window.clearTimeout(pendingGlobeTimer.current);
+    pendingGlobeTimer.current = window.setTimeout(() => {
+      if (!pendingGlobeInvalidate.current) return;
+      pendingGlobeInvalidate.current = false;
+      void queryClient.invalidateQueries({ queryKey: ["globe"] });
+    }, 30_000);
+  }, [queryClient]);
+  useEffect(() => {
+    if (reader || !pendingGlobeInvalidate.current) return;
+    pendingGlobeInvalidate.current = false;
+    window.clearTimeout(pendingGlobeTimer.current);
+    void queryClient.invalidateQueries({ queryKey: ["globe"] });
+  }, [reader, queryClient]);
   const openArticle = useCallback(
     (item: NewsItem, opts?: { force?: boolean; channelId?: string; track?: boolean }) => {
       // 浏览上报粒度：点单篇标题/阅读时记一次（fire-and-forget，
@@ -568,8 +592,8 @@ export default function App() {
       fetchArticle(item, opts)
         .then((article) => {
           if (request === articleRequest.current) setReader({ item, channelId, status: "ready", article });
-          // 成功判定已回写，刷新列表徽章/计数
-          void queryClient.invalidateQueries({ queryKey: ["globe"] });
+          // 成功判定已回写，刷新列表徽章/计数（阅读中合并延后）
+          scheduleGlobeInvalidate();
         })
         .catch((err: Error & { code?: string }) => {
           if (request === articleRequest.current) setReader({
@@ -579,11 +603,11 @@ export default function App() {
             error: err.message || "抓取原文失败",
             failureCode: err.code,
           });
-          // 失败判定已回写，刷新列表徽章/计数，不再显示过期成功状态
-          void queryClient.invalidateQueries({ queryKey: ["globe"] });
+          // 失败判定已回写，刷新列表徽章/计数（阅读中合并延后）
+          scheduleGlobeInvalidate();
         });
     },
-    [channels, queryClient, pushLayer],
+    [channels, queryClient, pushLayer, scheduleGlobeInvalidate],
   );
 
   const closeReader = useCallback(() => {
@@ -809,21 +833,14 @@ export default function App() {
   const liveItem = current && channels.find(c=>c.id===current.channelId)?.items.find(i=>
     current.item.publicationId ? i.publicationId===current.item.publicationId :
       !!current.item.storyId && i.storyId===current.item.storyId);
-  const renderReader = liveItem && current ? {...current,item:liveItem} : null;
+  // 阅读钉住（2026-12-19）：新快照里找不到该条目（轮换/去重/租约过滤）
+  // 时回退打开时的条目继续渲染，不再自动关弹窗——此前自动关看起来像
+  // 阅读中突然刷新。liveItem 在时仍用最新徽章/状态。
+  const renderReader = current ? {...current,item:liveItem ?? current.item} : null;
   useEffect(()=>{
     if (reader?.status==="preview" && liveItem?.publicationId)
       openArticle(liveItem,{channelId:reader.channelId,track:false});
   },[liveItem,reader,openArticle]);
-  useLayoutEffect(()=>{
-    if (data && reader && !renderReader) {
-      articleRequest.current++;
-      readerRequest.current++;
-      lastReaderRef.current=null;
-      readerOpenRef.current=false;
-      setReader(null);
-      popLayerFromUi("reader");
-    }
-  },[data,reader,renderReader,popLayerFromUi]);
   // 阶段3.1 筛选：纯前端展示过滤，偏好持久化；不改变翻译队列
   // （翻译仍按频道全量可见标题）、未读与浏览上报。
   const newsFilter = useMemo(()=>({...prefs.filter,states:[],linkKind:"all" as const}),[prefs.filter]);

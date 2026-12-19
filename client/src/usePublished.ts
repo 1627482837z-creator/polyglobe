@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { GlobeData } from "./api";
 
@@ -6,9 +6,21 @@ type Snapshot = Extract<GlobeData,{unchanged:false}> & {receivedAt?:number};
 const page = crypto.randomUUID();
 
 // Full text needs a live lease. Public links have their own bounded lifetime.
-export function usePublished(data:Snapshot|undefined) {
+export function usePublished(data:Snapshot|undefined, hold=false) {
   const client = useQueryClient();
   const [live,setLive] = useState<string|null>(null);
+  // 阅读钉住（2026-12-19）：阅读弹窗打开期间 SSE 新版本只记 pending，
+  // 不切 live、不拉新快照，避免快照切换把正在读的条目冲掉；关阅读后
+  // 一次性应用。列表在此期间停留在打开时的快照（租约过期仍按时过滤）。
+  const holdRef = useRef(hold); holdRef.current = hold;
+  const pendingVersion = useRef<string|null>(null);
+  useEffect(()=>{
+    if (hold || !pendingVersion.current) return;
+    const version = pendingVersion.current; pendingVersion.current = null;
+    if (version !== "__stale__") setLive(version);
+    const cache = client.getQueryData<Snapshot>(["globe"]);
+    if (cache && cache.version !== version) void client.invalidateQueries({queryKey:["globe"]});
+  },[hold,client]);
   const [clock,setClock] = useState(Date.now);
   useLayoutEffect(()=>{
     let timer:number;
@@ -30,6 +42,7 @@ export function usePublished(data:Snapshot|undefined) {
         if (current !== events || !navigator.onLine || document.hidden) return;
         window.clearTimeout(timer);
         timer = window.setTimeout(resume,35000);
+        if (holdRef.current) { pendingVersion.current = e.data; return; }
         setLive(e.data);
         const cache = client.getQueryData<Snapshot>(["globe"]);
         if (cache && cache.version !== e.data) void client.invalidateQueries({queryKey:["globe"]});
@@ -71,10 +84,13 @@ export function usePublished(data:Snapshot|undefined) {
     if (!data || !Number.isFinite(remaining)) return;
     const timer = window.setTimeout(()=>{
       setClock(Date.now());
+      // 阅读中租约到期只过滤过期条目，不拉新快照打断阅读；关阅读后
+      // pending 应用或下一次版本变化会补拉。
+      if (holdRef.current) { pendingVersion.current ??= live ?? "__stale__"; return; }
       void client.invalidateQueries({queryKey:["globe"]});
     },Math.max(0,remaining));
     return ()=>window.clearTimeout(timer);
-  },[client,data,remaining]);
+  },[client,data,remaining,live]);
   // 刷新瞬时 0 条修复（2026-12-18）：刷新逐频道落库时 SSE 版本先于
   // 快照到达，safe 因版本不匹配短暂为 undefined；此前前端退回空壳
   // 频道、全显 0 条。改为保留上一份安全快照（按其自身租约过滤过期

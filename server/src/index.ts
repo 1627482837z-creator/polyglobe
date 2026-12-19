@@ -3,6 +3,7 @@ import { SUPPORTED_LANGS, UnsupportedLanguageError, translateArticle, translateT
 import { getSourceHealth } from "./directSources";
 import { fetchArticle, ArticleError } from "./article";
 import { truncateForReading } from "./readerTruncate";
+import { sameArticleUrl } from "./articleUrl";
 import type { ChannelPayload } from "./news";
 
 import { existsSync } from "node:fs";
@@ -260,13 +261,15 @@ const server = Bun.serve({
         // itemUrls 必须命中快照条目的 url/originalUrl/canonicalUrl，服务端
         // 按快照链接取正文（命中打开时缓存）再翻译，不接受客户端段落、
         // 不做开放代理。翻译链/质量校验/缓存沿用 translateArticle。
+        // 成员校验只在开始时查一次（2026-12-19 阅读钉住）：翻译期间快照
+        // 切换/条目轮换不再丢弃已翻好的结果——此前完成后再复查成员，
+        // 把正在读的 BBC 误报“已下线”。finalUrl 与客户端 url 按规范化
+        // 域名比较（www/裸域等同），不按字符串相等。
         let article: {finalUrl:string; paragraphs:string[]} | null = null;
-        let stillMember: () => boolean;
         if (id) {
           if (!member(id)) return unavailable();
           article = readPublished(id, effectiveNow());
-          if (!article || article.finalUrl!==body.url) return unavailable();
-          stillMember = () => !!member(id);
+          if (!article || !sameArticleUrl(article.finalUrl, body.url)) return unavailable();
         } else {
           const itemUrls = ((body as {itemUrls?:unknown}).itemUrls ?? []) as unknown;
           const urls = Array.isArray(itemUrls) ? itemUrls.filter((u):u is string=>typeof u==="string") : [];
@@ -285,14 +288,12 @@ const server = Bun.serve({
             throw err;
           }
           // 正文由服务端按快照链接取回，finalUrl 以服务端为准，不信客户端
-          stillMember = () => snapshot().channels.flatMap(c=>c.items)
-            .some(i=>i.url===item.url);
         }
         try {
           // 翻译只翻阅读显示部分：直播/超长截断与 /api/article 同口径
           const reading = truncateForReading(article.finalUrl, article.paragraphs);
           const result = await translateArticle(article.finalUrl,reading.paragraphs,body.targetLang,body.sourceLang ?? "en");
-          return stillMember() ? json(result) : unavailable();
+          return json(result);
         } catch (err) {
           if (err instanceof UnsupportedLanguageError) {
             return json({ error: err.message, supported: SUPPORTED_LANGS }, 400);
