@@ -44,9 +44,9 @@ export function loadMask(url: string, width: number, ready: (texture: THREE.Data
 // Both shells and the surface evaluate incidence in the same Earth-local coordinates.
 export const solarShading = `
   float daylightAt(float mu, float enabled) {
-    return mix(1.0, smoothstep(-0.17, 0.09, mu), enabled);
+    return mix(1.0, smoothstep(-.13, .105, mu), enabled);
   }
   float duskAt(float mu, float enabled) {
-    return enabled * (1.0 - smoothstep(0.0, 0.18, abs(mu + 0.035)));
+    return enabled * (1.0 - smoothstep(.0, .135, abs(mu + .022)));
   }
 `;

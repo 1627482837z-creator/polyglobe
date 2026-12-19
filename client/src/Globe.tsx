@@ -666,22 +666,22 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
             // Replace broad Phong bloom with the solar reflection over water.
             outgoingLight -= reflectedLight.directSpecular;
             float shadow = 0.;
-            if (sunAmt > .055) shadow = modelCloudShadow(n,uSunDir,sunAmt);
-            outgoingLight *= (1.-shadow) * mix(.60,1.,smoothstep(.0,.8,sunAmt));
+            if (uDaylight > .5 && sunAmt > .055) shadow = modelCloudShadow(n,uSunDir,sunAmt);
+            outgoingLight *= (1.-shadow) * mix(1.,mix(.54,1.,smoothstep(-.04,.8,sunAmt)),uDaylight);
             float water = smoothstep(.08,.45,specularStrength);
             // Fresnel-like directional highlight, limited by historical cloud shadow.
             float shelf = smoothstep(.018,.155,diffuseColor.b);
-            outgoingLight *= mix(vec3(1.025,1.018,1.),mix(vec3(.72,.88,1.02),vec3(.80,1.08,1.08),shelf),water);
+            outgoingLight *= mix(vec3(1.025,1.018,1.),mix(vec3(.72,.88,1.02),vec3(.80,.95,.84),shelf),water);
             outgoingLight += vec3(.99,.94,.84)*modeledOceanGlint(n,eye,uSunDir,water)*uDaylight*(1.-1.65*shadow);
           }
           // Linear light. Keep some terrain detail without washing out the night.
-          vec3 diffuseTint = mix(vec3(.19,.245,.36), vec3(1.,.995,.98), dayF);
+          vec3 diffuseTint = mix(vec3(.045,.072,.145), vec3(1.,.995,.98), dayF);
           outgoingLight *= diffuseTint * mix(vec3(1.), vec3(1.12,.93,.80), dusk);
           // Low sky radiance keeps unlit coasts distinct from the space background.
           outgoingLight += vec3(.0008,.0019,.0048) * (1. - dayF);
           float lights = texture2D(uNight, vGlobeUv).r;
-          float dark = uDaylight * (1. - smoothstep(-.21,.025,sunAmt));
-          outgoingLight += vec3(1.,.63,.31) * (.61 * lights * smoothstep(.025,.115,lights) * dark);
+          float dark = uDaylight * (1. - smoothstep(-.24,-.026,sunAmt));
+          outgoingLight += vec3(1.,.63,.31) * (.76 * lights * smoothstep(.025,.115,lights) * dark);
           vec3 haze = mix(vec3(.026,.125,.30),vec3(.19,.093,.069),.68*dusk);
           // The preview's external shell carries most of the limb color.
           float hazeStrength = uSpaceOptics > .5 ? .18 : ${thinAir ? "0.46" : "1.0"};
@@ -733,7 +733,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     // 云层：独立球面低透明缓慢漂移，只做氛围不挡标记（depthWrite 关）；
     // 窄屏使用半分辨率云图。仅在贴图就绪时显示，交互和档位不切换云层。
     const cloud = new THREE.Mesh(
-      new THREE.SphereGeometry(RADIUS * 1.005, 72, 48),
+      new THREE.SphereGeometry(RADIUS * CLOUD_SHELL_RATIO, 72, 48),
       new THREE.MeshLambertMaterial({
         map: cloudShadowTexture.value, transparent: true, opacity: .64, depthWrite: false,
       }),
@@ -753,10 +753,10 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           diffuseColor.a *= smoothstep(.055,.94,coverage) * mix(.18,1.,day);
           diffuseColor.rgb *= mix(vec3(.055,.079,.13),vec3(.92,.96,1.),day);
           diffuseColor.rgb *= mix(vec3(1.),vec3(1.,.73,.51),duskAt(mu,enabled));
-          if (spaceOptics > .5) {
+          {
             // Keep thin lows translucent, with denser, sunlit cloud cores.
-            diffuseColor.a = opacity*smoothstep(.105,.79,coverage)*mix(.085,1.19,day);
-            diffuseColor.rgb *= mix(.84,1.08,smoothstep(.20,.88,coverage));
+            diffuseColor.a = opacity*smoothstep(.075,.86,coverage)*mix(.045,1.12,day);
+            diffuseColor.rgb *= mix(.76,1.06,smoothstep(.16,.88,coverage));
           }
         `);
     };
@@ -1445,7 +1445,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       // THREE.Timer 必须每帧调 update() 才会推进内部时间；
       // 之前只调 getDelta() 导致 dt 恒为 0，自动旋转与聚焦动画全都不动。
       timer.update(time);
-      const dt = Math.min(timer.getDelta(), 0.05);
+      const dt = THREE.MathUtils.clamp(timer.getDelta(), 0, .05);
       const p = propsRef.current;
       const now = performance.now();
       // 2.0 第五阶段：记录每帧间隔（未钳制，毫秒），供最近 60 帧档位判定用。
@@ -1655,7 +1655,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
 
         const inSpace = spaceViewRef.current;
         spaceOptics.value = +inSpace;
-        cloud.scale.setScalar(inSpace ? CLOUD_SHELL_RATIO / 1.005 : 1);
+
         dimStars.material.opacity = inSpace ? .35 : .75;
         if(st.brightStarMat) st.brightStarMat.opacity = inSpace ? .26 : .55;
         if (cloud.visible && !st.reducedMotion) {

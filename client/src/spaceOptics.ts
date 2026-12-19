@@ -37,7 +37,7 @@ export const spaceSurface = /* glsl */ `
     float t = dh / (sqrt(mu*mu+dh)+mu);
     vec2 uv = earthMaskUv(n+t*sun)+vec2(uCloudOffset,0.);
     float cover = texture2D(uCloudMask, uv).r;
-    return .29*smoothstep(.18,.81,cover)*smoothstep(.055,.24,mu);
+    return .35*smoothstep(.18,.81,cover)*smoothstep(.055,.24,mu);
   }
 
   float modeledOceanGlint(vec3 n, vec3 eye, vec3 sun, float water) {
@@ -48,10 +48,10 @@ export const spaceSurface = /* glsl */ `
     float alignment = max(dot(n,halfVector),0.);
     float fresnel = .028 + .972*pow(1.-clamp(dot(eye,halfVector),0.,1.),5.);
     // Slope variance of a gently rippled sea. Clamp grazing reflectance to avoid clipping.
-    const float roughness = .085;
+    const float roughness = .066;
     float core = exp((alignment-1.)*2./(roughness*roughness));
     float skirt = pow(alignment,81.);
     return water * smoothstep(.02,.24,incoming) * smoothstep(.06,.30,observer) *
-           (.36*core+.085*skirt)*clamp(fresnel/.028,1.,1.6);
+           (.155*core+.028*skirt)*clamp(fresnel/.028,1.,1.6);
   }
 `;
