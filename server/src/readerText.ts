@@ -67,6 +67,87 @@ function unpackMasryLead(paragraphs: string[]): string[] {
   return result;
 }
 
+// ---- 通用尾部样板清洗（2026-12-19 mainichi.jp 实测） ----
+// 正文尾部常混入订阅推广、搜索引擎优先显示提示、相关文章列表、
+// 作者/连载栏。规则按文案形态（价格+无限阅读、搜索平台+优先/关注、
+// 多个日期时刻连排的标题列表、作者栏标记）判定，不针对单站域名；
+// 强标记只在已有正文且其后以样板/短行居多时截断尾部，文中间歇性
+// 插入的推广只删该段、其后正文保留。质量门不放宽。
+const PROMO_PRICE_RE =
+  /(?:\d[\d,.]*\s*(?:円|ドル|元|원|€|\$|£|¥|USD|EUR|GBP)|月額|年額|1日約|per\s+(?:month|day)|\/\s*(?:month|mo)\b|monthly)/i;
+const PROMO_OFFER_RE =
+  /(読み放題|無制限|unlimited|購読|申し込|subscribe|subscription|sign\s*up|구독|订阅|訂閱|abonn|suscr|assinatura|abbonament|اشترك|اشتراك)/i;
+const PROMO_CTA_RE =
+  /(無料|キャンペーン|申し込|今すぐ|こちら|free trial|sign\s*up|subscribe now|지금|立即|点击|click here)/i;
+
+export function isSubscriptionPromo(t: string): boolean {
+  if (!PROMO_PRICE_RE.test(t) || !PROMO_OFFER_RE.test(t)) return false;
+  // 短推广行（价格+読み放題类）或带明确行动号召；长篇报道讨论
+  // 某服务订阅价格不误删。
+  return t.length <= 60 || PROMO_CTA_RE.test(t);
+}
+
+export function isSearchFollowPrompt(t: string): boolean {
+  return t.length <= 180 &&
+    /(google|yahoo|apple news|bing)/i.test(t) &&
+    /(優先(?:的)?に表示|表示できます|フォロー(?:する|して|ボタン)|preferred source|follow (?:us|on)|add [\w ]{1,40} to google(?!\s+(?:tv|play|maps|drive|photos|home|assistant|cloud|workspace)\b)|ニュースで.{0,20}フォロー)/i.test(t);
+}
+
+export function isRelatedListDump(t: string): boolean {
+  const stamps = t.match(/\d{1,2}\/\d{1,2}\s+\d{1,2}:\d{2}/g) ?? [];
+  if (stamps.length >= 3) return true;
+  const bullets = t.match(/[・•·]/g) ?? [];
+  const moreMarkers = t.match(/(詳しく読む|すべて見る|read more|자세히 보기|查看全部|深入挖掘)/gi) ?? [];
+  return bullets.length >= 3 && (stamps.length >= 2 || moreMarkers.length >= 2);
+}
+
+export function isAuthorTail(t: string): boolean {
+  if (t.length > 160) return false;
+  if (/^(?:この記事の)?(?:筆者|著者|執筆者|文|写真|撮影|取材)[・：:]/.test(t)) return true;
+  if (/(?:筆者|著者|執筆者)[・：:]/.test(t) &&
+      /(連載|すべて見る|一覧|プロフィール|あわせて読みたい)/.test(t)) return true;
+  return /^(?:by|written by)\s+[A-Z][\w .'-]{2,40}$/i.test(t);
+}
+
+const TAIL_HEADING_RE =
+  /^(関連記事|関連ニュース|あわせて読みたい|おすすめ記事|こちらもおすすめ|関連する記事|related (?:stories|articles|news)|recommended(?: for you)?|관련 기사|관련 뉴스|相关阅读|相关新闻|推荐阅读|延伸阅读)\s*[:：]?$/i;
+
+function isTailJunk(t: string): boolean {
+  return isSubscriptionPromo(t) || isSearchFollowPrompt(t) ||
+    isRelatedListDump(t) || isAuthorTail(t) || TAIL_HEADING_RE.test(t);
+}
+
+function isSubstantial(t: string): boolean {
+  return t.length >= 120 && /[。．.!?！？…]/.test(t) && !isTailJunk(t);
+}
+
+/** 删尾部样板簇；中间插入的单段推广只删该段。 */
+export function stripTailBoilerplate(input: string[]): string[] {
+  let paras = [...input];
+  // 强标记起的尾部以样板/短行居多（或再无实质正文）→ 整簇截断，
+  // 连带其间的相关标题行一并去掉。
+  for (let i = 2; i < paras.length; i++) {
+    const t = paras[i];
+    if (!isSubscriptionPromo(t) && !isSearchFollowPrompt(t) &&
+        !isRelatedListDump(t) && !TAIL_HEADING_RE.test(t)) continue;
+    const tail = paras.slice(i);
+    const junkish = tail.filter((x) => isTailJunk(x) || x.length < 90).length;
+    if (junkish / tail.length >= 0.6 || !tail.some(isSubstantial)) {
+      // 相关列表前常有一行无句末标点的推荐标题，连它一起截。
+      let start = i;
+      if (isRelatedListDump(t) && i > 2 && paras[i - 1].length <= 70 &&
+          !/[。．.!?！？…]$/.test(paras[i - 1])) start = i - 1;
+      paras = paras.slice(0, start);
+      break;
+    }
+  }
+  // 其余位置的单段样板（文中间歇推广、作者栏、相关列表）逐段删。
+  paras = paras.filter((t) => !isTailJunk(t));
+  // 尾部残留的样板行再清一遍（截断后新尾部）。
+  while (paras.length > 2 && isTailJunk(paras[paras.length - 1])) paras.pop();
+  return paras;
+}
+
 export function cleanReaderParagraphs(input: string[], url: string): string[] {
   const masry = isMasryArticle(url);
   const paragraphs = input.map(raw => {
@@ -85,7 +166,7 @@ export function cleanReaderParagraphs(input: string[], url: string): string[] {
   }).filter(p => p.trim().length > 0);
   if (!masry || !paragraphs.length) {
     if (paragraphs.length) paragraphs[0] = cleanYahooLead(paragraphs[0], url);
-    return paragraphs;
+    return stripTailBoilerplate(paragraphs);
   }
   // Some cached leads end partway through the next paragraph. Only remove
   // a verbatim duplicate after a sentence boundary; keep the complete paragraph.
@@ -98,5 +179,5 @@ export function cleanReaderParagraphs(input: string[], url: string): string[] {
       paragraphs[0] = lead.slice(0, start).trimEnd();
     }
   }
-  return unpackMasryLead(paragraphs);
+  return stripTailBoilerplate(unpackMasryLead(paragraphs));
 }

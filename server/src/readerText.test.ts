@@ -102,3 +102,32 @@ test("published cache stores decoded paragraphs, translation binds to publicatio
     expect(a.paragraphs).toEqual(["القاهرة 19."]);
   } finally { globalThis.fetch = original; }
 });
+
+test("尾部样板簇截断：订阅推广/Google提示/相关列表/作者栏（mainichi形态）", () => {
+  const body = [
+    "国際司法裁判所は19日、ミャンマーによるロヒンギャへの迫害をジェノサイドと認定する判決を下した。",
+    "迫害を法的にジェノサイドと認定するには意図の証明が不可欠で、証拠の評価が最大の争点となった。",
+    "2017年の軍事作戦では推計1万人が死亡し、70万人以上が隣国バングラデシュへ逃れたとされる。",
+  ];
+  const tail = [
+    "1日約35円！ 月額1,078円（税込）読み放題",
+    "Google検索で毎日新聞の記事を優先的に表示できます。",
+    "なぜ国連事務総長は選出されないのか 常任理事国それぞれの思惑",
+    "子どもへの暴力…高い壁を越えた「ジェノサイド」認定 11/19 23:17・730名の5歳以下が1カ月で死亡…国際法廷「破壊集団」認定 11/20 07:27・なぜミャンマーは「ロヒンギャ」と呼ばないのか 11/21 18:29・国際司法裁が命じても帰還できないロヒンギャ 11/21 05:00",
+    "あわせて読みたい 連載・現在世界は動揺の中 すべて見る この記事の筆者・小泉大",
+  ];
+  expect(cleanReaderParagraphs([...body, ...tail], "https://mainichi.jp/articles/x")).toEqual(body);
+  expect(cleanTextParagraphs([...body, ...tail])).toEqual(body);
+});
+
+test("文中插入订阅推广只删该段，其后正文保留；正文讨论订阅价格不误删", () => {
+  const b1 = "政府は新しい経済対策を発表し、物価高への対応を最優先課題に据える方針を示した。";
+  const b2 = "野党は財源の裏付けが不十分だと批判し、国会での徹底審議を求める構えを見せている。";
+  const b3 = "専門家は効果が表れるまで時間がかかると指摘し、追加策の必要性にも言及している。";
+  const promo = "1日約35円！ 月額1,078円（税込）読み放題";
+  expect(cleanReaderParagraphs([b1, promo, b2, b3], "https://example.org/")).toEqual([b1, b2, b3]);
+  const discuss = "動画配信大手は月額1,078円の新プランを発表し、読み放題の電子書籍サービスとの連携で加入者増を狙うと説明した。業界では価格競争の激化が予想され、他社も追随する可能性があるとみられている。";
+  expect(cleanReaderParagraphs([b1, discuss, b2], "https://example.org/")).toEqual([b1, discuss, b2]);
+  const googleBody = "Google検索の表示順位を巡り、規制当局は優先表示の仕組みが競争を歪めていないか調査を始めた。";
+  expect(cleanReaderParagraphs([b1, googleBody, b2], "https://example.org/")).toEqual([b1, googleBody, b2]);
+});

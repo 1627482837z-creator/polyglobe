@@ -24,7 +24,7 @@ import { db } from "./db";
 import { decodeEntities } from "./decodeEntities";
 import { htmlToTextParagraphs, normalizeHtmlText } from "./htmlNormalize";
 import { normalizeUrl } from "./rss";
-import { cleanReaderParagraphs } from "./readerText";
+import { cleanReaderParagraphs, stripTailBoilerplate } from "./readerText";
 import {
   resolveArticleUrl,
   extractPageTitle,
@@ -53,7 +53,7 @@ import {
 
 /** 解析器版本：提取规则变更时递增，正文内存缓存与译文缓存键含版本，
  * 旧污染正文/译文缓存随版本升级自动失效重解析（硬性要求2）。 */
-export const ARTICLE_PARSER_VERSION = 2;
+export const ARTICLE_PARSER_VERSION = 3; // v3: 尾部样板簇清洗（订阅推广/Google提示/相关列表/作者栏）
 
 export type ArticleContentStatus =
   | "SUCCESS_FULL" | "SUCCESS_SUMMARY" | "TIMEOUT" | "PAYWALL"
@@ -315,7 +315,7 @@ const TRUNCATE_RE = /【编辑[:：]|发表评论|\bvar\s+_config\s*=/;
  * Readability 旧版不走 decodeEntities、不滤代码段，是杂质入口之一。
  */
 const RELATED_HEADING_RE =
-  /^(相关阅读|相关新闻|推荐阅读|热门推荐|猜你喜欢|延伸阅读|related (stories|articles|news)|recommended( for you)?|most popular|more from .+|read next)\s*[:：]?$/i;
+  /^(相关阅读|相关新闻|推荐阅读|热门推荐|猜你喜欢|延伸阅读|related (stories|articles|news)|recommended( for you)?|most popular|more from .+|read next|関連記事|関連ニュース|あわせて読みたい|おすすめ記事|관련 기사|관련 뉴스)\s*[:：]?$/i;
 
 export function cleanTextParagraphs(
   raw: string[],
@@ -351,7 +351,7 @@ export function cleanTextParagraphs(
     out.push(t.slice(0, 2000));
     if (out.length >= 60) break;
   }
-  return out;
+  return stripTailBoilerplate(out);
 }
 
 function cleanParagraphs(raw: string[]): string[] {
@@ -387,7 +387,7 @@ export function assessPollution(paragraphs: string[]): number {
 
 // ---- DOM 预清理 + 容器评分（阶段1污染专项） ----
 const JUNK_CLASS_RE =
-  /(^|[-_ ])(advertisement|advert|ads|ad-container|sponsored|recommend(ed|ation)?s?|related(-news|-stories|-articles)?|trending|popular-posts|sidebar|side-bar|comments?|social-share|share-bar|newsletter|paywall|subscribe|subscription|promo|outbrain|taboola|breadcrumb|pagination|tag-list|topic-list)([-_ ]|$)/i;
+  /(^|[-_ ])(advertisement|advert|ads|ad-container|sponsored|recommend(ed|ation)?s?|related(-news|-stories|-articles)?|trending|popular-posts|sidebar|side-bar|comments?|social-share|share-bar|newsletter|paywall|subscribe|subscription|promo|byline|author-card|author-profile|writer-profile|follow-box|preferred-source|google-preferred|outbrain|taboola|breadcrumb|pagination|tag-list|topic-list)([-_ ]|$)/i;
 const TRUSTED_CLASS_RE = /(article[-_ ]?(body|content|text)|story[-_ ]?body|post[-_ ]?content|entry[-_ ]?content)/i;
 
 function precleanDocument(document: any): void {
