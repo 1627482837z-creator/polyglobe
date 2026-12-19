@@ -480,3 +480,17 @@ describe("近空保护（2026-12-18 列表无数据事故）", () => {
     expect(shouldKeepOldSnapshot(5, 0)).toBe(true);
   });
 });
+
+test("AU refresh and fallback share the conservative channel scope correction",async()=>{
+  const ch=CHANNELS.find(c=>c.id==="au")!;
+  const bad:NewsItem={rank:1,title:"Tommy Tuberville votes to sustain Donald Trump’s veto of Epstein files bill",source:"Alabama Reflector",
+    url:"https://news.google.com/rss/articles/sample",publishedAt:"2026-12-10T12:00:00.000Z",canonicalUrl:"https://alabamareflector.com/us-senate",claimedPublisherUrl:"https://alabamareflector.com"};
+  const good={...bad,title:"Australia expands Alabama university exchange",url:"https://news.google.com/rss/articles/good",canonicalUrl:"https://alabamareflector.com/exchange"};
+  const other={...bad,title:"Live from Sydney: elections and regional cooperation",source:"BBC",url:"https://news.google.com/rss/articles/other",canonicalUrl:"https://www.bbc.com/news/example"};
+  let invoked=0;
+  const pool=await fetchChannelPool(ch,Date.now()+5000,{fetchPrimary:async()=>[bad,good,other],fetchDirect:async()=>{invoked++;return [];}});
+  expect(pool.items.map(i=>i.title)).toEqual([good.title,other.title]);
+  const now=Date.now();
+  expect(retainRecentLinks([], [bad,good],now,now+1000,10,"au").map(i=>i.title)).toEqual([good.title]);
+  expect(invoked).toBe(1);
+});

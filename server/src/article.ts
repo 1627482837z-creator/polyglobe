@@ -24,7 +24,7 @@ import { db } from "./db";
 import { decodeEntities } from "./decodeEntities";
 import { htmlToTextParagraphs, normalizeHtmlText } from "./htmlNormalize";
 import { normalizeUrl } from "./rss";
-import { cleanReaderParagraphs, stripTailBoilerplate } from "./readerText";
+import { cleanReaderParagraphs, stripPublisherTextTail, stripTailBoilerplate } from "./readerText";
 import {
   resolveArticleUrl,
   extractPageTitle,
@@ -390,6 +390,50 @@ const JUNK_CLASS_RE =
   /(^|[-_ ])(advertisement|advert|ads|ad-container|sponsored|recommend(ed|ation)?s?|related(-news|-stories|-articles)?|trending|popular-posts|sidebar|side-bar|comments?|social-share|share-bar|newsletter|paywall|subscribe|subscription|promo|byline|author-card|author-profile|writer-profile|follow-box|preferred-source|google-preferred|outbrain|taboola|breadcrumb|pagination|tag-list|topic-list)([-_ ]|$)/i;
 const TRUSTED_CLASS_RE = /(article[-_ ]?(body|content|text)|story[-_ ]?body|post[-_ ]?content|entry[-_ ]?content)/i;
 
+function suppressBbcRelatedCards(document: ReturnType<typeof parseHTML>["document"], url: string): Set<string> | null {
+  let base: URL;
+  try { base = new URL(url); } catch { return null; }
+  const bbc = /^(?:www\.)?bbc\.(?:com|co\.uk)$/i;
+  if (!bbc.test(base.hostname)) return null;
+  const labels = new Set<string>();
+  // Links often wrap the heading, so counting anchors *inside* each text
+  // block misses the recommendation. Only use real link-card markup here.
+  for (const card of document.querySelectorAll(
+    'article [data-component="links-block"],article [data-component="related-content"],article [data-testid="related-content"]',
+  )) {
+    const titles: string[] = [];
+    for (const link of card.querySelectorAll("a[href]")) {
+      try {
+        const href = new URL(link.getAttribute("href")!, base);
+        if (!bbc.test(href.hostname) || href.pathname === base.pathname ||
+            !/\/(?:news\/articles|news\/[\w-]+-\d+|[\w-]+\/articles)\//.test(href.pathname + "/")) continue;
+      } catch { continue; }
+      const title = (link.querySelector("h2,h3,h4") ?? link).textContent?.replace(/\s+/g, " ").trim();
+      if (title && title.length >= 14) titles.push(normalizeBbcLinkLabel(title));
+    }
+    const standaloneProse = [...card.querySelectorAll("p")].some(p => {
+      const text = normalizeBbcLinkLabel(p.textContent ?? "");
+      return text && !p.closest("a[href]") && !titles.includes(text);
+    });
+    if (titles.length && !standaloneProse && !card.querySelector('[data-component="text-block"],blockquote')) {
+      for (const title of titles) labels.add(title);
+      card.remove();
+    }
+  }
+  return labels;
+}
+
+function normalizeBbcLinkLabel(text: string): string {
+  return decodeEntities(text).replace(/\s+/g, " ").trim();
+}
+
+function cleanPublisherCandidate(paras: string[], url: string, bbcLabels?: Set<string> | null): string[] {
+  const retained = bbcLabels?.size
+    ? paras.filter((p) => !bbcLabels.has(normalizeBbcLinkLabel(p)))
+    : paras;
+  return stripPublisherTextTail(retained, url);
+}
+
 function precleanDocument(document: any): void {
   for (const el of [...document.querySelectorAll(
     "script,style,noscript,template,iframe,svg,form,button,nav,header,footer,aside,select,textarea,input",
@@ -432,6 +476,7 @@ export function extractDomContainer(
   } catch {
     return { paragraphs: [], strategy: "dom-none", pollutionRate: 1 };
   }
+  const bbcLabels = suppressBbcRelatedCards(document, finalUrl);
   const region = publisherBody(document, publisherHost(finalUrl) ?? "");
   if (region && "main" in region) {
     const blocks: string[] = [];
@@ -457,7 +502,7 @@ export function extractDomContainer(
       blocks.push(heading + (el.textContent ?? ""));
       heading = "";
     }
-    const paragraphs = cleanTextParagraphs(blocks, title, { preserveShort: true });
+    const paragraphs = cleanPublisherCandidate(cleanTextParagraphs(blocks, title, { preserveShort: true }), finalUrl, bbcLabels);
     return { paragraphs, strategy: region.strategy, pollutionRate: assessPollution(paragraphs) };
   }
   precleanDocument(document);
@@ -502,7 +547,7 @@ export function extractDomContainer(
       const rawParas = blocks.length
         ? blocks
         : String(el.textContent ?? "").split(/\n+/).map((x: string) => x.trim()).filter(Boolean);
-      const paragraphs = cleanTextParagraphs(rawParas, title, { preserveShort: true });
+      const paragraphs = cleanPublisherCandidate(cleanTextParagraphs(rawParas, title, { preserveShort: true }), finalUrl, bbcLabels);
       const chars = paragraphs.join("").length;
       if (chars < 60) continue;
       const linkDensity = totalChars ? linkChars / totalChars : 0;
@@ -704,8 +749,10 @@ function extractContent(
   let rParas: string[] = [];
   let rTitle = "";
   let rImages: { src: string; alt: string }[] = [];
+  let bbcLabels: Set<string> | null = null;
   try {
     const { document } = parseHTML(html);
+    bbcLabels = suppressBbcRelatedCards(document, finalUrl);
     precleanDocument(document);
     const parsed = new Readability(document).parse();
     if (parsed?.textContent) {
@@ -717,7 +764,7 @@ function extractContent(
       // Readability 常把标题/来源/页脚也当正文：先去样板，再比较字数，
       // 否则 150 字页脚会赢过真正的短正文（见 isBoilerplate）。
       // 与正则路径共用清洗出口：实体解码 + 代码/样板杂质过滤 + 截断。
-      rParas = cleanTextParagraphs(paras, fallbackTitle);
+      rParas = cleanPublisherCandidate(cleanTextParagraphs(paras, fallbackTitle), finalUrl, bbcLabels);
       rTitle = decodeEntities(parsed.title || "")
         .replace(/\s+/g, " ")
         .replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "")
@@ -732,14 +779,14 @@ function extractContent(
   let xTitle = "";
   try {
     const x = extractArticleRegex(html, fallbackTitle);
-    xParas = x.paragraphs;
+    xParas = cleanPublisherCandidate(x.paragraphs, finalUrl, bbcLabels);
     xTitle = x.title;
   } catch {
     /* 走三级 */
   }
   // 取三者中正文总字数多的（结构化兜底接 RIA 类 div/JSON-LD 正文）；
   // 都不够 60 字才走三级短讯兜底。
-  const sParas = extractStructuredBody(html);
+  const sParas = cleanPublisherCandidate(extractStructuredBody(html), finalUrl, bbcLabels);
   const dom = extractDomContainer(html, finalUrl, fallbackTitle);
   // 质量调整字数：污染率高的候选打折；DOM 容器可信度加权，
   // 避免 Readability 把推荐区算进字数而胜出（阶段1）。
@@ -796,7 +843,7 @@ function extractContent(
     const title = extractPageTitle(html) || fallbackTitle;
     return {
       title: title.replace(/\s+[-|—–]\s+[^-|—–]{1,40}$/, "").trim() || fallbackTitle,
-      paragraphs: cleanTextParagraphs(splitSentences(best)).slice(0, 10),
+      paragraphs: cleanPublisherCandidate(cleanTextParagraphs(splitSentences(best)), finalUrl, bbcLabels).slice(0, 10),
       images: [],
       publishedAt,
       strategy: "short-trusted-region",

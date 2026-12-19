@@ -129,8 +129,47 @@ function isSubstantial(t: string): boolean {
   return t.length >= 120 && /[。．.!?！？…]/.test(t) && !isTailJunk(t);
 }
 
+function hasReaderHost(url: string, hosts: readonly string[]): boolean {
+  // Normalizing an empty URL is unnecessary on the generic extraction path.
+  if (!url) return false;
+  try { return hosts.includes(new URL(url).hostname.toLowerCase().replace(/^www\./, "")); }
+  catch { return false; }
+}
+
+const ANTARA_RIGHTS_TAIL = /^Dilarang keras mengambil konten,\s*melakukan crawling atau pengindeksan otomatis untuk AI di situs web ini tanpa izin tertulis dari Kantor Berita ANTARA\.?$/iu;
+const WITNESS_BIO_START = /^([\p{Lu}][\p{L}'’-]{1,30}) [\p{Lu}][\p{L}'’-]{1,35} is (?:a|an) (?:junior |senior )?(?:reporter|journalist|editor|digital assistant)(?: and (?:a )?digital assistant)? at The Witness\./u;
+
+/** Remove publisher-confirmed tail shapes and explicit standalone card markers.
+ * No generic title-like, short-line, or keyword-based clipping here. */
+export function stripPublisherTextTail(paras: string[], url: string): string[] {
+  if (paras.length < 2 || !url) return paras;
+  if (hasReaderHost(url, ["witness.co.za"])) {
+    // The publisher includes standalone "ALSO READ | title" callouts
+    // between real paragraphs. Remove only the explicit labeled card line.
+    paras = paras.filter(p => !/^ALSO READ\s*\|\s*[^\r\n]{10,220}$/u.test(p.trim()));
+    if (paras.length < 2) return paras;
+  }
+  const end = paras.length - 1;
+  if (ANTARA_RIGHTS_TAIL.test(paras[end]?.trim() ?? "") && hasReaderHost(url, ["antaranews.com"])) {
+    return paras.slice(0, end);
+  }
+  if (paras.length >= 3) {
+    const name = WITNESS_BIO_START.exec(paras[end - 1]?.trim() ?? "")?.[1];
+    // Both adjacent paragraphs must identify the reporter; a degree mentioned
+    // in the story, or a similar sentence on another site, is not enough.
+    const graduation = name ? paras[end].trim().slice(name.length) : "";
+    if (name && paras[end].trim().startsWith(name + " ") &&
+        /^ holds a degree in [\s\S]{5,180}\b(?:College|University)\b[^.!?]*\.$/iu.test(graduation) &&
+        /\b(?:She|He|They) has been with The Witness\b/u.test(paras[end - 1]) &&
+        hasReaderHost(url, ["witness.co.za"])) {
+      return paras.slice(0, end - 1);
+    }
+  }
+  return paras;
+}
+
 /** 删尾部样板簇；中间插入的单段推广只删该段。 */
-export function stripTailBoilerplate(input: string[]): string[] {
+export function stripTailBoilerplate(input: string[], url = ""): string[] {
   let paras = [...input];
   // 强标记起的尾部以样板/短行居多（或再无实质正文）→ 整簇截断，
   // 连带其间的相关标题行一并去掉。
@@ -157,7 +196,7 @@ export function stripTailBoilerplate(input: string[]): string[] {
   while (paras.length > 2 &&
       (isTailJunk(paras[paras.length - 1]) || creditLine.test(paras[paras.length - 1])))
     paras.pop();
-  return paras;
+  return stripPublisherTextTail(paras, url);
 }
 
 export function cleanReaderParagraphs(input: string[], url: string): string[] {
@@ -178,7 +217,7 @@ export function cleanReaderParagraphs(input: string[], url: string): string[] {
   }).filter(p => p.trim().length > 0);
   if (!masry || !paragraphs.length) {
     if (paragraphs.length) paragraphs[0] = cleanYahooLead(paragraphs[0], url);
-    return stripTailBoilerplate(paragraphs);
+    return stripTailBoilerplate(paragraphs, url);
   }
   // Some cached leads end partway through the next paragraph. Only remove
   // a verbatim duplicate after a sentence boundary; keep the complete paragraph.
@@ -191,5 +230,5 @@ export function cleanReaderParagraphs(input: string[], url: string): string[] {
       paragraphs[0] = lead.slice(0, start).trimEnd();
     }
   }
-  return stripTailBoilerplate(unpackMasryLead(paragraphs));
+  return stripTailBoilerplate(unpackMasryLead(paragraphs), url);
 }

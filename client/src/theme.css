@@ -472,8 +472,13 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
 .reader-toolbar > [role=status], .reader-toolbar button { flex: none; }
 .reader-toolbar .reader-size { margin-left: auto; min-height: 34px; }
 .reader-size[aria-pressed=true] { color: var(--on-accent); background: var(--accent); }
+.reader-connection {
+  display: flex; align-items: center; justify-content: space-between;
+  flex: none; gap: 8px; padding: 7px 16px; font-size: .82rem; border-bottom: 1px solid var(--glass-border);
+}
+.reader-connection .btn { flex: none; }
 .reader-scroll {
-  min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  min-height: 0; overflow-y: auto; overscroll-behavior: contain; overflow-anchor: none;
   background: var(--solid-1); overflow-wrap: anywhere; padding: 0 36px;
   outline-offset: -3px;
 }

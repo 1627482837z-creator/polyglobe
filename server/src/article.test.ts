@@ -163,6 +163,24 @@ expect(r.paragraphs.length).toBeGreaterThanOrEqual(3);
 test("解析器版本已递增", () => { expect(ARTICLE_PARSER_VERSION).toBeGreaterThanOrEqual(2); });
 });
 
+test("BBC 链接卡在 article 内也不混入正文，保留链接卡之后的真正末段", () => {
+  const bbc = "https://www.bbc.com/news/articles/cstory";
+  const first = "Regional authorities have outlined the new emergency plan, including staffing arrangements for remote towns and additional funds to repair roads.";
+  const inline = "The council referred readers to its public report when explaining what residents could expect over the next several months.";
+  const final = "The council’s next meeting is due in February.";
+  const related = "An astonishing moment: a different story about a new parliamentary vote";
+  const html = `<html><body><article><div data-component="text-block"><p>${first}</p></div>
+<div data-component="text-block"><p>${inline.replace("public report", '<a href="/news/articles/other-report">public report</a>')}</p></div>
+<div data-component="links-block"><a href="/news/articles/crelated"><div><h3>${related}</h3></div></a></div>
+<p>${final}</p></article></body></html>`;
+  expect(extractDomContainer(html, bbc).paragraphs).toEqual([first, inline, final]);
+  expect(extractDomContainer(html.replace('data-component="links-block"', ''), bbc).paragraphs)
+    .toContain(related);
+  const mixed = html.replace("</h3></div></a></div>", `</h3></div></a><p>${first} Officials will publish the documents shortly.</p></div>`);
+  expect(extractDomContainer(mixed, bbc).paragraphs)
+    .toContain(first + " Officials will publish the documents shortly.");
+});
+
 import { contentStatusForCategory, extractAlternateUrls, registeredAlternateUrls } from "./article";
 describe("阶段2 AMP替代入口与状态映射", () => {
 test("只取页面声明的同站 amphtml，不猜URL", () => {
@@ -268,6 +286,28 @@ describe("P0.1 关键路径：替代入口与摘要降级", () => {
   }
   const html200 = (html: string) =>
     new Response(html, { status: 200, headers: { "content-type": "text/html" } });
+
+  test("BBC 阅读入口不会让 JSON-LD 或正则候选重新引入有结构证据的推荐标题", async () => {
+    const url = "https://www.bbc.co.uk/news/articles/ctailfixture";
+    const title = "Council confirms the long-term emergency housing plan";
+    const body = [
+      "Regional authorities have outlined the new emergency housing plan, including staffing arrangements for remote towns and additional funds to repair roads after the floods.",
+      "Residents said they welcomed the additional assistance and asked the council to publish more details on eligibility once the emergency shelter moves to another building.",
+      "The next meeting is due in February.",
+    ];
+    const related = "More public housing developments and updates from three nearby councils";
+    const ld = JSON.stringify({ articleBody: [...body, related].join("\n") });
+    const html = `<html><head><title>${title}</title><script type="application/ld+json">${ld}</script></head>
+      <body><article><p>${body[0]}</p><p>${body[1]}</p><p>${body[2]}</p>
+      <div data-component="links-block"><a href="/news/articles/cother"><p>${related}</p></a></div></article></body></html>`;
+    const m = mockFetch(() => html200(html));
+    try {
+      const result = await fetchArticle(url, { title, source: "BBC" }, { force: true });
+      expect(m.calls).toEqual([url]);
+      expect(result.contentStatus).toBe("SUCCESS_FULL");
+      expect(result.paragraphs.join(" ")).toBe(body.join(" "));
+    } finally { m.restore(); }
+  });
 
   test("原文 404 后确实尝试已登记替代入口并取回全文", async () => {
     const url = "https://www.standardmedia.co.ke/article/2001/p01-ward";

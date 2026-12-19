@@ -25,6 +25,9 @@ import { spaceViewLayers } from "./spaceView";
 import { bands, rateBand, readLayers, readView, viewLink, type Controls } from "./globeV3";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ReaderBody } from "./ReaderBody";
+import {
+  ReaderMemory, readerDocumentKey, readWithOneReconnect, canKeepReaderSnapshot, type ReaderFetchError,
+} from "./readerContinuity";
 import { usePublished, useExposures } from "./usePublished";
 import {
   DEFAULT_NEWS_FILTER,
@@ -242,6 +245,7 @@ export default function App() {
     article?: Article;
     error?: string;
     failureCode?: string;
+    continuity?: "reconnecting" | "retained" | "interrupted";
   } | null>(null);
   // 打开详情卡瞬间拍下的未读新内容快照：逐条“新”标记按它渲染，
   // 这样打开卡片清除频道级标记后，本次阅读仍能看到是哪几条是新的。
@@ -547,6 +551,18 @@ export default function App() {
 
   // ---------- 站内阅读 ----------
   const articleRequest = useRef(0);
+  const readerAbort = useRef<AbortController | null>(null);
+  const readerMemory = useRef(new ReaderMemory<Article>());
+  const readerScrollNode = useRef<HTMLDivElement | null>(null);
+  const readerRestore = useRef<{key:string;top:number} | null>(null);
+  useLayoutEffect(() => {
+    if (!reader?.article || !readerRestore.current || !readerScrollNode.current) return;
+    const key = readerDocumentKey(reader.item);
+    if (readerRestore.current.key !== key) return;
+    readerScrollNode.current.scrollTop = readerRestore.current.top;
+    readerRestore.current = null;
+  },[readerModal.mounted,reader?.item,reader?.article]);
+  useEffect(() => () => {readerAbort.current?.abort();},[]);
   // 打开文章的徽章回写失效合并延后（2026-12-19 阅读钉住）：阅读中不
   // invalidate globe 触发快照切换；多次打开只记一次，关阅读后补拉，
   // 或 30 秒合并兜底（列表停旧快照、阅读层已钉住，不打断阅读）。
@@ -587,43 +603,71 @@ export default function App() {
         });
       }
       const request = ++articleRequest.current;
+      readerAbort.current?.abort();
+      const controller = new AbortController();
+      readerAbort.current = controller;
+      const key = readerDocumentKey(item);
+      const memory = readerMemory.current;
+      const cached = memory.get(key);
+      readerRestore.current = cached ? {key,top:cached.top} : null;
+      const active = () => request === articleRequest.current && !controller.signal.aborted;
       // 折中方案：未验证条目不再锁在预览态，点开实时抓取；同时仍报
       // 优先验证，让后台队列尽快把它验完升级为已验证。
-      if (!item.publicationId && item.storyId && item.readerState==="unverified") {
+      if (opts?.track !== false && !item.publicationId && item.storyId && item.readerState==="unverified") {
         void fetch("/api/reading-priority?story="+encodeURIComponent(item.storyId),{method:"POST"}).catch(()=>{});
       }
       // 阅读层压在详情/抽屉之上；已在阅读层内切换文章不重复 push。
       // 从抽屉（全球流）直达阅读同样压层，返回先关阅读回抽屉。
       if (!readerOpenRef.current) pushLayer("reader");
       readerOpenRef.current = true;
-      setReader({ item, channelId, status: "loading" });
-      fetchArticle(item, opts)
+      if (opts?.track === false && cached) {
+        setReader({item,channelId,status:"ready",article:cached.article,continuity:"reconnecting"});
+      } else {
+        setReader({item,channelId,status:"loading"});
+      }
+      const showReconnect = () => {
+        if (!active()) return;
+        setReader(cached
+          ? {item,channelId,status:"ready",article:cached.article,continuity:"reconnecting"}
+          : {item,channelId,status:"loading",continuity:"reconnecting"});
+      };
+      readWithOneReconnect(() => fetchArticle(item,{...opts,signal:controller.signal}),{
+        active,online:() => navigator.onLine !== false,onReconnect:showReconnect,
+      })
         .then((article) => {
-          if (request === articleRequest.current) setReader({ item, channelId, status: "ready", article });
-          // 成功判定已回写，刷新列表徽章/计数（阅读中合并延后）
+          if (!active()) return;
+          memory.save(key,article,cached?.top ?? 0);
+          if (cached) readerRestore.current = {key,top:cached.top};
+          setReader({item,channelId,status:"ready",article});
           scheduleGlobeInvalidate();
         })
-        .catch((err: Error & { code?: string }) => {
-          if (request === articleRequest.current) setReader({
-            item,
-            channelId,
-            status: "error",
-            error: err.message || "抓取原文失败",
-            failureCode: err.code,
-          });
-          // 失败判定已回写，刷新列表徽章/计数（阅读中合并延后）
+        .catch((err: ReaderFetchError) => {
+          if (!active()) return;
+          const interrupted = canKeepReaderSnapshot(err);
+          if (!interrupted) memory.forget(key);
+          setReader(interrupted && cached
+            ? {item,channelId,status:"ready",article:cached.article,continuity:"retained"}
+            : {item,channelId,status:"error",continuity:interrupted?"interrupted":undefined,
+                error:err.message || "抓取原文失败",failureCode:err.code});
           scheduleGlobeInvalidate();
         });
     },
     [channels, queryClient, pushLayer, scheduleGlobeInvalidate],
   );
 
+  const rememberReaderPosition = useCallback(() => {
+    if (reader?.article && readerScrollNode.current) {
+      readerMemory.current.move(readerDocumentKey(reader.item),readerScrollNode.current.scrollTop);
+    }
+  },[reader]);
   const closeReader = useCallback(() => {
+    rememberReaderPosition();
     articleRequest.current++;
+    readerAbort.current?.abort();
     readerOpenRef.current = false;
     setReader(null);
     popLayerFromUi("reader");
-  }, [popLayerFromUi]);
+  }, [popLayerFromUi, rememberReaderPosition]);
   // 返回键/浏览器后退：只关栈顶一层。阅读→（详情/抽屉）→地球→退出；
   // UI 主动关闭触发的 popstate 由 suppressPopRef 抑制，不重复关层。
   useEffect(() => {
@@ -632,8 +676,10 @@ export default function App() {
       const layer = layerStackRef.current.pop();
       if (!layer) return;
       if (layer === "reader") {
+        rememberReaderPosition();
         readerOpenRef.current = false;
         articleRequest.current++;
+        readerAbort.current?.abort();
         setReader(null);
       } else if (layer === "detail") {
         setDetailId(null);
@@ -645,7 +691,7 @@ export default function App() {
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, []);
+  }, [rememberReaderPosition]);
   // 阶段3.3：详情打开后滚动定位并临时高亮原条目（全量渲染无虚拟滚动）。
   useEffect(() => {
     if (!highlight || detailId !== highlight.channelId) return;
@@ -666,6 +712,7 @@ export default function App() {
     } else {
       // 阅读直达详情：换栈顶 reader→detail，避免 back+push 竞态多一层。
       articleRequest.current++;
+      readerAbort.current?.abort();
       readerOpenRef.current = false;
       setReader(null);
       replaceTopLayer("detail");
@@ -2201,7 +2248,27 @@ export default function App() {
                 <UiIcon name="close" />
               </button>
             </div>
-            <div className="reader-scroll" key={renderReader.item.url} tabIndex={0} role="region" aria-label="文章内容">
+            {renderReader.continuity && (
+              <aside className="reader-connection" aria-live="polite">
+                <span>{renderReader.continuity === "reconnecting"
+                  ? renderReader.article ? "正在重连，暂显示本次会话保存的内容。" : "站内连接暂时中断，正在重连…"
+                  : renderReader.continuity === "retained"
+                  ? "站内连接暂时中断，当前是本次会话保存的内容。"
+                  : "暂时无法连接站内阅读，可以稍后重试或打开原文。"}</span>
+                {renderReader.continuity !== "reconnecting" && (
+                  <button className="btn small" onClick={() => {
+                    const selected = reader ?? renderReader;
+                    openArticle(selected.item,{channelId:selected.channelId,track:false});
+                  }}>再试一次</button>
+                )}
+              </aside>
+            )}
+            <div ref={readerScrollNode} className="reader-scroll" key={renderReader.item.url} tabIndex={0} role="region" aria-label="文章内容"
+              onScroll={e => {
+                if (reader?.article && !readerRestore.current && reader.item.url === renderReader.item.url) {
+                  readerMemory.current.move(readerDocumentKey(reader.item),e.currentTarget.scrollTop);
+                }
+              }}>
               <header className="reader-heading">
                 <h2 className="reader-title" dir="auto">
                   {renderReader.status === "ready" && renderReader.article ? (
@@ -2348,7 +2415,8 @@ export default function App() {
                     </div>
                   </>
                 )}
-                {(renderReader.status==="preview" || renderReader.status==="error") && <section className="reader-preview">
+                {(renderReader.status==="preview" || renderReader.status==="error" ||
+                  (renderReader.continuity==="reconnecting" && !renderReader.article)) && <section className="reader-preview">
                   {renderReader.item.summary && <><strong>媒体摘要</strong><p dir="auto">{renderReader.item.summary}</p></>}
                   <p role="status">{renderReader.item.historical
                     ? "历史报道 · 上次采集于 "+fmtTime(renderReader.item.lastSeenAt)+"。更新已超时，仅提供媒体原文链接。"

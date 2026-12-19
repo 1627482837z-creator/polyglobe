@@ -34,6 +34,7 @@ import { rememberGroups } from "./readerCoverage";
 import { effectiveNow, freezeMarker, recordRefreshOutcome } from "./freeze";
 import { filterBlockedSources, isBlockedSource } from "./sourceBlocklist";
 import { filterLiveVideoItems, isLiveVideoItem } from "./liveVideoFilter";
+import { excludeFromChannel } from "./channelRelevance";
 
 /** R-02：单次刷新总超时预算 120 秒（服务端 idleTimeout 也是 120 秒）。 */
 export const REFRESH_BUDGET_MS = 110_000;
@@ -197,12 +198,12 @@ export function shouldKeepOldSnapshot(oldCount: number, newCount: number): boole
   return (oldCount > 0 && newCount === 0) || (oldCount >= 6 && newCount <= oldCount / 2);
 }
 
-export function retainRecentLinks(incoming:NewsItem[],previous:NewsItem[],previousAt:number,now:number,cap=22) {
-  incoming = filterLiveVideoItems(filterBlockedSources(incoming)).slice(0,cap);
+export function retainRecentLinks(incoming:NewsItem[],previous:NewsItem[],previousAt:number,now:number,cap=22,channelId="global") {
+  incoming = filterLiveVideoItems(filterBlockedSources(incoming)).filter(i=>!excludeFromChannel(channelId,i)).slice(0,cap);
   const key = (i:NewsItem)=>normalizeUrl(i.canonicalUrl || i.originalUrl || i.url);
   const usable = (i:NewsItem)=>publisherLink({url_key:key(i),title:i.title,source:i.source,
     claim:i.claimedPublisherUrl ?? ""},i.canonicalUrl || i.originalUrl || i.url);
-  const old = previous.filter(i=>usable(i) && !isBlockedSource(i) && !isLiveVideoItem(i));
+  const old = previous.filter(i=>usable(i) && !isBlockedSource(i) && !isLiveVideoItem(i) && !excludeFromChannel(channelId,i));
   const fresh = new Set(incoming.filter(usable).map(key)).size;
   if (!shouldKeepOldSnapshot(old.length,fresh)) return incoming;
   const merged = [...incoming], urls = new Set(incoming.map(key));
@@ -268,7 +269,7 @@ export async function candidateSnapshot(since?: string, opts: { observe?: boolea
     // 判定叠加（修复 B）：快照条目叠加独立存储的抓取判定，
     // 已验证失败降级、已验证可读标记，刷新覆盖条目不丢判定。
     const items: NewsItem[] = await overlayVerdicts(
-      row ? (JSON.parse(row.itemsJson) as NewsItem[]) : [],
+      row ? (JSON.parse(row.itemsJson) as NewsItem[]).filter(item=>!excludeFromChannel(ch.id,item)) : [],
     );
     // Long Google News discovery links stay server-side, out of the public
     // payload and the ranking/translation/verification pipelines.
@@ -530,13 +531,13 @@ export async function fetchChannelPool(ch:ChannelDef, deadline:number,
     fetchChannelItemsWithFallback(ch,deadline,deps),
     Promise.resolve().then(()=>(deps.fetchDirect ?? fetchDirectCandidates)(ch.id)),
   ]);
-  const candidates = official.status==="fulfilled" ? official.value.filter(({item})=>!isBlockedSource(item) && !isLiveVideoItem(item)).filter(({item})=>{
+  const candidates = official.status==="fulfilled" ? official.value.filter(({item})=>!isBlockedSource(item) && !isLiveVideoItem(item) && !excludeFromChannel(ch.id,item)).filter(({item})=>{
     const url=item.canonicalUrl || item.originalUrl || item.url;
     return !!publisherLink({url_key:normalizeUrl(url),title:item.title,source:item.source,
       claim:item.claimedPublisherUrl ?? ""},url);
   }) : [];
   if (official.status==="rejected") console.warn("[news] 直连源暂不可用",ch.id,official.reason);
-  const base = discovery.status==="fulfilled" ? filterLiveVideoItems(filterBlockedSources(discovery.value.items)) : [];
+  const base = discovery.status==="fulfilled" ? filterLiveVideoItems(filterBlockedSources(discovery.value.items)).filter(item=>!excludeFromChannel(ch.id,item)) : [];
   // 新接单源频道保留完整的聚合列表，仅在聚合不可用时扩大直供占比。
   const supplementOnly = ["ca", "ng", "ar", "ua", "mn", "za", "ke", "cl"].includes(ch.id);
   const items = mergeSupplements(base, candidates, {
@@ -714,8 +715,9 @@ async function refreshNewsInner(startedAt: number,retryIds?:ReadonlySet<string>)
         const oldItems: NewsItem[] = oldRow
           ? (JSON.parse(oldRow.itemsJson) as NewsItem[])
           : [];
-        const incoming = items;
-        if (oldRow) items = retainRecentLinks(incoming,oldItems,oldRow.fetchedAt,fetchedAt,channelItemCap(ch.id));
+        const incoming = items.filter(item=>!excludeFromChannel(ch.id,item));
+        items = oldRow ? retainRecentLinks(incoming,oldItems,oldRow.fetchedAt,fetchedAt,channelItemCap(ch.id),ch.id) : incoming;
+        if (!items.length) throw new Error("没有符合频道范围的可用报道");
         // 粘住未读：上次未读且仍在当前 Top 10 里的，继续保留
         // NEW 只给全球新闻：非 global 频道不计算、不写入 newUrls
         const prevUnread = oldRow ? parseNewUrls(oldRow.newUrlsJson) : [];

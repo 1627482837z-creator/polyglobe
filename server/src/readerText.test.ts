@@ -133,3 +133,28 @@ test("文中插入订阅推广只删该段，其后正文保留；正文讨论�
   const googleBody = "Google検索の表示順位を巡り、規制当局は優先表示の仕組みが競争を歪めていないか調査を始めた。";
   expect(cleanReaderParagraphs([b1, googleBody, b2], "https://example.org/")).toEqual([b1, googleBody, b2]);
 });
+
+test("ANTARA 只清末尾独立版权声明；保留紧邻的短正文和站外同文", () => {
+  const url = "https://www.antaranews.com/berita/a";
+  const body = ["Pemerintah mengumumkan perkembangan baru pada Sabtu.", "Pertemuan akan dilanjutkan besok."];
+  const disclaimer = "Dilarang keras mengambil konten, melakukan crawling atau pengindeksan otomatis untuk AI di situs web ini tanpa izin tertulis dari Kantor Berita ANTARA.";
+  expect(cleanReaderParagraphs([...body, disclaimer], url)).toEqual(body);
+  expect(cleanReaderParagraphs([body[0], disclaimer, body[1]], url)).toEqual([body[0], disclaimer, body[1]]);
+  expect(cleanReaderParagraphs([...body, disclaimer], "https://example.org/")).toEqual([...body, disclaimer]);
+  expect(cleanReaderParagraphs([...body, `“${disclaimer}”`], url)).toEqual([...body, `“${disclaimer}”`]);
+});
+
+test("The Witness 只清同名作者简介双段，不截断正常报道", () => {
+  const url = "https://witness.co.za/news/a";
+  const body = ["The provincial authorities confirmed the rescue operation on Saturday.", "Police have opened an investigation."];
+  const bio = "Kayla Shaw is a junior reporter and digital assistant at The Witness. She has been with The Witness for over a year.";
+  const degree = "Kayla holds a degree in Bachelor of Arts at Varsity College and specialised in English and Communication Sciences.";
+  expect(cleanReaderParagraphs([...body, bio, degree], url)).toEqual(body);
+  const card = "ALSO READ | Emergency advice for residents travelling during the holidays";
+  const quote = "A witness told officials to also read the council minutes about the rescue.";
+  expect(cleanReaderParagraphs([body[0],card,quote,body[1],bio,degree],url)).toEqual([body[0],quote,body[1]]);
+  expect(cleanReaderParagraphs([body[0],card,body[1]],"https://other.example/story")).toEqual([body[0],card,body[1]]);
+  expect(cleanReaderParagraphs([...body, bio, degree.replace("Kayla", "Nina")], url)).toEqual([...body, bio, degree.replace("Kayla", "Nina")]);
+  expect(cleanReaderParagraphs([...body, bio, degree], "https://elsewhere.test/")).toEqual([...body, bio, degree]);
+  expect(cleanReaderParagraphs([body[0], bio, degree, body[1]], url)).toEqual([body[0], bio, degree, body[1]]);
+});

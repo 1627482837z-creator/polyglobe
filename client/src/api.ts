@@ -381,7 +381,7 @@ export async function fetchArticle(
     source: string;
     urlResolveError?: string;
   },
-  opts?: { force?: boolean },
+  opts?: { force?: boolean; signal?: AbortSignal },
 ): Promise<Article> {
   // 折中方案：已验证走 publicationId；未验证点开实时抓取（服务端只认
   // 快照内链接），正文带 unverified 标记由前端提示。
@@ -389,12 +389,14 @@ export async function fetchArticle(
     ? new URLSearchParams({id:item.publicationId})
     : new URLSearchParams({url:readUrlForItem(item) ?? item.url,
         ...(opts?.force ? {force:"1"} : {})});
-  const res = await fetch(`/api/article?${q.toString()}`);
+  const res = await fetch(`/api/article?${q.toString()}`,{signal:opts?.signal});
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err = new Error(
       (data as { error?: string }).error ?? `HTTP ${res.status}`,
-    ) as Error & { code?: string };
+    ) as import("./readerContinuity").ReaderFetchError;
+    err.httpStatus = res.status;
+    err.hasRetryAfter = res.headers.has("retry-after");
     err.code = (data as { code?: string }).code;
     (err as Error & { category?: string }).category = (
       data as { category?: string }

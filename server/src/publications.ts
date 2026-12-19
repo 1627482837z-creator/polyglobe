@@ -13,6 +13,7 @@ import type { NewsItem } from "./schema";
 import type { QueueCandidate } from "./verifyQueue";
 import { isBlockedSource } from "./sourceBlocklist";
 import { isLiveVideoItem } from "./liveVideoFilter";
+import { excludeFromChannel } from "./channelRelevance";
 
 type Row = Candidate & { fingerprint: string; generation: number; retry_at: number; reason: string | null };
 type Member = Row & { channel: string; metadata: string; seen: number };
@@ -29,7 +30,7 @@ export function stage(channel: string, items: NewsItem[], seen: number) {
       (fingerprint,url_key,title,source,claim,discovered,reason) VALUES (?,?,?,?,?,?,?)`);
     const link = sql.query("INSERT OR IGNORE INTO vf_members VALUES(?,?,?,?)");
     for (const item of items) {
-      if (isBlockedSource(item) || isLiveVideoItem(item)) continue; // 来源拉黑/直播视频：不入池
+      if (isBlockedSource(item) || isLiveVideoItem(item) || excludeFromChannel(channel,item)) continue; // 不符合展示规则的候选不入池
       const key = realUrlKey(item) || realUrlKey({ ...item, canonicalUrl: item.url });
       const c = { url_key: key || item.url, title: item.title, source: item.source, claim: item.claimedPublisherUrl || "" };
       const fp = fingerprint(c);
@@ -61,8 +62,11 @@ const published = members + `JOIN vf_publications p USING(fingerprint)
 function seal(fp:string, checked:number, expires:number, proof:string) {
   return digest(JSON.stringify([POLICY,fp,checked,expires,proof]));
 }
+function excludesMembership(r: Member) {
+  return excludeFromChannel(r.channel,{title:r.title,source:r.source,url:r.url_key});
+}
 function valid(r: Publication) {
-  if (isPublisherOnly(r.url_key) || isBlockedSource({source:r.source,url:r.url_key}) || isLiveVideoItem({title:r.title,url:r.url_key})) return false;
+  if (isPublisherOnly(r.url_key) || isBlockedSource({source:r.source,url:r.url_key}) || isLiveVideoItem({title:r.title,url:r.url_key}) || excludesMembership(r)) return false;
   if (r.fingerprint !== fingerprint(r) || r.id !== seal(r.fingerprint,r.checked,r.expires,r.proof)) return false;
   try {
     const p = JSON.parse(r.proof);
@@ -90,7 +94,7 @@ export function queueChannels(now=Date.now()) {
   const rows = sql.query("SELECT c.*,m.*" + members + "WHERE m.seen>? ORDER BY m.rowid").all(now-DAY) as Member[];
   const groups = new Map(CHANNELS.map(ch => [ch.id, [] as NewsItem[]]));
   for (const r of rows) {
-    if (isPublisherOnly(r.url_key) || isBlockedSource({source:r.source,url:r.url_key}) || isLiveVideoItem({title:r.title,url:r.url_key})) continue;
+    if (isPublisherOnly(r.url_key) || isBlockedSource({source:r.source,url:r.url_key}) || isLiveVideoItem({title:r.title,url:r.url_key}) || excludesMembership(r)) continue;
     const item: NewsItem & { fingerprint:string } = { ...JSON.parse(r.metadata),source:r.source,title:r.title,fingerprint:r.fingerprint };
     item.readerState = r.reason === "unresolved" ? "unresolvable" : ready.has(r.fingerprint)
       ? "verified-full" : r.retry_at > now ? "verified-failed" : "unverified";
@@ -227,7 +231,7 @@ export function publicChannels(now=Date.now(), includeLinks=false) {
     const ready = new Set(rows.map(membership));
     const candidates = sql.query("SELECT c.*,m.*"+members+"WHERE m.seen>? AND m.seen<=? ORDER BY m.rowid").all(now-HISTORY_WINDOW,now) as Member[];
     for (const r of candidates) {
-      if (isBlockedSource({source:r.source,url:r.url_key}) || isLiveVideoItem({title:r.title,url:r.url_key}) || ready.has(membership(r)) || r.fingerprint !== fingerprint(r) ||
+      if (isBlockedSource({source:r.source,url:r.url_key}) || isLiveVideoItem({title:r.title,url:r.url_key}) || excludesMembership(r) || ready.has(membership(r)) || r.fingerprint !== fingerprint(r) ||
           /mismatch|conflict|unresolved|integrity|not-found|unsafe|invalid-url|foreign-text/.test(r.reason ?? "")) continue;
       const m = JSON.parse(r.metadata);
       const url = publisherLink(r,m.canonicalUrl || m.originalUrl || m.url);
@@ -260,17 +264,26 @@ export function publicChannels(now=Date.now(), includeLinks=false) {
 }
 
 export function readPublished(id:string,now=Date.now()) {
-  const r = sql.query("SELECT c.*,m.channel,m.metadata,m.seen,p.*,b.body" + published + " AND p.id=? LIMIT 1")
-    .get(POLICY,now,now,now-DAY,id) as (Publication & {body:string})|null;
-  if (!r || !valid(r)) return null;
-  if (digest(r.body) !== JSON.parse(r.proof).hash) {
+  const query = "SELECT c.*,m.channel,m.metadata,m.seen,p.*,b.body" + published + " AND p.id=?";
+  const params = [POLICY,now,now,now-DAY,id] as const;
+  type BodyRow = Publication & {body:string};
+  const r = sql.query(query + " LIMIT 1").get(...params) as BodyRow | null;
+  if (!r) return null;
+  // The same verified body can have a second, valid channel membership.
+  // Keep the usual read hot path unchanged; only look for alternatives when
+  // the first stored membership is excluded by the new relevance policy.
+  const selected = excludesMembership(r)
+    ? (sql.query(query).all(...params) as BodyRow[]).find(valid)
+    : valid(r) ? r : null;
+  if (!selected) return null;
+  if (digest(selected.body) !== JSON.parse(selected.proof).hash) {
     sql.transaction(() => {
       sql.run("DELETE FROM vf_publications WHERE id=?",[id]);
-      sql.run("UPDATE vf_candidates SET reason='integrity',retry_at=0 WHERE fingerprint=?",[r.fingerprint]);
+      sql.run("UPDATE vf_candidates SET reason='integrity',retry_at=0 WHERE fingerprint=?",[selected.fingerprint]);
     })();
     return null;
   }
-  return {...JSON.parse(r.body) as ArticleResult,fetchAttempts:["verified-cache"]};
+  return {...JSON.parse(selected.body) as ArticleResult,fetchAttempts:["verified-cache"]};
 }
 
 export function exposure(page:string,id:string,now=Date.now()) {

@@ -740,3 +740,31 @@ test("mixed collection counts include every rejected candidate and separate impr
   expect(stats).toMatchObject({collected:8,pending:1,checked:7,passed:2,publishable:2,listed:2,displayed:1});
   expect(Object.values(stats.failures).reduce((a,b)=>a+b,0)).toBe(5);
 });
+
+test("channel pool and API exclude US-local AU mismatch but retain Australian coverage by the same outlet",async()=>{
+  const now=Date.now();
+  const badUrl="https://alabamareflector.com/2026/12/17/tommy-tuberville-votes-to-sustain-donald-trumps-veto-of-epstein-files-bill/";
+  const bad:NewsItem={...item,title:"Tommy Tuberville votes to sustain Donald Trump’s veto of Epstein files bill",
+    source:"Alabama Reflector",url:badUrl,canonicalUrl:badUrl,claimedPublisherUrl:"https://alabamareflector.com"};
+  const goodUrl="https://alabamareflector.com/australia-partnership";
+  const good:NewsItem={...bad,rank:2,title:"Australia expands its science partnership with Alabama schools",url:goodUrl,canonicalUrl:goodUrl};
+  const noticeUrl="https://www.yna.co.kr/view/AKR20261220000100011";
+  const notice:NewsItem={...item,title:"[알림] 연합뉴스 콘텐츠 저작권 고지",source:"Yonhap",url:noticeUrl,canonicalUrl:noticeUrl,claimedPublisherUrl:"https://yna.co.kr"};
+  const koreaUrl="https://www.yna.co.kr/view/AKR20261220000900011";
+  const koreaStory:NewsItem={...notice,rank:2,title:"연합뉴스 콘텐츠 저작권 고지 논란, 국회에서 새 법안 논의",url:koreaUrl,canonicalUrl:koreaUrl};
+  stage("au",[bad,good],now);
+  stage("kr",[notice,koreaStory],now);
+  expect(queueChannels(now).find(c=>c.id==="au")!.items.map(i=>i.url)).toEqual([goodUrl]);
+  expect(queueChannels(now).find(c=>c.id==="kr")!.items.map(i=>i.url)).toEqual([koreaUrl]);
+  // Simulate a row persisted before the rule was introduced. The API must
+  // suppress that membership without deleting the US article or moving it.
+  stage("us",[bad],now);
+  const {fingerprint}=sql.query("SELECT fingerprint FROM vf_members WHERE channel='us'").get() as {fingerprint:string};
+  sql.run("INSERT INTO vf_members SELECT 'au',fingerprint,metadata,seen FROM vf_members WHERE channel='us' AND fingerprint=?",[fingerprint]);
+  const data=getGlobeData(undefined,now);
+  expect(data.unchanged).toBe(false);
+  if(data.unchanged)throw Error("expected a full snapshot");
+  expect(data.channels.find(c=>c.id==="au")!.items.map(i=>i.url)).toEqual([goodUrl]);
+  expect(data.channels.find(c=>c.id==="us")!.items.map(i=>i.url)).toEqual([badUrl]);
+  expect(data.channels.find(c=>c.id==="kr")!.items.map(i=>i.url)).toEqual([koreaUrl]);
+});
