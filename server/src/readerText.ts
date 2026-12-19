@@ -112,9 +112,16 @@ export function isAuthorTail(t: string): boolean {
 const TAIL_HEADING_RE =
   /^(関連記事|関連ニュース|あわせて読みたい|おすすめ記事|こちらもおすすめ|関連する記事|related (?:stories|articles|news)|recommended(?: for you)?|관련 기사|관련 뉴스|相关阅读|相关新闻|推荐阅读|延伸阅读)\s*[:：]?$/i;
 
+export function isShareOrPaywallNotice(t: string): boolean {
+  if (t.length > 80) return false;
+  return /^(分享让更多人看到|分享到|この記事をシェア|記事をシェア|share this (?:article|story)|기사 공유|공유하기)/i.test(t) ||
+    /(残り[\d,]+文字|全文[\d,]+文字|続きは有料|有料会員(?:限定|向け)|remaining [\d,]+ characters)/.test(t);
+}
+
 function isTailJunk(t: string): boolean {
   return isSubscriptionPromo(t) || isSearchFollowPrompt(t) ||
-    isRelatedListDump(t) || isAuthorTail(t) || TAIL_HEADING_RE.test(t);
+    isRelatedListDump(t) || isAuthorTail(t) || TAIL_HEADING_RE.test(t) ||
+    isShareOrPaywallNotice(t);
 }
 
 function isSubstantial(t: string): boolean {
