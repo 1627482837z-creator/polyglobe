@@ -99,7 +99,7 @@ type Prefs = {
 };
 
 const DEFAULT_PREFS: Prefs = {
-  layers: { markers:true, labels:true, daylight:true, arcs:false, iss:false, particles:false, rates:false, autoRotate:true },
+  layers: { moon:true, aurora:false, markers:true, labels:true, daylight:true, arcs:false, iss:false, particles:false, rates:false, autoRotate:true },
   rotationSpeed: 1,
   targetLang: "orig",
   selectedId: "global",
@@ -221,7 +221,7 @@ export default function App() {
   const [prefs,setPrefs]=useState<Prefs>(()=>{
     const p=loadPrefs();
     if(!initialView) return p;
-    return {...p, selectedId:params.get("country")||"global", layers:readLayers(params.get("layers"),p.layers),
+    return {...p, selectedId:params.get("country")||"global", layers:readLayers(params.get("layers"),p.layers,params),
       filter:sanitizeNewsFilter({...DEFAULT_NEWS_FILTER,time:params.get("time")})};
   });
   const [nearOnly,setNearOnly]=useState(false);
@@ -294,6 +294,7 @@ export default function App() {
   const showRightPanel = !prefs.rightCollapsed || mobileRightOpen;
   // Transient viewing mode: news filters, drawers, theme and saved layer
   // preferences are not written when entering or leaving.
+  const [auroraStatus, setAuroraStatus] = useState("");
   const [spaceView, setSpaceView] = useState(false);
   const renderedLayers = useMemo(() => spaceViewLayers(prefs.layers, spaceView), [prefs.layers, spaceView]);
   useEffect(() => {
@@ -1492,7 +1493,7 @@ export default function App() {
       <LayerPanel desktop={desktop} count={Object.values(prefs.layers).filter(Boolean).length - Number(prefs.layers.autoRotate)}>
         {([
           ["markers","国家标记"],["labels","国家标签"],["arcs","聚焦弧线"],
-          ["daylight","昼夜光照"],["particles","热度粒子"],["iss","ISS 标记"],
+          ["daylight","昼夜光照"],["moon","月球"],["aurora","极光"],["particles","热度粒子"],["iss","ISS 标记"],
           ["rates","翻译成功率"],["autoRotate","自动旋转"],
         ] as [keyof GlobeLayers,string][]
         ).map(([key, label]) => (
@@ -1521,6 +1522,8 @@ export default function App() {
               {Object.entries({all:"全部","1h":"1 小时","6h":"6 小时","24h":"24 小时","date-only":"仅日期",uncertain:"时间不确定"}).map(([key,name])=><option key={key} value={key}>{name}</option>)}
             </select>
           </label>
+          {prefs.layers.moon && <small>月相按 UTC 估算，月球位置与距离为示意。月面来自 NASA LRO。</small>}
+          {prefs.layers.aurora && <small>{auroraStatus} · 仅夜侧高纬可见，色彩和高度为示意。</small>}
           {prefs.layers.daylight && <small>夜灯来自 NASA 2016 年卫星合成图，云层为历史影像，均非实时。</small>}
           {prefs.layers.particles && <small>粒子密度示意窗口内头条量，扩散方向无实际含义。减少动态效果时暂停。</small>}
       </LayerPanel>
@@ -1811,6 +1814,7 @@ export default function App() {
                 focus={focus}
                 layers={renderedLayers}
                 spaceView={spaceView}
+                onAuroraStatus={setAuroraStatus}
                 iss={issPos}
                 rotationSpeed={prefs.rotationSpeed}
                 detailOpen={detailId !== null}
@@ -1841,10 +1845,11 @@ export default function App() {
           {spaceView && (
             <aside className="space-view-caption" aria-label="图层说明">
               <strong>地球 · 深空观景</strong>
-              <span>虚拟视角 · 历史云图与夜灯</span>
+              <span>虚拟视角 · 历史云图与夜灯{renderedLayers.moon && " · 月球非等比"}</span>
               <span className="space-view-hint">拖动旋转 · 滚轮或捏合缩放 · Esc 退出</span>
             </aside>
           )}
+          {renderedLayers.aurora && auroraStatus && <span role="status" className="polar-status">{auroraStatus}</span>}
           <div className="hud">
             {selectedChannel ? (
               <>

@@ -20,6 +20,9 @@ export const fullGlobeLimb = /* glsl */ `
     float softEdge = 1.-smoothstep(38.,${LIMB_FADE_KM}.,km);
     vec3 light = vec3(.165,.43,.91)*(.04+.76*day)*phase
                + vec3(.82,.33,.119)*(.39*twilight);
+    // Tangential sunlight through a shallow aerosol column, no screen bloom.
+    float forward = pow(max(0.,-nu),12.);
+    light += vec3(.16,.104,.062)*forward*twilight;
     vec3 rgb = clamp(light*density*softEdge*enabled, 0., 1.);
     return vec4(rgb, max(rgb.b,max(rgb.r,rgb.g)));
   }

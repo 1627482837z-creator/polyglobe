@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <style>
       html[data-arrival],html[data-arrival] body{background:#020408}
+      html[data-arrival]::before{content:"";position:fixed;z-index:99;left:0;top:0;width:1px;height:1px;pointer-events:none;opacity:var(--arrival-point,1);box-shadow:14vw 16vh #a7bfdd80,67vw 12vh #fff9,75vw 37vh #c5dafa55,22vw 71vh #ffebc977,47vw 89vh #87aadd75,80vw 79vh #fff5,41vw 35vh #fff8,56vw 65vh #fff6,19vw 47vh #fff5,88vw 54vh #a6c2ed88,34vw 6vh #fff5,70vw 86vh #ffdebf66}
       html[data-arrival]::after{content:"";position:fixed;z-index:100;left:50%;top:50%;width:5px;height:5px;transform:translate(-50%,-50%);border-radius:50%;background:#ebf7ff;box-shadow:0 0 7px 2px #b8dfff99,0 0 23px 5px #689bdf40;opacity:var(--arrival-point,1);pointer-events:none}
     </style>
     <script>

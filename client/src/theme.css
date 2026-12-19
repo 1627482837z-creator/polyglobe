@@ -880,6 +880,13 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
   pointer-events: none;
 }
 .space-view-caption strong { color: #ecf5ff; font-size: var(--fs-title); }
+.polar-status {
+  position: absolute; z-index: 2; left: 50%; top: 54px; transform: translateX(-50%);
+  padding: 3px 9px; background: rgb(2 8 15 / .76); border-radius: 5px;
+  color: #c2ecdd; font-size: 11px; white-space: nowrap; pointer-events: none;
+}
+.app-space-view .polar-status { top: max(17px,env(safe-area-inset-top)); }
+@media (max-width: 680px) { .app-space-view .polar-status { top: 60px; } }
 @media (max-width: 960px) {
   .space-view-toggle { top: auto; bottom: max(12px, env(safe-area-inset-bottom)); }
   .app-space-view .space-view-toggle { top: max(12px, env(safe-area-inset-top)); bottom: auto; }

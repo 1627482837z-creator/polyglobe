@@ -1,3 +1,6 @@
+import { starField } from "./starField";
+import { lunarBody } from "./moon";
+import { polarLight } from "./aurora";
 import { arrival, INTRO_MS, settled } from "./arrival";
 import { useEffect, useRef, useState } from "react";
 import { bands, type Controls, type View } from "./globeV3";
@@ -31,6 +34,8 @@ export type GlobeChannel = {
 };
 
 export type GlobeLayers = {
+  moon?: boolean;
+  aurora?: boolean;
   markers: boolean;
   daylight: boolean;
   particles: boolean;
@@ -52,6 +57,7 @@ export type GlobeProps = {
   focus: { id: string; nonce: number } | null;
   layers: GlobeLayers;
   spaceView?: boolean;
+  onAuroraStatus?: (label:string)=>void;
   iss: { lat: number; lon: number } | null;
   /** 自动旋转速度倍率，默认 1 */
   rotationSpeed?: number;
@@ -93,10 +99,10 @@ const ZOOM_SNAP = 0.002;
 
 // ---- 2.0 第五阶段：自适应渲染三档（High / Balanced / Low，审计 §5.4）----
 // 档位内容（审计建议值，见 applyTier）：
-//   High：DPR ladder 首档（min(DPR,2)）、弧线、星空 900 点、全部标签、玻璃 live 每帧；
-//   Balanced：DPR 1.5、弧线保留、星空 900 点、标签全量（碰撞淡出保持）、玻璃 live
+//   High：DPR ladder 首档（min(DPR,2)）、弧线、星空全量、全部标签、玻璃 live 每帧；
+//   Balanced：DPR 1.5、弧线保留、暗星减量、标签全量（碰撞淡出保持）、玻璃 live
 //     （引擎无“隔帧重绘”参数，Balanced 的玻璃与 High 同为 live，见 §3.8 注）；
-//   Low：DPR 1、弧线隐藏、星空降为 300 点、标签不裁剪（手机端标签专项：33 个精灵开销可忽略，裁剪只会让国家名成片消失）、玻璃 live 降为
+//   Low：DPR 1、弧线隐藏、仅保留亮星和部分暗星、标签不裁剪（手机端标签专项：33 个精灵开销可忽略，裁剪只会让国家名成片消失）、玻璃 live 降为
 //     非 live（120ms 节奏——引擎只有布尔 live，没有“暂停”参数，见 applyTier 注）。
 // 判定：最近 60 帧平均帧率 fps60（见 perf 块注释）；阈值是初值，未经真机验证，
 // 待真机基线再定。帧率目标（60Hz→60、90Hz→90、120Hz→120、144Hz→144）是任务书
@@ -111,7 +117,7 @@ const TIER_FPS_HIGH = 55; // ≥55 FPS → High 档位区间
 const TIER_FPS_LOW = 30; // <30 FPS → Low 档位区间；30–55 → Balanced 档位区间
 const TIER_DOWN_STREAK = 3; // 降档：连续 3 秒处在更低档位区间（降档快）
 const TIER_UP_STREAK = 10; // 升档：连续 10 秒处在更高档位区间（升档比降档慢，防反复横跳）
-const LOW_STAR_COUNT = 300; // Low 档星空点数（暗星层 setDrawRange 截到 300，亮星层隐藏）
+
 
 // 窄屏 fit 距离与标签可见性纯逻辑见 labelVisibility.ts（手机端标签专项：
 // 聚合阈值随 fit 缩放、球边误杀修复、碰撞间距随屏宽收紧）。
@@ -412,7 +418,7 @@ function tryBlueMarble(map: THREE.CanvasTexture, size: number, grid: boolean, wa
   };
 }
 
-export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, layers, spaceView = false, iss, rotationSpeed = 1, detailOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
+export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, layers, spaceView = false, onAuroraStatus, iss, rotationSpeed = 1, detailOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   // R-11：WebGL 初始化失败（无 WebGL2/驱动异常）时，effect 里抛错不会被
   // 错误边界捕获——改成记 state、在渲染阶段 throw，边界才能兜底显示。
@@ -535,18 +541,11 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       lastFrameNow: number;
       history: { tier: QualityTier; fps60: number; at: number }[];
     };
-    /** 星空两层（2.0 第三阶段建，第五阶段持有引用以便 Low 档降点）：
-        暗星 860 点（setDrawRange 截到 300）、亮星 40 点（Low 档隐藏）。 */
     cloud: THREE.Mesh;
     /** 悬停标记时自转减速（不暂停）：hover 候选/显示期间为 true */
     hoverSlow: boolean;
     /** 选中标记精灵（呼吸脉动用），标记重建时更新 */
     selMarker: THREE.Sprite | null;
-    dimStars: THREE.Points;
-    brightStars: THREE.Points;
-    /** 亮星层材质（2.0 第三阶段）：animate 渲染分支里做轻微透明度脉动；
-        减速模式下固定 0.8 不闪烁。 */
-    brightStarMat: THREE.PointsMaterial | null;
     raf: number;
   } | null>(null);
   const propsRef = useRef({ channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, onSelect, onEmptyClick, onHover, onQualityTier });
@@ -628,6 +627,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         }));
         scene.add(pendingMarker);
       }
+      if (moon.texture.image) renderer.initTexture(moon.texture);
       renderer.compile(scene,camera);
       renderer.render(scene,camera);
       pendingMarker?.removeFromParent();
@@ -655,12 +655,15 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     // 太阳方向取直射点在球体局部坐标的方向，uniform 每分钟更新；
     // 片元按 dot(局部法线, sunDir) 平滑压暗夜面并叠加灯光纹理。
     // 用局部法线而非世界法线：拖动旋转是视角变化，晨昏线应钉在地表上。
-    const sunLocal = () => {
-      const sp = subsolarPoint(new Date());
-      return latLonToVec3(sp.lat, sp.lon, 1).normalize();
+    const solarVector = (utc:number,target:THREE.Vector3) => {
+      const sp=subsolarPoint(new Date(utc));
+      return latLonToVec3Into(sp.lat,sp.lon,1,target);
     };
-    const sunUniform = { value: sunLocal() };
-    let lastSun=Date.now();
+    // Interpolate two UTC samples across the minute and across the date line.
+    let minute=Math.floor(Date.now()/60000)*60000;
+    const sunA=solarVector(minute,new THREE.Vector3());
+    const sunB=solarVector(minute+60000,new THREE.Vector3());
+    const sunUniform = { value: sunA.clone() };
     const daylight = { value: +propsRef.current.layers.daylight };
     dir.position.copy(sunUniform.value);
     const nightUniform = { value: emptyMask() };
@@ -668,7 +671,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const cloudShadowTexture = { value: emptyMask() };
     const cloudOffset = { value: 0 };
     const sunTimer = window.setInterval(() => {
-      if (propsRef.current.layers.daylight && !document.hidden) invalidate.current();
+      if (!document.hidden && (propsRef.current.layers.daylight || propsRef.current.layers.moon || propsRef.current.layers.aurora)) invalidate.current();
     }, 60000);
     const thinAir = atmosphereMode(window.location.search) === "thin";
     globeMat.customProgramCacheKey = () => thinAir ? "polyglobe-globe-thin" : "polyglobe-globe";
@@ -821,59 +824,14 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const heat=heatPoints();
     group.add(heat.points);
 
-    // 星空背景（2.0 第三阶段）：点数不变（仍 900 点），分两层——
-    // 860 颗暗星：逐点亮度分级（vertexColors，0.45–0.85 的蓝白），尺寸 0.055；
-    // 40 颗亮星：尺寸 0.13、近白，透明度轻微脉动（0.65–0.9，周期约 5.6 秒），
-    // 只在渲染帧里更新（animate 的渲染分支）：自转/聚焦时闪烁，静止时定格，
-    // 不为闪烁单独破静态停渲。Draw Calls +1（星空 1 → 2）。
-    const starPos: number[] = [];
-    const starCol: number[] = [];
-    const brightPos: number[] = [];
-    // 恰好 40 颗亮星：先抽 40 个不重复下标，再分层
-    const brightIdx = new Set<number>();
-    const starCount=mobile?300:900;
-    while (brightIdx.size < starCount/25) brightIdx.add(Math.floor(Math.random()*starCount));
-    for (let i=0;i<starCount;i++) {
-      const v = new THREE.Vector3(
-        Math.random() * 2 - 1,
-        Math.random() * 2 - 1,
-        Math.random() * 2 - 1,
-      )
-        .normalize()
-        .multiplyScalar(18 + Math.random() * 22);
-      if (brightIdx.has(i)) {
-        brightPos.push(v.x, v.y, v.z);
-      } else {
-        starPos.push(v.x, v.y, v.z);
-        const b = i%5===0?.33:.15;
-        starCol.push(b * 0.82, b * 0.88, b);
-      }
-    }
-    const dimGeo = new THREE.BufferGeometry();
-    dimGeo.setAttribute("position", new THREE.Float32BufferAttribute(starPos, 3));
-    dimGeo.setAttribute("color", new THREE.Float32BufferAttribute(starCol, 3));
-    // 2.0 第五阶段：持有两层星空的引用，Low 档降点时用 setDrawRange / visible，
-    // 不重建几何体。
-    const dimStars = new THREE.Points(
-      dimGeo,
-      new THREE.PointsMaterial({
-        vertexColors: true,
-        size: 1, sizeAttenuation:false,
-        transparent: true,
-        opacity: 0.75,
-      }),
-    );
-    scene.add(dimStars);
-    const brightGeo = new THREE.BufferGeometry();
-    brightGeo.setAttribute("position", new THREE.Float32BufferAttribute(brightPos, 3));
-    const brightStarMat = new THREE.PointsMaterial({
-      color: 0xeaf2ff,
-      size: 1.8, sizeAttenuation:false,
-      transparent: true,
-      opacity: 0.8,
-    });
-    const brightStars = new THREE.Points(brightGeo, brightStarMat);
-    scene.add(brightStars);
+    const sky=starField(mobile);
+    const moon=lunarBody(mobile,()=>invalidate.current());
+    const aurora=polarLight(RADIUS,mobile,sunUniform,()=>invalidate.current(),label=>onAuroraStatus?.(label));
+    scene.add(sky.points,moon.mesh);
+    group.add(aurora.mesh);
+    if (propsRef.current.layers.moon) moon.load();
+    const skyShift=sky.uniforms.shift.value;
+    let densityTarget=1;
 
     const markerGroup = new THREE.Group();
     const labelGroup = new THREE.Group();
@@ -958,9 +916,6 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       },
       hoverSlow: false,
       selMarker: null as THREE.Sprite | null,
-      dimStars,
-      brightStars,
-      brightStarMat,
       raf: 0,
     };
     stateRef.current = st;
@@ -1374,13 +1329,14 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
 
     // ---- 动画循环 ----
     const timer = new THREE.Timer();
-    let dx = 0, dy = 0;
+    let dx = 0, dy = 0, skyX = 0, skyY = 0;
     const endArrival = () => {
       if (!opening) return;
       opening = false;
       pendingMarker?.material.dispose();
       pendingMarker = undefined;
       frame = settled;
+      skyShift.set(0,0);
       group.scale.setScalar(1);
       camera.position.z = st.targetDist;
       st.lastLabelKey = null;
@@ -1403,12 +1359,15 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         const box = mount.getBoundingClientRect();
         dx = innerWidth/2 - box.left - box.width/2;
         dy = innerHeight/2 - box.top - box.height/2;
+        skyX=-2*dx/Math.max(1,box.width);
+        skyY=2*dy/Math.max(1,box.height);
         root.dataset.arrival = "running";
         performance.mark("earth-start");
       }
       const elapsed = now-start;
       if (elapsed >= INTRO_MS) { finish(); return; }
       frame = arrival(elapsed);
+      skyShift.set(skyX*frame.center,skyY*frame.center);
       group.scale.setScalar(frame.scale);
       camera.position.z = st.targetDist * frame.distance;
       st.lastLabelKey = null;
@@ -1730,7 +1689,21 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         now - st.lastInteract > 3000 &&
         now > st.holdUntil;
       const movingDrag = st.dragging && now - st.lastMoveTime < DRAG_SETTLE_MS;
-      const active = opening || wasFocusing || wasInertial || movingDrag || rotating || zooming;
+      const utc=Date.now();
+      if(utc<minute||utc>=minute+60000){
+        minute=Math.floor(utc/60000)*60000;
+        solarVector(minute,sunA);
+        solarVector(minute+60000,sunB);
+      }
+      sunUniform.value.lerpVectors(sunA,sunB,(utc-minute)/60000).normalize();
+      if(p.layers.moon) moon.load();
+      aurora.setEnabled(!!p.layers.aurora);
+      const moonFade=moon.update(utc,sunUniform.value,camera,!!p.layers.moon,frame.moon,dt,st.reducedMotion,skyShift);
+      const auroraFade=aurora.update(utc,dt,st.reducedMotion,frame.aurora);
+      const density=sky.uniforms.density;
+      const changingSky=density.value!==densityTarget;
+      density.value=st.reducedMotion?densityTarget:density.value+THREE.MathUtils.clamp(densityTarget-density.value,-dt,dt);
+      const active = moonFade || auroraFade || changingSky || opening || wasFocusing || wasInertial || movingDrag || rotating || zooming;
       const targetRegion=clusterRef.current?0:1;
       const targetDetail=camera.position.z<5.5 || (p.selectedId && p.selectedId!=="global")?1:0;
       const fading=region!==targetRegion || detail!==targetDetail;
@@ -1762,8 +1735,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         const inSpace = spaceViewRef.current;
         spaceOptics.value = +inSpace;
 
-        dimStars.material.opacity = frame.stars*(inSpace ? .35 : .75);
-        if(st.brightStarMat) st.brightStarMat.opacity = frame.stars*(inSpace ? .26 : .55);
+        sky.uniforms.gain.value=.13+.87*frame.stars;
+        sky.uniforms.dpr.value=renderer.getPixelRatio();
         if (cloud.visible && !st.reducedMotion) {
           // Resume without jumping across time spent idle or in a background tab.
           if (lastCloudFrame) cloud.material.map!.offset.x += Math.min(now - lastCloudFrame, 100) * .0000006;
@@ -1777,7 +1750,6 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         cloud.material.opacity=.64*frame.clouds;
         daylight.value=+p.layers.daylight*frame.sun;
         if (st.issSprites) st.issSprites.dot.material.opacity=frame.markers;
-        if(daylight.value && Date.now()-lastSun>=60000){sunUniform.value.copy(sunLocal());lastSun=Date.now();}
         dir.position.copy(sunUniform.value);
         dir.intensity=daylight.value*.95;
         const heatKey=p.layers.particles?p.channels:null;
@@ -1845,8 +1817,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     //     （宽高不变，只换 backing store 分辨率）。
     //   弧线：Low 档只改 arcGroup.visible，不销毁合批后的 LineSegments；
     //     恢复时只改回可见性，几何体/材质原样复用。
-    //   星空：Low 档暗星层 setDrawRange(0, 300)（无重建）、亮星层隐藏；
-    //     恢复时 drawRange 回满格（860）、亮星层重新显示。
+    //   星空：仅渐隐暗星，保留固定的亮星参考点。
     //   标签：Low 档不裁剪（手机端标签专项）——33 个精灵开销可忽略，
     //     裁剪只会让国家名成片消失；这里只让脏检查失效重算一次。
     //   玻璃 live：引擎只暴露布尔 live，没有“暂停”/“隔帧”参数（见第二阶段
@@ -1880,10 +1851,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         applyDpr(st.perf.dprLevels[dprIdx]);
       }
       st.arcGroup.visible = propsRef.current.layers.arcs && tier !== "low";
-      const dimGeo = st.dimStars.geometry as THREE.BufferGeometry;
-      const totalStars = (dimGeo.getAttribute("position") as THREE.BufferAttribute).count;
-      dimGeo.setDrawRange(0, tier === "low" ? Math.min(LOW_STAR_COUNT, totalStars) : totalStars);
-      st.brightStars.visible = tier !== "low";
+      densityTarget=tier==="low"?.43:tier==="balanced"?.75:1;
       st.lastLabelKey = null; // 档位变了，标签必须重算一次
       st.dirty = true; // 档位切换后立即渲染一帧，降级效果不拖到下一轮
       propsRef.current.onQualityTier?.(tier);
@@ -1986,6 +1954,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
 
     return () => {
       disposed = true;
+      moon.dispose();
+      aurora.dispose();
       pendingMarker?.material.dispose();
       window.removeEventListener("arrivalend",endArrival);
       window.removeEventListener("orientationchange",onOrientation);
