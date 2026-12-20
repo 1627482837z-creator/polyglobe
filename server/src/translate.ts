@@ -336,6 +336,64 @@ export function isUntranslatableSegment(t: string): boolean {
 }
 
 /**
+ * 推文嵌入段透传（2026-12-20 SA Rugby 橄榄球文翻译失败修复）。
+ *
+ * 正文提取把嵌入推文拆成多段混进正文：合并段（配文 + 📺 Stream
+ * #标签 + 两条 t.co 链接）、配文复述段、Stream 链接段、署名日期行
+ * （— SuperSport Rugby (@SSRugby) December 19, 2026），22 段里占
+ * 9 段。这类段翻译引擎基本原样保留，译文汉字占比跌破质量校验红线，
+ * 四家 provider 全被拦下，正文全有或全无整篇回原文。
+ *
+ * 修法与代码段透传同理：只在翻译入口跳过，原文展示不变，校验阈值
+ * 不动。判定保守：
+ * - 强标记段：署名日期行；或含 t.co 链接且整段不长（≤320 字，
+ *   推文配文量级）——长正文段引用 t.co 不整段跳，只剥链接（见
+ *   translateArticle 的 cleanParas）；
+ * - 配文复述段：与邻近（±3 段内）强标记段互为子串的短段，是提取
+ *   把同一条推文拆开的复述，一并透传；
+ * - 正常正文含 @handle / 普通链接 / 话题标签不触发：没有 t.co、
+ *   不是署名行、也不与强标记段重复，就照常翻译。
+ */
+const TWEET_ATTRIBUTION =
+  /^[—–-]\s*.{1,60}\(@[A-Za-z0-9_]{1,30}\)\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},\s*\d{4}\s*$/;
+const TCO_LINK = /https?:\/\/t\.co\/\S+/i;
+
+export function isTweetEmbedSegment(t: string): boolean {
+  const text = t.trim();
+  if (!text) return false;
+  if (TWEET_ATTRIBUTION.test(text)) return true;
+  return text.length <= 320 && TCO_LINK.test(text);
+}
+
+/** 找出全部推文嵌入段下标：强标记段 + 邻近的配文复述段。 */
+export function tweetEmbedIndexes(paragraphs: string[]): Set<number> {
+  const strong = paragraphs.flatMap((p, i) =>
+    isTweetEmbedSegment(p) ? [i] : [],
+  );
+  const out = new Set(strong);
+  const norm = (t: string) =>
+    t.toLowerCase().replace(/https?:\/\/\S+/g, "").replace(/\s+/g, " ").trim();
+  for (const i of strong) {
+    const base = norm(paragraphs[i]);
+    if (!base) continue;
+    for (let j = Math.max(0, i - 3); j <= Math.min(paragraphs.length - 1, i + 3); j++) {
+      if (out.has(j)) continue;
+      const other = norm(paragraphs[j]);
+      // 复述段是强标记段的子串（配文被拆出单列），或反之；短段才算，
+      // 长正文段即使与推文配文有重叠也不误伤。
+      if (
+        other.length >= 8 &&
+        paragraphs[j].trim().length <= 120 &&
+        (base.includes(other) || other.includes(base))
+      ) {
+        out.add(j);
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * 段内强代码形态剥离（2026-12-12 PPTV 正文翻译失败修复）。
  *
  * 整段代码已有 isUntranslatableSegment 透传，但广告 JS 混进正文段
@@ -1472,12 +1530,16 @@ export async function translateArticle(
   if (sameLang(sourceLang, targetLang)) {
     return { translated: paragraphs, fromCache: false, ok: true, provider: "none" };
   }
-  // 代码段透传 + 段内代码剥离：翻译输入先剥强代码形态片段（原文
-  // paragraphs 不变，展示/失败回原文仍用它）；剥完为空或整段代码
-  // 的段标为透传，后面缓存复检、切块、整篇复检都跳过它。
-  const cleanParas = paragraphs.map((p) => stripInlineCodeJunk(p));
+  // 代码段/推文嵌入段透传 + 段内代码剥离：翻译输入先剥强代码形态
+  // 片段与 t.co 短链（原文 paragraphs 不变，展示/失败回原文仍用它）；
+  // 剥完为空、整段代码或推文嵌入的段标为透传，后面缓存复检、切块、
+  // 整篇复检都跳过它，译文里原样保留。
+  const tweetIdx = tweetEmbedIndexes(paragraphs);
+  const cleanParas = paragraphs.map((p) =>
+    stripInlineCodeJunk(p).replace(/https?:\/\/t\.co\/\S+/gi, "").replace(/\s+/g, " ").trim(),
+  );
   const skipped = cleanParas.map(
-    (p) => !p.trim() || isUntranslatableSegment(p),
+    (p, i) => !p.trim() || tweetIdx.has(i) || isUntranslatableSegment(p),
   );
   const workIndex = new Map<number, number>();
   const workParas: string[] = [];

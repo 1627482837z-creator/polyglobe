@@ -22,6 +22,8 @@ import {
   isPlausibleTranslation,
   isSupportedLang,
   isUntranslatableSegment,
+  isTweetEmbedSegment,
+  tweetEmbedIndexes,
   resetGoogleGatewayForTests,
   resolveChain,
   splitIntoChunks,
@@ -971,6 +973,75 @@ describe("代码段透传与长度比 6.5（2026-12-11）", () => {
     const r = await translateArticle(uniqUrl(), [codeSeg], "en", "zh-Hans");
     expect(r.ok).toBe(true);
     expect(r.translated).toEqual([codeSeg]);
+  });
+});
+
+describe("推文嵌入段透传（2026-12-20 SA Rugby 翻译失败修复）", () => {
+  // 线上实测段落形态：合并段 + 配文复述 + Stream 链接段 + 署名日期行
+  const tweetBlock = [
+    "Canan Moodie finishes a Bulls team try in the corner 🐂🔵 📺 Stream #VURC on DStv: https://t.co/0P0NNhnwKw https://t.co/hCZIkgnZR9",
+    "Canan Moodie finishes a Bulls team try in the corner 🐂🔵",
+    "📺 Stream #VURC on DStv: https://t.co/0P0NNhnwKw https://t.co/hCZIkgnZR9",
+    "— SuperSport Rugby (@SSRugby) December 19, 2026",
+  ];
+  const bodyPara =
+    "The Bulls defeated the Sharks in Durban on Saturday after a two-and-a-half-hour rain delay, ending the hosts' long home winning streak with a performance built on discipline, territory and patience in difficult conditions.";
+
+  test("强标记段：t.co 配文段与署名日期行判定为推文嵌入", () => {
+    expect(isTweetEmbedSegment(tweetBlock[0])).toBe(true);
+    expect(isTweetEmbedSegment(tweetBlock[2])).toBe(true);
+    expect(isTweetEmbedSegment(tweetBlock[3])).toBe(true);
+    // 配文复述段单看不强标记，靠邻近重复关系识别
+    expect(isTweetEmbedSegment(tweetBlock[1])).toBe(false);
+  });
+
+  test("整块识别：合并段、复述段、链接段、署名行全跳过，正文段不误伤", () => {
+    const paras = [bodyPara, ...tweetBlock, bodyPara];
+    expect([...tweetEmbedIndexes(paras)].sort()).toEqual([1, 2, 3, 4]);
+  });
+
+  test("防误删：正常正文含 @handle、普通链接、话题标签不触发", () => {
+    const normal =
+      "The club confirmed on its account @BullsOfficial that tickets for the return fixture would go on sale next week, with details published at https://example.com/tickets and supporters using the #VURC hashtag to share travel plans for the trip to Durban.";
+    expect(isTweetEmbedSegment(normal)).toBe(false);
+    expect(tweetEmbedIndexes([bodyPara, normal, bodyPara]).size).toBe(0);
+    // 长正文段引用 t.co 短链不整段跳（只剥链接进翻译）
+    const longWithTco = `${bodyPara} ${bodyPara} Match footage was shared at https://t.co/abc123XYZ0 after the final whistle.`;
+    expect(longWithTco.length).toBeGreaterThan(320);
+    expect(isTweetEmbedSegment(longWithTco)).toBe(false);
+  });
+
+  const realFetch = globalThis.fetch;
+  let n = 5000;
+  const uniqUrl = () => `https://example.com/article-tweet/${++n}`;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  test("正文：含推文嵌入的文章整篇 ok=true，推文段原样透传且不进翻译请求", async () => {
+    resetGoogleGatewayForTests();
+    const zh =
+      "公牛队周六在德班击败鲨鱼队，比赛因暴雨推迟了两个半小时。客队靠纪律、领地控制和耐心终结了主队漫长的主场连胜，在恶劣条件下打出了成熟的表现。";
+    const sent: string[] = [];
+    globalThis.fetch = (async (input: unknown) => {
+      const url = String(input);
+      if (url.includes("translate.googleapis.com")) {
+        const q = new URL(url).searchParams.get("q")!;
+        sent.push(q);
+        // 合并请求按行返回；单段请求回同一句中文
+        const lines = q.split("\n").map(() => zh);
+        return new Response(JSON.stringify([[[lines.join("\n"), q]]]), { status: 200 });
+      }
+      throw new Error(`桩 fetch 未覆盖的地址：${url}`);
+    }) as typeof fetch;
+    const paras = [bodyPara, ...tweetBlock, bodyPara];
+    const r = await translateArticle(uniqUrl(), paras, "zh-Hans", "en");
+    expect(r.ok).toBe(true);
+    expect(r.translated[0]).toBe(zh);
+    expect(r.translated.slice(1, 5)).toEqual(tweetBlock);
+    expect(r.translated[5]).toBe(zh);
+    expect(sent.join("\n")).not.toContain("t.co");
+    expect(sent.join("\n")).not.toContain("SSRugby");
   });
 });
 
