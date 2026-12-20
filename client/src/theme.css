@@ -885,6 +885,25 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
   pointer-events: none;
 }
 .space-view-caption strong { color: #ecf5ff; font-size: var(--fs-title); }
+.space-view-caption { max-width: calc(100% - 36px); }
+.space-view-caption[data-above] { bottom: auto; top: max(16px, env(safe-area-inset-top)); }
+.space-view-caption[data-above] .solar-archive > div { top: calc(100% + 8px); bottom: auto; }
+@media (max-width: 600px) {
+  .space-view-caption[data-above] { top: calc(54px + max(12px, env(safe-area-inset-top))); }
+}
+.solar-archive { pointer-events: auto; width: fit-content; }
+.solar-archive summary { cursor: pointer; color: #f5d6a0; padding: 5px 0; }
+.solar-archive > div {
+  position: absolute; bottom: calc(100% + 8px); left: 0;
+  box-sizing: border-box; width: min(302px, 100vw - 38px);
+  max-height: max(84px, 100dvh - 218px); overflow-y: auto; overscroll-behavior: contain;
+  padding: 14px; line-height: 1.55; border-radius: 12px;
+  background: #080e17f7; border: 1px solid #293748; color: #c1ccda;
+}
+.solar-archive p { margin: 6px 0; }
+.solar-archive img { display: block; width: 100%; height: auto; margin: 10px 0; border-radius: 6px; }
+.solar-archive a { color: #ffd793; text-underline-offset: 3px; }
+.solar-archive span, .solar-archive small { display: block; }
 .polar-status {
   position: absolute; z-index: 2; left: 50%; top: 54px; transform: translateX(-50%);
   padding: 3px 9px; background: rgb(2 8 15 / .76); border-radius: 5px;

@@ -1,5 +1,8 @@
 import { starField } from "./starField";
-import { solarDisc } from "./sunDisc";
+import { solarDisc, type SolarSource } from "./sunDisc";
+import hmiLarge from "./sdo-hmi-2014-1024.webp?url";
+import hmiSmall from "./sdo-hmi-2014-512.webp?url";
+import nightLarge from "./viirs-2016-4k.webp?url";
 import { lunarBody } from "./moon";
 import { polarLight } from "./aurora";
 import { arrival, INTRO_MS, settled, sunriseShot, projectedEarthRadius, preserveArrivalBeat, sunriseFraming } from "./arrival";
@@ -60,6 +63,8 @@ export type GlobeProps = {
   layers: GlobeLayers;
   spaceView?: boolean;
   onAuroraStatus?: (label:string)=>void;
+  onSolarSource?: (state:SolarSource)=>void;
+  onCaptionPosition?: (top:boolean)=>void;
   iss: { lat: number; lon: number } | null;
   /** 自动旋转速度倍率，默认 1 */
   rotationSpeed?: number;
@@ -421,7 +426,7 @@ function tryBlueMarble(map: THREE.CanvasTexture, size: number, grid: boolean, wa
   };
 }
 
-export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, layers, spaceView = false, onAuroraStatus, iss, rotationSpeed = 1, detailOpen = false, readerOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
+export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, layers, spaceView = false, onAuroraStatus, onSolarSource, onCaptionPosition, iss, rotationSpeed = 1, detailOpen = false, readerOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   // R-11：WebGL 初始化失败（无 WebGL2/驱动异常）时，effect 里抛错不会被
   // 错误边界捕获——改成记 state、在渲染阶段 throw，边界才能兜底显示。
@@ -710,13 +715,13 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           float dusk = duskAt(sunAmt, uDaylight);
           float horizon = 1. - clamp(dot(normal,normalize(vViewPosition)), 0., 1.);
           float rim = pow(horizon, 3.25);
+          float cover = cloudColumn(vGlobeUv,normalize(vLocalNormal),uSunDir,sunAmt);
           {
             vec3 n = normalize(vLocalNormal);
             vec3 eye = normalize(vLocalEye);
             // Replace broad Phong bloom with the solar reflection over water.
             outgoingLight -= reflectedLight.directSpecular;
-            float shadow = 0.;
-            if (sunAmt > .055) shadow = uDaylight * uCloudGain * modelCloudShadow(n,uSunDir,sunAmt);
+            float shadow = uDaylight*uCloudGain*.35*smoothstep(.18,.81,cover)*smoothstep(.055,.24,sunAmt);
             outgoingLight *= (1.-shadow) * mix(1.,mix(.54,1.,smoothstep(-.04,.8,sunAmt)),uDaylight);
             float water = smoothstep(.08,.45,specularStrength);
             // Fresnel-like directional highlight, limited by historical cloud shadow.
@@ -733,8 +738,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           // Low sky radiance keeps unlit coasts distinct from the space background.
           outgoingLight += vec3(.0008,.0019,.0048) * (1. - dayF);
           float lights = texture2D(uNight, vGlobeUv).r;
-          float dark = uDaylight * (1. - smoothstep(-.24,-.026,sunAmt));
-          outgoingLight += vec3(1.,.63,.31) * (.76 * uNightGain * lights * smoothstep(.025,.115,lights) * dark);
+          outgoingLight += cityRadiance(lights,cover,sunAmt,1.-horizon,specularStrength);
           // Short, backlit exposure for the cinematic pass, not the normal globe.
           float dawnBand = pow(horizon, 5.)*smoothstep(.20,.74,sunAmt)*uIntroGrade;
           float luminance = dot(outgoingLight,vec3(.2126,.7152,.0722));
@@ -837,10 +841,15 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     group.add(heat.points);
 
     const sky=starField(mobile);
-    const solar=solarDisc();
+    const compactSun = mobile || size < 4096;
+    onSolarSource?.("model");
+    const solar=solarDisc({compact:compactSun, url:compactSun?hmiSmall:hmiLarge,
+      wake:()=>invalidate.current(),source:state=>onSolarSource?.(state)});
+    const solarFrame={view:observer.view,eyeKm:0,earthRadius:RADIUS,time:0};
+    let captionTop = false;
     const moon=lunarBody(mobile,()=>invalidate.current());
     const aurora=polarLight(RADIUS,mobile,sunUniform,()=>invalidate.current(),label=>onAuroraStatus?.(label));
-    scene.add(sky.points,solar.mesh,moon.mesh);
+    scene.add(sky.points,solar.mesh,solar.body,moon.mesh);
     group.add(aurora.mesh);
     const skyShift=sky.uniforms.shift.value;
     halo.material.uniforms.introRim = introRim;
@@ -984,6 +993,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
             if (img?.width && img?.height && !seen.has(v)) { seen.add(v); bytes += img.width * img.height * ((v as THREE.Texture).format === THREE.RedFormat ? 1 : 4) * 1.33; }
           }
         });
+        const hmi = solar.texture.image as HTMLImageElement | null;
+        if (hmi) bytes += hmi.width*hmi.height*4*4/3;
         return Math.round((bytes / 1048576) * 10) / 10;
       };
       const compute = (arr: number[]) => {
@@ -1769,7 +1780,18 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       orbitChanged = false;
       aurora.setEnabled(!opening && !!p.layers.aurora && clock.live);
       const instantSky = st.reducedMotion || !inSpace;
-      const solarFade=solar.update(observer.sun,camera,(opening || inSpace) && !!p.layers.sun,frame.sun,dt,instantSky,skyShift,opening ? shotSun : undefined);
+      solarFrame.eyeKm=eyeKm;
+      solarFrame.time=now;
+      const solarFade=solar.update(observer.sun,camera,(opening || inSpace) && !!p.layers.sun,frame.sun,dt,instantSky,skyShift,opening ? shotSun : undefined,solarFrame);
+      // Make room for the Sun without changing its astronomical coordinates.
+      // Hysteresis keeps the caption still while dragging near its boundary.
+      const center=solar.mesh.material.uniforms.center.value;
+      const moveCaption=inSpace && solar.body.visible &&
+        center.y < (captionTop ? -.43 : -.58) && center.x < (camera.aspect < .9 ? .65 : -.32);
+      if (captionTop !== moveCaption) {
+        captionTop = moveCaption;
+        onCaptionPosition?.(captionTop);
+      }
       const moonFade=moon.update(observer,eyeKm,camera,inSpace && !!p.layers.moon,frame.moon,dt,instantSky,skyShift);
       const auroraActive=aurora.update(wall,dt,st.reducedMotion,frame.aurora,modalOpen);
       const density=sky.uniforms.density;
@@ -2008,11 +2030,16 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     invalidate.current=()=>{st.dirty=true;startLoop();};
     startLoop();
     const failAsset = () => { if (!disposed && opening) finish(); };
-    const cancelNight = loadMask(nightUrl, 2048, mask => {
+    const nightReady = (mask: THREE.DataTexture) => {
+      mask.anisotropy = Math.min(4,caps.getMaxAnisotropy());
       nightUniform.value.dispose();
       nightUniform.value = mask;
       assetReady('night');
-    },failAsset);
+    };
+    const loadCompactNight = () => loadMask(nightUrl,2048,nightReady,failAsset);
+    let cancelNight = size >= 4096
+      ? loadMask(nightLarge,4096,nightReady,()=>{ if (!disposed) cancelNight=loadCompactNight(); })
+      : loadCompactNight();
     const cancelCloud = loadMask(mobile ? compactCloudsUrl : cloudsUrl, mobile ? 768 : 1536, mask => {
       cloud.material.map?.dispose();
       cloud.material.map = mask;
@@ -2032,6 +2059,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     return () => {
       disposed = true;
       moon.dispose();
+      solar.dispose();
       aurora.dispose();
       pendingMarker?.material.dispose();
       window.removeEventListener("arrivalend",endArrival);

@@ -22,6 +22,8 @@ import {
 } from "./api";
 import type { GlobeLayers, QualityTier } from "./Globe";
 import { spaceViewLayers } from "./spaceView";
+import { SolarArchive } from "./SolarArchive";
+import type { SolarSource } from "./sunDisc";
 import { bands, rateBand, readLayers, readView, viewLink, type Controls } from "./globeV3";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ReaderBody } from "./ReaderBody";
@@ -301,6 +303,8 @@ export default function App() {
   // Transient viewing mode: news filters, drawers, theme and saved layer
   // preferences are not written when entering or leaving.
   const [auroraStatus, setAuroraStatus] = useState("");
+  const [solarSource, setSolarSource] = useState<SolarSource>("model");
+  const [captionTop, setCaptionTop] = useState(false);
   const [spaceView, setSpaceView] = useState(false);
   const renderedLayers = useMemo(() => spaceViewLayers(prefs.layers, spaceView), [prefs.layers, spaceView]);
   useEffect(() => {
@@ -1881,6 +1885,8 @@ export default function App() {
                 layers={renderedLayers}
                 spaceView={spaceView}
                 onAuroraStatus={setAuroraStatus}
+                onSolarSource={setSolarSource}
+                onCaptionPosition={setCaptionTop}
                 iss={issPos}
                 rotationSpeed={prefs.rotationSpeed}
                 detailOpen={detailId !== null}
@@ -1910,8 +1916,9 @@ export default function App() {
             {spaceView ? "退出观景" : "深空观景"}
           </button>
           {spaceView && (
-            <aside className="space-view-caption" aria-label="图层说明">
+            <aside className="space-view-caption" data-above={captionTop || undefined} aria-label="图层说明">
               <strong>地球 · 深空观景</strong>
+              {renderedLayers.sun && <SolarArchive source={solarSource} />}
               {renderedLayers.aurora && auroraStatus && <span role="status" className="polar-status">{auroraStatus}</span>}
               <span>虚拟视角 · 历史云图与夜灯{renderedLayers.sun && renderedLayers.moon ? " · 日月半径 ×5" : renderedLayers.sun ? " · 太阳半径 ×5" : renderedLayers.moon ? " · 月球半径 ×5" : ""}</span>
               <span className="space-view-hint">拖动环绕 · 滚轮或捏合缩放 · Esc 退出</span>
