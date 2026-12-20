@@ -5,10 +5,11 @@ const rad = Math.PI/180;
 export function siderealDegrees(time: number) {
   return wrapLongitude(280.46061837 + 360.98564736629 * (time / 86400000 - 10957.5));
 }
-// Geocentric lunar coordinates, principal terms of the lunar series.
-// UTC approximates UT1. Only for the visual environment, not navigation.
+// Truncated lunar series (Meeus, Astronomical Algorithms, ch. 47).
+// Contemporary TT for the orbit, UTC ≈ UT1 for terrestrial longitude.
+// This visual model is not a navigation ephemeris.
 export function sublunarPoint(time: number) {
-  const d = time / 86400000 - 10957.5;
+  const d = (time + 69184) / 86400000 - 10957.5;
   const l = 218.31645 + 13.17639648*d;
   const m = (134.9634 + 13.06499295*d)*rad;
   const f = (93.2721 + 13.22935024*d)*rad;
@@ -16,15 +17,28 @@ export function sublunarPoint(time: number) {
   const solarM = (357.5291 + .98560028*d)*rad;
   const lon = (l + 6.289*Math.sin(m) + 1.274*Math.sin(2*elong-m)
     + .658*Math.sin(2*elong) + .214*Math.sin(2*m)
-    - .186*Math.sin(solarM) - .114*Math.sin(2*f))*rad;
+    - .185*Math.sin(solarM) - .114*Math.sin(2*f)
+    + .059*Math.sin(2*elong-2*m) + .057*Math.sin(2*elong-solarM-m)
+    + .053*Math.sin(2*elong+m) + .046*Math.sin(2*elong-solarM)
+    - .041*Math.sin(solarM-m) - .035*Math.sin(elong)
+    - .030*Math.sin(solarM+m) + .015*Math.sin(2*elong-2*f)
+    - .0125*Math.sin(m+2*f) + .011*Math.sin(m-2*f)
+    + .0107*Math.sin(4*elong-m) + .010*Math.sin(3*m))*rad;
   const lat = (5.128*Math.sin(f) + .280*Math.sin(m+f)
-    + .277*Math.sin(m-f) + .173*Math.sin(2*elong-f))*rad;
+    + .277*Math.sin(m-f) + .173*Math.sin(2*elong-f)
+    + .0554*Math.sin(2*elong-m+f) + .0463*Math.sin(2*elong-m-f)
+    + .0326*Math.sin(2*elong+f) + .0172*Math.sin(2*m+f)
+    + .0093*Math.sin(2*elong+m-f) + .0088*Math.sin(2*m-f)
+    + .0082*Math.sin(2*elong-solarM-f))*rad;
   const ob = (23.43929 - .000000356*d)*rad;
   const ra = Math.atan2(Math.sin(lon)*Math.cos(ob)-Math.tan(lat)*Math.sin(ob),Math.cos(lon));
   const dec = Math.asin(Math.sin(lat)*Math.cos(ob)+Math.cos(lat)*Math.sin(ob)*Math.sin(lon));
   const sidereal = siderealDegrees(time);
   const km = 385001 - 20905*Math.cos(m) - 3699*Math.cos(2*elong-m)
-    - 2956*Math.cos(2*elong) - 570*Math.cos(2*m);
+    - 2956*Math.cos(2*elong) - 570*Math.cos(2*m)
+    + 246*Math.cos(2*m-2*elong) - 205*Math.cos(2*elong-solarM-m)
+    - 171*Math.cos(2*elong+m) - 152*Math.cos(2*elong-solarM)
+    - 130*Math.cos(solarM-m) + 109*Math.cos(elong) + 105*Math.cos(solarM+m);
   return {lon:wrapLongitude(ra/rad-sidereal),lat:dec/rad,km};
 }
 

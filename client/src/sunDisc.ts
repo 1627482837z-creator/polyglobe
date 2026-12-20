@@ -85,7 +85,8 @@ export function solarDisc(options?: Options) {
   }, update(eyeToSun: THREE.Vector3, camera: THREE.PerspectiveCamera,
     enabled: boolean, reveal: number, dt: number, reduced: boolean, shift: THREE.Vector2,
     shot?: { center: THREE.Vector2; gain: number; radiusScale?: number },
-    observer?: {view: THREE.Quaternion; eyeKm: number; earthRadius: number; time: number}) {
+    observer?: {view: THREE.Quaternion; eyeKm: number; earthRadius: number; time: number;
+      scale?: number; offset?: THREE.Vector3}) {
     // Fade the opening disc in its own shot. The real Sun may be on the
     // opposite side, so moving one bright sprite between them clips Earth.
     if (wasCinematic && !shot) visibility = 0;
@@ -117,13 +118,14 @@ export function solarDisc(options?: Options) {
       return delta !== 0;
     }
     const projection = camera.projectionMatrix.elements;
-    center.set(projection[0]*eyeToSun.x/depth, projection[5]*eyeToSun.y/depth).add(shift);
-    const radiusKm = 5 * 695700;
+    center.set(projection[0]*eyeToSun.x/depth-projection[8],
+      projection[5]*eyeToSun.y/depth-projection[9]).add(shift);
+    const radiusKm = (observer?.scale ?? 5) * 695700;
     const radius = radiusKm / depth;
     size.set(radius * projection[0], radius * projection[5]);
     mesh.visible = Math.abs(center.x) <= 1 + 4.6*size.x && Math.abs(center.y) <= 1 + 4.6*size.y;
     const distance = eyeToSun.length();
-    if (observer && camera.position.z > observer.earthRadius) {
+    if (observer && observer.earthRadius > 0 && camera.position.z > observer.earthRadius) {
       const separation = Math.atan2(Math.hypot(eyeToSun.x,eyeToSun.y),depth);
       const horizon = Math.asin(observer.earthRadius / camera.position.z);
       // Suppress the whole corona when the entire photosphere is eclipsed.
@@ -144,7 +146,8 @@ export function solarDisc(options?: Options) {
     body.scale.setScalar(radiusKm*k);
     body.visible = true;
     earthward.copy(eyeToSun);
-    earthward.z += observer?.eyeKm ?? 0;
+    if (observer?.offset) earthward.add(observer.offset);
+    else earthward.z += observer?.eyeKm ?? 0;
     earthward.normalize().negate();
     up.set(0,1,0);
     if (observer) up.applyQuaternion(observer.view);

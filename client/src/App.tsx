@@ -306,15 +306,18 @@ export default function App() {
   const [solarSource, setSolarSource] = useState<SolarSource>("model");
   const [captionTop, setCaptionTop] = useState(false);
   const [spaceView, setSpaceView] = useState(false);
+  const [lunarView, setLunarView] = useState(false);
   const renderedLayers = useMemo(() => spaceViewLayers(prefs.layers, spaceView), [prefs.layers, spaceView]);
   useEffect(() => {
     if (!spaceView) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented) setSpaceView(false);
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (lunarView) setLunarView(false);
+      else setSpaceView(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [spaceView]);
+  }, [spaceView, lunarView]);
   // 抽屉遮罩延迟卸载（2026-12-11 修）：之前遮罩随抽屉状态条件渲染，
   // 关抽屉瞬间卸载、遮罩突然消失，而抽屉本身滑出要 240ms，视觉脱节。
   // 保留挂载 180ms 播 pg-fade-out 再卸载，与抽屉滑出对齐。
@@ -1604,7 +1607,7 @@ export default function App() {
     </div>
   );
 
-  const credits = (
+  const credits = !lunarView && (
     <div className="earth-credits">
       <span title="Natural Earth 海陆边界 · NASA Earth Observatory Blue Marble 2004 年 7 月 · 历史云图模拟漂移，不代表实时天气">NASA · 2002 历史云图</span>{renderedLayers.daylight && " · UTC 日照 · 2016 夜灯"}
     </div>
@@ -1884,6 +1887,8 @@ export default function App() {
                 focus={focus}
                 layers={renderedLayers}
                 spaceView={spaceView}
+                lunarView={spaceView && lunarView}
+                onLunarExit={()=>setLunarView(false)}
                 onAuroraStatus={setAuroraStatus}
                 onSolarSource={setSolarSource}
                 onCaptionPosition={setCaptionTop}
@@ -1909,13 +1914,18 @@ export default function App() {
             aria-pressed={spaceView}
             onClick={() => {
               setHover(null);
+              setLunarView(false);
               setSpaceView((value) => !value);
             }}
           >
             <UiIcon className="space-view-symbol" name={spaceView ? "close" : "orbit"} />
             {spaceView ? "退出观景" : "深空观景"}
           </button>
-          {spaceView && (
+          {spaceView && !lunarView && <button type="button" className="lunar-entry"
+            onClick={()=>setLunarView(true)}>
+            <UiIcon name="moon" /> 探索月球
+          </button>}
+          {spaceView && !lunarView && (
             <aside className="space-view-caption" data-above={captionTop || undefined} aria-label="图层说明">
               <strong>地球 · 深空观景</strong>
               {renderedLayers.sun && <SolarArchive source={solarSource} />}
