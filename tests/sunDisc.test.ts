@@ -18,6 +18,23 @@ test("a fully occulted Sun suppresses its corona and avoids an archive request",
   solar.dispose();
 });
 
+test("a travelling observer sees an off-axis eclipse only when Earth is nearer", () => {
+  const solar=solarDisc(), camera=new PerspectiveCamera(42,1.8,.1,100);
+  camera.position.z=8;
+  const ray=new Vector3(.27,-.09,-1).normalize().multiplyScalar(149597870);
+  const offset=ray.clone().setLength(-25484);
+  const observer={eyeKm:0,offset,earthRadius:6371,view:new Quaternion(),time:0,scale:1,range:62};
+  const show=()=>solar.update(ray,camera,true,1,.016,true,new Vector2(),undefined,observer);
+  show();
+  expect(solar.mesh.visible).toBe(false);
+  expect(solar.body.visible).toBe(false);
+  offset.set(0,0,25484);show();
+  expect(solar.body.visible).toBe(true);
+  offset.copy(ray).setLength(-2*ray.length());show();
+  expect(solar.body.visible).toBe(true);
+  solar.dispose();
+});
+
 test("3D photosphere lies behind the Moon and projects along the S1 ray", () => {
   const solar=solarDisc(), camera=new PerspectiveCamera(42,1.78,.1,100);
   camera.position.z=8;

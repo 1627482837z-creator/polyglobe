@@ -121,8 +121,12 @@ test("opposite views and Earth from the Moon use physical sight lines and shared
     expect(frame.moon.clone().normalize().applyQuaternion(tour.view).z)
       .toBeCloseTo(mode === "near" ? -1 : 1,10);
     if (mode === "earth") {
-      expect(tour.sun.clone().normalize().distanceTo(frame.moonToSun.clone().applyQuaternion(tour.view))).toBeLessThan(1e-10);
-      expect((camera.position.z-group.position.z)/(2*group.scale.x)).toBeCloseTo(frame.moon.length()/earthKm,8);
+      const station=frame.moon.clone().setLength(frame.moon.length()-1.35*lunarKm);
+      const sight=frame.sun.clone().sub(station).normalize().applyQuaternion(tour.view);
+      expect(tour.sun.clone().normalize().distanceTo(sight)).toBeLessThan(1e-10);
+      expect((camera.position.z-group.position.z)/(2*group.scale.x)).toBeCloseTo(station.length()/earthKm,8);
+      expect(tour.moon.length()).toBeCloseTo(1.35*lunarKm,8);
+      expect(tour.moon.z).toBeGreaterThan(0);
     } else {
       const q = tour.view.clone().multiply(lunar.attitude);
       const dir = facing.clone().applyQuaternion(q.clone().invert());

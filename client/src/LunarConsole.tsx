@@ -1,9 +1,13 @@
 import { useLayoutEffect, useState } from "react";
+import { SolarArchive } from "./SolarArchive";
+import type { SolarSource } from "./sunDisc";
+import type { Destination } from "./spaceFlight";
 import { UiIcon } from "./components/UiIcon";
 import { phaseName } from "./lunarFrame";
 import { phaseStops, span, speeds } from "./lunarTime";
 import type { LunarReadout, LunarTour, LunarView } from "./lunarTour";
 import "./lunar.css";
+import "./spaceConsole.css";
 
 const views: [LunarView,string][] = [
   ["near","月球正面"], ["far","月球背面"], ["orbit","地月全景"], ["earth","回望地球"],
@@ -16,23 +20,107 @@ const sources = {
 const pct = (n: number) => (n*100).toFixed(1)+"%";
 const distance = new Intl.NumberFormat("zh-CN",{maximumFractionDigits:0});
 
-export function LunarConsole({tour,onExit}: {tour:LunarTour; onExit?:()=>void}) {
+const names:Record<Destination,string> = {
+  home:"地球", sun:"太阳", near:"月球", far:"月球背面", orbit:"地月全景", earth:"回望地球",
+};
+function Time({s}:{s:LunarReadout}) {
+  const stamp=new Date(s.utc).toISOString();
+  return <span className="sky-time">{s.restoring ? "正在恢复当前时间" : <>
+    <span data-live={s.live}>{s.live?"当前":"演示已暂停"}</span> <time dateTime={stamp}>{stamp.slice(0,10)} {stamp.slice(11,19)} UTC</time>
+  </>}</span>;
+}
+function Journey({s,tour}:{s:LunarReadout;tour:LunarTour}) {
+  const stopped=s.flight==="held";
+  const subject=s.view==="orbit"||s.view==="earth"?"地心":s.view==="sun"?"日心":s.view==="home"?"地心":"月心";
+  const label=stopped?"继续飞行":"暂停飞行";
+  return <section className="sky-flight" data-state={s.flight} aria-label="镜头飞行">
+    <div className="sky-route">
+      <div>
+        <strong>{stopped?"已暂停":s.view==="home"?"返回地球":s.view==="earth"?"飞往回望视角":"飞向"+names[s.view]}</strong>
+        <span>距{subject} {distance.format(s.range)} km</span>
+      </div>
+      <button type="button" className="sky-pause" aria-label={label}
+        onClick={()=>stopped?tour.fly(s.view):tour.interrupt()}>
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+          <path d={stopped ? "M5 2.8v14.4L17 10z":"M4 3h4v14H4zm8 0h4v14h-4z"}/>
+        </svg>{stopped?"继续":"暂停"}
+      </button>
+    </div>
+    <div className="sky-track" role="progressbar" aria-label="镜头过渡" aria-valuenow={Math.round(s.progress*100)}>
+      <i style={{transform:"scaleX("+s.progress+")"}}/>
+    </div>
+    <div className="sky-foot"><Time s={s}/><span>{stopped?"拖动环顾":"镜头演示"}</span></div>
+  </section>;
+}
+function SunView({s,tour,source}:{s:LunarReadout;tour:LunarTour;source:SolarSource}) {
+  const back=s.solarFacing<-.995, front=s.solarFacing>.995;
+  return <section className="sun-observer" aria-label="太阳观察">
+    <aside className="sun-heading">
+      <div className="sun-kicker">距日心 {distance.format(s.range)} km</div>
+      <strong>太阳</strong>
+      <span>{back?"背面 · 程序模拟":front?(source==="hmi"?"朝向地球 · 历史影像":"朝向地球 · 程序模拟"):"自由环绕 · 背面为模拟"}</span>
+      <SolarArchive source={source}/>
+      <Time s={s}/>
+      {!s.live && <button type="button" className="sun-now" onClick={()=>{tour.time.reset(Date.now());tour.invalidate()}}>回到现在</button>}
+    </aside>
+    <div className="sun-look">
+      <div role="group" aria-label="太阳视角">
+        <button type="button" aria-pressed={front} onClick={()=>tour.rotateTo(0,performance.now())}>面向地球</button>
+        <button type="button" aria-pressed={back} onClick={()=>tour.rotateTo(Math.PI,performance.now())}>背面模拟</button>
+      </div>
+      <small>拖动环绕 · 滚轮或捏合缩放</small>
+    </div>
+  </section>;
+}
+
+export default function SpaceConsole({tour,source}:{tour:LunarTour;source:SolarSource}) {
   const [s,set] = useState<LunarReadout>();
   useLayoutEffect(()=>{
     tour.report = set;
     tour.invalidate();
-    return ()=>{ tour.report = undefined; };
+    const escape=(e:KeyboardEvent)=>{
+      if(e.key!=="Escape"||e.defaultPrevented||!tour.active)return;
+      e.preventDefault();
+      const info=document.querySelector<HTMLDetailsElement>(".globe-mount ~ .sky-tools details[open]");
+      if(info){info.open=false;info.querySelector("summary")?.focus();return;}
+      tour.fly("home");
+    };
+    document.addEventListener("keydown",escape);
+    return ()=>{tour.report=undefined;document.removeEventListener("keydown",escape)};
   },[tour]);
-  if (!s) return null;
+  const here=!s||s.view==="home"?"home":s.view==="sun"?"sun":"near";
+  const go=(mode:"home"|"near"|"sun")=>{
+    if(mode===here&&s?.flight==="settled"){
+      if(mode==="sun")tour.rotateTo(0,performance.now());
+      else if(mode==="near")tour.select("near",performance.now());
+      return;
+    }
+    tour.fly(mode);
+  };
+  return <div className="sky-tools" data-target={here}>
+    <nav className="sky-destinations" aria-label="天体探索">
+      <button type="button" data-flight="home" aria-pressed={here==="home"}
+        aria-label={s?"返回地球":"地球"} onClick={()=>go("home")}>
+        <UiIcon name={s?"left":"globe"}/><span>{s&&<span className="sky-back">返回</span>}地球</span>
+      </button>
+      <button type="button" data-flight="near" aria-label="探索月球" aria-pressed={here==="near"}
+        onClick={()=>go("near")}><UiIcon name="moon"/>月球</button>
+      <button type="button" data-flight="sun" aria-label="探索太阳" aria-pressed={here==="sun"}
+        onClick={()=>go("sun")}><UiIcon name="sun"/>太阳</button>
+    </nav>
+    {s && (s.flight!=="settled" ? <Journey s={s} tour={tour}/> :
+      s.view==="sun" ? <SunView s={s} tour={tour} source={source}/> :
+      s.view!=="home" ? <LunarConsole s={s} tour={tour}/> : null)}
+  </div>;
+}
+
+function LunarConsole({s,tour}:{s:LunarReadout;tour:LunarTour}) {
   const near = s.view === "near" || s.view === "far";
   const free = s.free && near;
   const stamp = new Date(s.utc).toISOString();
   const clock = tour.time;
   const act = (run:()=>void) => { run(); tour.invalidate(); };
   return <section className="lunar-ui" aria-label="月球探索">
-    <button type="button" className="lunar-return" onClick={onExit}>
-      <UiIcon name="left"/>返回地球
-    </button>
     <nav className="lunar-views" aria-label="地月视角">
       {views.map(([id,label])=><button type="button" key={id} aria-pressed={s.view===id && !free}
         onClick={()=>tour.select(id,performance.now())}>{label}</button>)}

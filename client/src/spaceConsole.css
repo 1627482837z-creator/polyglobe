@@ -1,0 +1,231 @@
+.sky-scale::before { content: " · "; }
+.sky-tools {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  color: #c7d1dd;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  --sky-pad: max(22px, env(safe-area-inset-left));
+  --sky-top: max(14px, env(safe-area-inset-top));
+  --sky-glass: rgb(10 15 23 / .94);
+  --sky-line: 1px solid #ffffff24;
+  --sky-light: #badfff;
+  pointer-events: none;
+}
+.sky-tools[data-target=sun] { --sky-light: #ffd29c; }
+.sky-tools :is(button,details,select,input) { pointer-events: auto; }
+.sky-tools button {
+  font-family: inherit;
+  cursor: pointer;
+  color: inherit;
+}
+.sky-tools :is(button,summary):focus-visible { outline: 2px solid var(--sky-light); outline-offset: 3px; }
+.sky-destinations, .sun-look [role=group] {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border: var(--sky-line);
+  border-radius: 15px;
+  background: var(--sky-glass);
+  padding: 4px;
+  color: #aebbc9;
+  pointer-events: auto;
+}
+.sky-destinations {
+  position: absolute;
+  z-index: 6;
+  top: var(--sky-top);
+  left: 50%;
+  transform: translateX(-50%);
+}
+.sky-destinations button, .sun-look button, .sky-pause, .sun-now {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  min-width: 92px;
+  border: 0;
+  border-radius: 10px;
+  gap: 7px;
+  font-size: 13px;
+  letter-spacing: .015em;
+  background: transparent;
+  white-space: nowrap;
+  transition: color .19s, background .24s;
+}
+.sky-destinations button[aria-pressed=true], .sun-look button[aria-pressed=true] {
+  background: #ffffff19;
+  color: #f3f6fa;
+  box-shadow: inset 0 0 0 1px #ffffff0a;
+}
+.sky-destinations [aria-pressed=true] svg { color: var(--sky-light); }
+.sky-destinations [data-flight=sun] svg { color: #edbe83; }
+.sky-destinations [data-flight=sun][aria-pressed=true] { background:#f8b15a24; color:#ffdaac; }
+.sky-destinations [data-flight=near][aria-pressed=true] { color:#e3edf9; }
+.sky-tools :is(.sky-flight,.sun-look) {
+  position: absolute;
+  bottom: max(28px,env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+}
+.sky-flight {
+  background: var(--sky-glass);
+  border: var(--sky-line);
+  border-radius: 18px;
+  width: min(402px,100% - 30px);
+  padding: 12px 17px 15px;
+  pointer-events: auto;
+}
+.sky-route, .sky-foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.sky-route > div { display: grid; gap: 3px; }
+.sky-route strong { font-size: 16px; font-weight: 560; color: #f1f5fb; }
+.sky-route span { font-size: 12px; color: #afbac9; }
+.sky-tools .sky-pause { min-width: 78px; background: #ffffff13; color: #e9eef4; }
+.sky-track { height: 2px; border-radius: 2px; background: #3a424c; margin: 12px 0; overflow: hidden; }
+.sky-track i { display: block; height: 100%; background: var(--sky-light); transform-origin: left; transition: transform 88ms linear; }
+.sky-foot, .sky-time { font-size: 11px; color: #9cabbc; }
+.sky-time time { white-space: nowrap; }
+.sky-time span { color: #edc288; margin-right: 3px; }
+.sky-time span[data-live=true] { color: #99e1c5; }
+.sky-tools .lunar-views {
+  top: calc(max(13%,90px) + 184px);
+  left: var(--sky-pad);
+  transform: none;
+  display: grid;
+  grid-template-columns: repeat(2,1fr);
+  width: 185px;
+  padding: 4px;
+}
+.sky-tools .lunar-views button { padding: 0 6px; font-size: 12px; }
+.sky-tools .lunar-heading { z-index: 1; }
+.sun-heading {
+  position: absolute;
+  top: max(13%,90px);
+  left: var(--sky-pad);
+  display: grid;
+  justify-items: start;
+  line-height: 1.45;
+  gap: 6px;
+  text-shadow: 0 1px 4px #000, 0 0 10px #000;
+}
+.sun-observer { position: absolute; inset: 0; }
+.sun-kicker { font-size: 12px; letter-spacing: .035em; }
+.sun-heading strong { color: #fff3de; font-size: clamp(23px,2vw,32px); font-weight: 560; }
+.sun-heading .solar-archive { position: relative; z-index: 2; }
+.sun-heading .solar-archive summary { font-size: 12px; }
+.sun-heading .solar-archive > div {
+  top: calc(100% + 6px);
+  bottom: auto;
+  max-height: min(50dvh,450px);
+  width: min(316px,100vw - 36px);
+  overscroll-behavior: contain;
+  text-shadow: none;
+}
+.sun-heading .sky-time { font-size: 12px; }
+.sun-heading .sun-now { color: #ffdaa4; border: var(--sky-line); background: var(--sky-glass); }
+.sun-look { display: grid; justify-items: center; gap: 9px; }
+.sun-look small { font-size: 11px; color: #afbbc9; }
+@media (min-width:781px) and (max-width:980px) and (min-height:546px) {
+  .sky-tools .lunar-views { width: 147px; padding: 3px; }
+  .sky-tools .lunar-views button { padding: 0 3px; }
+  .sun-heading { max-width: 150px; }
+  .sun-heading .sky-time { display: grid; font-size: 11px; }
+  .sun-heading .solar-archive summary { font-size: 11px; }
+}
+@media (min-width:601px) and (max-width:1060px) {
+  .app-space-view .space-view-caption[data-above] { top: calc(55px + max(14px, env(safe-area-inset-top))); }
+}
+/* Keep the source and scale legible in the shoulder of a short viewport.
+   On a phone the alternate (upper) caption sits below the destination bar. */
+@media (max-width:1060px) {
+  .app-space-view .space-view-caption {
+    gap: 2px;
+    padding: 5px 7px;
+    font-size: 11px;
+    line-height: 1.35;
+    text-wrap: balance;
+  }
+  .space-view-caption .solar-archive summary { padding-block: 4px; }
+  .space-view-caption .solar-archive > div { text-wrap: wrap; font-size: 13px; }
+  .app-space-view .space-view-caption .space-view-hint { display: none; }
+}
+@media (max-width:1060px) and (min-aspect-ratio:4/5) {
+  .app-space-view .space-view-caption { max-width: 174px; }
+  .sky-scale { display: block; }
+  .sky-scale::before { content: none; }
+}
+@media (max-width:1060px) and (max-aspect-ratio:4/5) {
+  .app-space-view .space-view-caption[data-above] > strong { display: none; }
+}
+@media (hover:hover) {
+  .sky-tools :is(.sky-destinations,.sun-look) button:hover,.sky-tools .sky-pause:hover,.sun-now:hover { background: #ffffff25; color: white; }
+}
+@media (max-width:780px) {
+  .sky-tools { --sky-pad: max(14px,env(safe-area-inset-left)); --sky-top: max(12px,env(safe-area-inset-top)); }
+  .sky-tools .lunar-views {
+    top: calc(var(--sky-top) + 54px); left: 50%; transform: translateX(-50%);
+    width: min(450px,100% - 28px); display: flex;
+  }
+  .sky-tools .lunar-views button { padding-inline: 0; }
+  .sun-heading { top: calc(62px + var(--sky-top)); gap: 3px; font-size: 12px; }
+  .sun-heading strong { font-size: 21px; }
+  .sky-tools :is(.sky-flight,.sun-look) { bottom: max(22px,env(safe-area-inset-bottom)); }
+}
+@media (max-width:590px) {
+  .sky-destinations { left: var(--sky-pad); transform: none; width: min(265px,100vw - var(--sky-pad) - 133px); }
+  .sky-destinations button { min-width: 0; flex: 1; padding: 0; font-size: 12px; gap: 4px; }
+  .sky-back { display: none; }
+  .sky-destinations button svg { width: 14px; }
+}
+@media (max-width:359px) {
+  .sky-tools { --sky-pad: max(9px,env(safe-area-inset-left)); }
+  .sky-destinations button svg { display: none; }
+  .sky-flight { padding-inline: 12px; }
+  .sky-foot { gap: 4px; font-size: 10px; }
+}
+@media (max-height:710px) and (max-width:780px) {
+  .sun-heading { gap: 2px 9px; right: 14px; display: flex; flex-wrap: wrap; align-items: center; }
+  .sun-heading .sun-kicker { display: none; }
+  .sun-heading strong { font-size: 18px; }
+  .sun-heading .sky-time { flex-basis: 100%; font-size: 11px; }
+  .sun-heading .solar-archive { position: static; }
+}
+@media (max-height:545px) and (orientation:landscape) {
+  .app-space-view .space-view-caption {
+    left: max(10px,env(safe-area-inset-left));
+    bottom: max(15px,env(safe-area-inset-bottom));
+    max-width: 168px;
+  }
+  .app-space-view .space-view-caption[data-above] { bottom: auto; }
+  .space-view-caption .solar-archive > div { max-height: calc(100dvh - 205px); }
+  .sky-tools { --sky-top: max(12px,env(safe-area-inset-top)); --sky-pad: max(12px,env(safe-area-inset-left)); }
+  .sky-destinations { width: 253px; }
+  .sky-destinations button { min-width: 0; flex: 1; padding: 0; font-size: 12px; gap: 4px; }
+  .sky-back { display: none; }
+  .sky-tools .lunar-views {
+    top: 78px; right: max(12px,env(safe-area-inset-right)); width: 100px;
+    left: auto; transform: none; display: grid; grid-template-columns: auto;
+  }
+  .sky-tools .lunar-views button { font-size: 11px; min-height: 29px; }
+  .sky-tools .lunar-heading { max-width: 185px; }
+  .sun-heading { display: grid; gap: 2px; top: 76px; max-width: 183px; font-size: 11px; }
+  .sun-heading .sky-time, .sun-heading .solar-archive summary { font-size: 10px; }
+  .sun-heading .solar-archive { position: static; }
+  .sun-heading .solar-archive > div { position: fixed; left: 12px; top: 166px; max-height: calc(100dvh - 178px); }
+  .sky-tools .sky-flight { bottom: 12px; padding: 9px 14px; }
+  .sky-track { margin: 7px 0; }
+  .sky-tools .sun-look { bottom: 14px; }
+  .sun-look small { display: none; }
+}
+@media (max-height:710px) and (min-width:781px) and (orientation:landscape) {
+  .sky-tools .lunar-heading { top: 76px; }
+  .sky-tools .lunar-views { top: 76px; right: var(--sky-pad); left: auto; }
+}
+@keyframes sky-settle { from { opacity:0 } to { opacity:1 } }
+@media (prefers-reduced-motion:no-preference) {
+  .sky-tools :is(.sky-flight,.lunar-ui,.sun-observer) { animation: sky-settle .26s ease-out both; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .sky-tools :is(button,.sky-track i) { transition: none; }
+}

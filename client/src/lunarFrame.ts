@@ -67,6 +67,13 @@ export class LunarFrame {
     this.attitude.premultiply(this.q.setFromAxisAngle(y,zeta))
       .premultiply(this.q.setFromAxisAngle(x,-theta))
       .premultiply(this.q.setFromAxisAngle(y,z)).normalize();
+    return this.orient(frame,this.attitude);
+  }
+
+  // A return from demonstration time can transport the attitude together
+  // with the Earth–Moon axis. Rebuild both lighting vectors in that frame.
+  orient(frame: Ephemeris, attitude: Quaternion) {
+    this.attitude.copy(attitude);
     this.pole.copy(y).applyQuaternion(this.attitude);
     this.q.copy(this.attitude).invert();
     this.earth.copy(frame.moon).normalize().negate().applyQuaternion(this.q);

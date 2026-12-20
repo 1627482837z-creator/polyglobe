@@ -8,7 +8,7 @@ export function photosphere(compact: boolean, gain: {value: number}) {
   texture.minFilter = THREE.LinearMipmapLinearFilter;
   const observed = {value: 0};
   const material = new THREE.ShaderMaterial({
-    transparent: true, depthWrite: false, depthTest: true,
+    transparent: true, depthWrite: true, depthTest: true,
     uniforms: {gain, observed, hmi: {value: texture}},
     vertexShader: `
       varying vec3 localN, eyeN, toEye;
