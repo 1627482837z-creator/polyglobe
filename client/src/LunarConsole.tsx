@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef } from "react";
 import { SolarArchive } from "./SolarArchive";
 import type { SolarSource } from "./sunDisc";
 import type { Destination } from "./spaceFlight";
@@ -29,6 +29,29 @@ function Time({s}:{s:LunarReadout}) {
     <span data-live={s.live}>{s.live?"当前":"演示已暂停"}</span> <time dateTime={stamp}>{stamp.slice(0,10)} {stamp.slice(11,19)} UTC</time>
   </>}</span>;
 }
+// Chromium can omit click on the first tap after a long canvas
+// drag. Accept one primary release inside the same control. The compatibility
+// click must not toggle it back. Keyboard and assistive clicks have detail 0.
+function FlightButton({onClick, ...props}: Omit<ComponentPropsWithoutRef<"button">,"onClick"> & {onClick:()=>void}) {
+  const touch=useRef<{id:number; x:number; y:number} | null>(null);
+  return <button {...props}
+    onPointerDown={e=>{
+      touch.current=e.pointerType==="touch" && e.isPrimary ?
+        {id:e.pointerId,x:e.clientX,y:e.clientY} : null;
+    }}
+    onPointerCancel={()=>{touch.current=null;}}
+    onPointerUp={e=>{
+      const p=touch.current;
+      if(!p || p.id!==e.pointerId || Math.hypot(e.clientX-p.x,e.clientY-p.y)>12) return;
+      const b=e.currentTarget.getBoundingClientRect();
+      if(e.clientX>=b.left && e.clientX<=b.right && e.clientY>=b.top && e.clientY<=b.bottom) onClick();
+    }}
+    onClick={e=>{
+      if(!touch.current || e.detail===0) onClick();
+      touch.current=null;
+    }}
+  />;
+}
 function Journey({s,tour}:{s:LunarReadout;tour:LunarTour}) {
   const stopped=s.flight==="held";
   const subject=s.view==="orbit"||s.view==="earth"?"地心":s.view==="sun"?"日心":s.view==="home"?"地心":"月心";
@@ -39,12 +62,12 @@ function Journey({s,tour}:{s:LunarReadout;tour:LunarTour}) {
         <strong>{stopped?"已暂停":s.view==="home"?"返回地球":s.view==="earth"?"飞往回望视角":"飞向"+names[s.view]}</strong>
         <span>距{subject} {distance.format(s.range)} km</span>
       </div>
-      <button type="button" className="sky-pause" aria-label={label}
+      <FlightButton type="button" className="sky-pause" aria-label={label}
         onClick={()=>stopped?tour.fly(s.view):tour.interrupt()}>
         <svg width="16" height="16" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
           <path d={stopped ? "M5 2.8v14.4L17 10z":"M4 3h4v14H4zm8 0h4v14h-4z"}/>
         </svg>{stopped?"继续":"暂停"}
-      </button>
+      </FlightButton>
     </div>
     <div className="sky-track" role="progressbar" aria-label="镜头过渡" aria-valuenow={Math.round(s.progress*100)}>
       <i style={{transform:"scaleX("+s.progress+")"}}/>
@@ -99,14 +122,14 @@ export default function SpaceConsole({tour,source}:{tour:LunarTour;source:SolarS
   };
   return <div className="sky-tools" data-target={here}>
     <nav className="sky-destinations" aria-label="天体探索">
-      <button type="button" data-flight="home" aria-pressed={here==="home"}
+      <FlightButton type="button" data-flight="home" aria-pressed={here==="home"}
         aria-label={s?"返回地球":"地球"} onClick={()=>go("home")}>
         <UiIcon name={s?"left":"globe"}/><span>{s&&<span className="sky-back">返回</span>}地球</span>
-      </button>
-      <button type="button" data-flight="near" aria-label="探索月球" aria-pressed={here==="near"}
-        onClick={()=>go("near")}><UiIcon name="moon"/>月球</button>
-      <button type="button" data-flight="sun" aria-label="探索太阳" aria-pressed={here==="sun"}
-        onClick={()=>go("sun")}><UiIcon name="sun"/>太阳</button>
+      </FlightButton>
+      <FlightButton type="button" data-flight="near" aria-label="探索月球" aria-pressed={here==="near"}
+        onClick={()=>go("near")}><UiIcon name="moon"/>月球</FlightButton>
+      <FlightButton type="button" data-flight="sun" aria-label="探索太阳" aria-pressed={here==="sun"}
+        onClick={()=>go("sun")}><UiIcon name="sun"/>太阳</FlightButton>
     </nav>
     {s && (s.flight!=="settled" ? <Journey s={s} tour={tour}/> :
       s.view==="sun" ? <SunView s={s} tour={tour} source={source}/> :
