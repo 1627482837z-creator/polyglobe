@@ -114,6 +114,24 @@ export class LunarTour {
   flight?: SpaceFlight;
   active = false;
   homeZoom = 1;
+  homeRadius = 5;
+  homeTarget: 1 | 5 = 5;
+  reportHome?: (utc: number, above: boolean) => void;
+  private radiusFrom = 5;
+  private radiusTime = 0;
+  setHomeRadius(target: 1 | 5) {
+    this.homeTarget = target;
+    this.radiusFrom = this.homeRadius;
+    this.radiusTime = 0;
+    this.invalidate();
+  }
+  updateHomeRadius(dt:number,reduced:boolean) {
+    if (this.homeRadius === this.homeTarget) return false;
+    this.radiusTime += dt;
+    const t = reduced ? 1 : T.MathUtils.smootherstep(this.radiusTime,0,.42);
+    this.homeRadius = t === 1 ? this.homeTarget : T.MathUtils.lerp(this.radiusFrom,this.homeTarget,t);
+    return true;
+  }
   mode: Destination = "near";
   free = false;
   realScale = false;
@@ -152,6 +170,8 @@ export class LunarTour {
       this.zoom = this.goal = 1;
       this.changed = true;
       this.homePose(this.pose,camera);
+      // If the scale was changing, take off at the last displayed radius.
+      this.homeRadius = this.homeTarget;
     } else {
       this.pending = undefined;
       group.position.set(0,0,0);
@@ -170,7 +190,7 @@ export class LunarTour {
     p.lens=this.homeZoom;
     p.shift=p.trail=0;
     p.earthScale=1;
-    p.sunScale=p.moonScale=5;
+    p.sunScale=p.moonScale=this.homeRadius;
   }
   // Navigation, including a new destination mid-flight, starts with the
   // last presented frame. Never ask the Earth controls to write a second pose.

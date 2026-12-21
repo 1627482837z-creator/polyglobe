@@ -22,7 +22,7 @@ import {
 } from "./api";
 import type { GlobeLayers, QualityTier } from "./Globe";
 import { spaceViewLayers } from "./spaceView";
-import { SolarArchive } from "./SolarArchive";
+import { useSpaceView } from "./useSpaceView";
 import type { SolarSource } from "./sunDisc";
 import { bands, rateBand, readLayers, readView, viewLink, type Controls } from "./globeV3";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -265,7 +265,7 @@ export default function App() {
   // 栈顶层（阅读→详情→地球→退出）；UI 关闭时 history.back() 同步并
   // 抑制自己触发的那次 popstate；层间直达（如抽屉进详情、阅读进频道）
   // 用 replaceState 换栈顶，不多压历史。重复打开同层不重复 push。
-  type HistoryLayer = "drawer" | "detail" | "reader";
+  type HistoryLayer = "drawer" | "detail" | "reader" | "space";
   const layerStackRef = useRef<HistoryLayer[]>([]);
   const suppressPopRef = useRef(0);
   const readerOpenRef = useRef(false);
@@ -304,19 +304,8 @@ export default function App() {
   // preferences are not written when entering or leaving.
   const [auroraStatus, setAuroraStatus] = useState("");
   const [solarSource, setSolarSource] = useState<SolarSource>("model");
-  const [captionTop, setCaptionTop] = useState(false);
-  const [spaceView, setSpaceView] = useState(false);
-  const [exploring, setExploring] = useState(false);
+  const {spaceView,change:changeSpace,toggle:spaceToggle} = useSpaceView(controls);
   const renderedLayers = useMemo(() => spaceViewLayers(prefs.layers, spaceView), [prefs.layers, spaceView]);
-  useEffect(() => {
-    if (!spaceView) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      setSpaceView(false);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [spaceView]);
   // 抽屉遮罩延迟卸载（2026-12-11 修）：之前遮罩随抽屉状态条件渲染，
   // 关抽屉瞬间卸载、遮罩突然消失，而抽屉本身滑出要 240ms，视觉脱节。
   // 保留挂载 180ms 播 pg-fade-out 再卸载，与抽屉滑出对齐。
@@ -347,6 +336,21 @@ export default function App() {
     suppressPopRef.current += 1;
     try { window.history.back(); } catch { suppressPopRef.current -= 1; }
   }, []);
+  const exitSpace = useCallback(() => {
+    changeSpace(false);
+    popLayerFromUi("space");
+  }, [changeSpace,popLayerFromUi]);
+  useEffect(() => {
+    if (!spaceView) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.repeat ||
+          document.querySelector(".sky-notes[open]")) return;
+      exitSpace();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [spaceView,exitSpace]);
+
   // 桌面悬停迷你对照：国家 id + 标记屏幕坐标（Globe 节流上报，移开传 null）
   const [hover, setHover] = useState<{ id: string; x: number; y: number } | null>(null);
   // 屏闪阶段 A：详情卡/阅读弹窗玻璃改为 frozen（首帧快照冻结复用），不再随
@@ -681,7 +685,9 @@ export default function App() {
       if (suppressPopRef.current > 0) { suppressPopRef.current -= 1; return; }
       const layer = layerStackRef.current.pop();
       if (!layer) return;
-      if (layer === "reader") {
+      if (layer === "space") {
+        changeSpace(false);
+      } else if (layer === "reader") {
         rememberReaderPosition();
         readerOpenRef.current = false;
         articleRequest.current++;
@@ -697,7 +703,7 @@ export default function App() {
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
-  }, [rememberReaderPosition]);
+  }, [rememberReaderPosition,changeSpace]);
   // 阶段3.3：详情打开后滚动定位并临时高亮原条目（全量渲染无虚拟滚动）。
   useEffect(() => {
     if (!highlight || detailId !== highlight.channelId) return;
@@ -1606,7 +1612,7 @@ export default function App() {
     </div>
   );
 
-  const credits = !exploring && (
+  const credits = !spaceView && (
     <div className="earth-credits">
       <span title="Natural Earth 海陆边界 · NASA Earth Observatory Blue Marble 2004 年 7 月 · 历史云图模拟漂移，不代表实时天气">NASA · 2002 历史云图</span>{renderedLayers.daylight && " · UTC 日照 · 2016 夜灯"}
     </div>
@@ -1887,10 +1893,9 @@ export default function App() {
                 layers={renderedLayers}
                 spaceView={spaceView}
                 solarSource={solarSource}
-                onExploring={setExploring}
+                auroraStatus={auroraStatus}
                 onAuroraStatus={setAuroraStatus}
                 onSolarSource={setSolarSource}
-                onCaptionPosition={setCaptionTop}
                 iss={issPos}
                 rotationSpeed={prefs.rotationSpeed}
                 detailOpen={detailId !== null}
@@ -1909,27 +1914,21 @@ export default function App() {
           <button
             type="button"
             className="space-view-toggle"
-            aria-label="深空观景"
+            ref={spaceToggle}
+            aria-label={spaceView ? "退出观景" : "深空观景"}
             aria-pressed={spaceView}
             onClick={() => {
               setHover(null);
-              setExploring(false);
-              setSpaceView((value) => !value);
+              if (spaceView) exitSpace();
+              else {
+                pushLayer("space");
+                changeSpace(true);
+              }
             }}
           >
             <UiIcon className="space-view-symbol" name={spaceView ? "close" : "orbit"} />
             {spaceView ? "退出观景" : "深空观景"}
           </button>
-          {spaceView && !exploring && (
-            <aside className="space-view-caption" data-above={captionTop || undefined} aria-label="图层说明">
-              <strong>地球 · 深空观景</strong>
-              {renderedLayers.sun && <SolarArchive source={solarSource} />}
-              {renderedLayers.aurora && auroraStatus && <span role="status" className="polar-status">{auroraStatus}</span>}
-              <span>虚拟视角 · 历史云图与夜灯{(renderedLayers.sun || renderedLayers.moon) &&
-                <span className="sky-scale">{renderedLayers.sun && renderedLayers.moon ? "日月" : renderedLayers.sun ? "太阳" : "月球"}半径 ×5</span>}</span>
-              <span className="space-view-hint">拖动环绕 · 滚轮或捏合缩放 · Esc 退出</span>
-            </aside>
-          )}
           {!spaceView && renderedLayers.aurora && auroraStatus && <span role="status" className="polar-status">{auroraStatus}</span>}
           <div className="hud">
             {selectedChannel ? (

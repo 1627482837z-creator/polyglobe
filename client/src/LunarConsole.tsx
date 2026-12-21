@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef } from "react";
 import { SolarArchive } from "./SolarArchive";
 import type { SolarSource } from "./sunDisc";
+import { EarthConsole, type SkyProps } from "./EarthConsole";
 import type { Destination } from "./spaceFlight";
 import { UiIcon } from "./components/UiIcon";
 import { phaseName } from "./lunarFrame";
@@ -96,7 +97,8 @@ function SunView({s,tour,source}:{s:LunarReadout;tour:LunarTour;source:SolarSour
   </section>;
 }
 
-export default function SpaceConsole({tour,source}:{tour:LunarTour;source:SolarSource}) {
+export default function SpaceConsole(props:SkyProps) {
+  const {tour,source} = props;
   const [s,set] = useState<LunarReadout>();
   useLayoutEffect(()=>{
     tour.report = set;
@@ -131,6 +133,7 @@ export default function SpaceConsole({tour,source}:{tour:LunarTour;source:SolarS
       <FlightButton type="button" data-flight="sun" aria-label="探索太阳" aria-pressed={here==="sun"}
         onClick={()=>go("sun")}><UiIcon name="sun"/>太阳</FlightButton>
     </nav>
+    {!s && <EarthConsole {...props}/>}
     {s && (s.flight!=="settled" ? <Journey s={s} tour={tour}/> :
       s.view==="sun" ? <SunView s={s} tour={tour} source={source}/> :
       s.view!=="home" ? <LunarConsole s={s} tour={tour}/> : null)}

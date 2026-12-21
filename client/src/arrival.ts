@@ -18,6 +18,22 @@ export function arrival(ms: number) {
     spin:ramp(t,.81,1),
   };
 }
+// With the solar layer off there is no light source for the staged sunrise.
+// Bring the Earth itself out of the loading point on the same UI timeline.
+export function earthArrival(ms: number) {
+  const t = ms / INTRO_MS;
+  return {
+    ...arrival(ms),
+    scale: .006 + .994*ramp(t,.025,.795),
+    surface: ramp(t,.005,.13),
+    air: ramp(t,.018,.22),
+    clouds: ramp(t,.12,.48),
+    lights: ramp(t,.05,.42),
+    sun: 1,
+    point: 1-ramp(t,.048,.135),
+  };
+}
+
 export const settled = arrival(INTRO_MS);
 
 export function sunriseShot(ms: number) {

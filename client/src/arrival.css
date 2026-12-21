@@ -18,6 +18,30 @@ html[data-arrival="waiting"] .globe-mount { opacity:0; }
 html[data-arrival] .globe-loading { visibility:hidden; }
 html[data-arrival] .main, html[data-arrival] .stage { animation: none; }
 html[data-arrived] .stage { animation: none; }
+
+/* Only on the news/space handoff. Both images use a uniform scale about
+   the registered globe, and one remains opaque throughout the dissolve. */
+@keyframes pg-sky-out { to { opacity: 0; transform: var(--pg-to,none); } }
+@keyframes pg-sky-in { from { transform: var(--pg-from,none); } }
+/* A registered frame can be narrower than the viewport. Cover the exposed
+   edge with space, even if the news page underneath uses the light theme. */
+:root[data-space-transition]::view-transition { pointer-events: none; background: #000; }
+:root[data-space-transition]::view-transition-group(root) { animation: none; }
+:root[data-space-transition]::view-transition-image-pair(root) { isolation: auto; }
+:root[data-space-transition]::view-transition-old(root),
+:root[data-space-transition]::view-transition-new(root) {
+  transform-origin: 0 0;
+  mix-blend-mode: normal;
+  animation: pg-sky-in .42s cubic-bezier(.22,.7,.18,1) both;
+}
+:root[data-space-transition]::view-transition-old(root) {
+  z-index: 1;
+  animation-name: pg-sky-out;
+}
+@media (prefers-reduced-motion:reduce) {
+  :root[data-space-transition]::view-transition-old(root),
+  :root[data-space-transition]::view-transition-new(root) { animation: none; }
+}
 html[data-arrival] .app { overflow:clip; }
 
 html[data-arrival] .app {

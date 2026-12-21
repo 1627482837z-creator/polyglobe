@@ -869,28 +869,20 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
   position: fixed; right: var(--space-3); bottom: 0; z-index: 5; pointer-events: none;
   font-size: 10px; line-height: 12px; color: var(--secondary); background: var(--bg);
 }
-.app-space-view .earth-credits { color: #a8bdd5; background: transparent; }
 .space-view-caption {
   position: absolute;
   z-index: 2;
-  left: max(16px, env(safe-area-inset-left));
-  bottom: max(25px, env(safe-area-inset-bottom));
   display: grid;
-  gap: var(--space-1);
-  color: #a8bdd5;
-  padding: 8px 10px;
-  border-radius: var(--radius-sm);
-  background: rgba(2,3,6,.78);
-  font-size: var(--fs-meta);
   pointer-events: none;
 }
-.space-view-caption strong { color: #ecf5ff; font-size: var(--fs-title); }
-.space-view-caption { max-width: calc(100% - 36px); }
-.space-view-caption[data-above] { bottom: auto; top: max(16px, env(safe-area-inset-top)); }
-.space-view-caption[data-above] .solar-archive > div { top: calc(100% + 8px); bottom: auto; }
-@media (max-width: 600px) {
-  .space-view-caption[data-above] { top: calc(54px + max(12px, env(safe-area-inset-top))); }
+.space-view-caption strong { color: #ecf5ff; }
+.sky-load-status {
+  position: absolute; z-index: 5; bottom: max(18px,env(safe-area-inset-bottom)); left: 16px;
+  max-width: min(320px,100% - 32px); margin: 0; padding: 9px 12px; border-radius: 10px;
+  font-size: 13px; line-height: 1.6; color: #c8d9e8; background: #0b141fe6; pointer-events: none;
 }
+@keyframes sky-load-delay { from { visibility: hidden; } to { visibility: visible; } }
+.sky-load-status.waiting { animation: sky-load-delay .01s .45s both; }
 .solar-archive { pointer-events: auto; width: fit-content; }
 .solar-archive summary { cursor: pointer; color: #f5d6a0; padding: 5px 0; }
 .solar-archive > div {
@@ -915,7 +907,6 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
 @media (max-width: 960px) {
   .space-view-toggle { top: auto; bottom: max(12px, env(safe-area-inset-bottom)); }
   .app-space-view .space-view-toggle { top: max(12px, env(safe-area-inset-top)); bottom: auto; }
-  .space-view-hint { display: none; }
 }
 
 /* 文章搜索结果（2026-12-18）：左栏内列命中文章，移动端不横溢 */

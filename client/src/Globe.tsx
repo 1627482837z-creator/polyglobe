@@ -1,4 +1,5 @@
-import { starField } from "./starField";
+import { precessStars, starField } from "./starField";
+import { returnDistance, type NewsPose } from "./spaceView";
 import { solarDisc, type SolarSource } from "./sunDisc";
 import hmiLarge from "./sdo-hmi-2014-1024.webp?url";
 import hmiSmall from "./sdo-hmi-2014-512.webp?url";
@@ -8,8 +9,8 @@ import { LunarFrame } from "./lunarFrame";
 import { LunarTour } from "./lunarTour";
 import { homeLens } from "./spaceFlight";
 import { polarLight } from "./aurora";
-import { arrival, INTRO_MS, settled, sunriseShot, projectedEarthRadius, preserveArrivalBeat, sunriseFraming } from "./arrival";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { arrival, earthArrival, INTRO_MS, settled, sunriseShot, projectedEarthRadius, preserveArrivalBeat, sunriseFraming } from "./arrival";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { bands, type Controls, type View } from "./globeV3";
 import { heatPoints } from "./heatPoints";
 import * as THREE from "three";
@@ -29,7 +30,10 @@ import compactCloudsUrl from "./clouds-2002-768.webp?url";
 import { decodeLandMask, isLandCell, LAND_MASK_W, LAND_MASK_H } from "./landMask";
 import { clusterThresholds, collisionPadding, fitDistance, labelVisibility } from "./labelVisibility";
 
-const SpaceConsole = lazy(() => import("./LunarConsole"));
+const SpaceConsole = lazy(() => import("./LunarConsole").catch(() => ({
+  // A failed optional chunk must not unmount the globe and its saved news pose.
+  default: () => <p className="sky-load-status" role="status">天体导航未能加载。可继续环绕地球，或退出观景后刷新重试。</p>,
+})));
 export type GlobeChannel = {
   id: string;
   name: string;
@@ -67,10 +71,9 @@ export type GlobeProps = {
   layers: GlobeLayers;
   spaceView?: boolean;
   solarSource?: SolarSource;
-  onExploring?: (away: boolean) => void;
+  auroraStatus?: string;
   onAuroraStatus?: (label:string)=>void;
   onSolarSource?: (state:SolarSource)=>void;
-  onCaptionPosition?: (top:boolean)=>void;
   iss: { lat: number; lon: number } | null;
   /** 自动旋转速度倍率，默认 1 */
   rotationSpeed?: number;
@@ -288,7 +291,7 @@ export function isEuropeCluster(lat: number, lon: number): boolean {
   return lat >= 35 && lat <= 62 && lon >= -12 && lon <= 32;
 }
 
-function makeGlobeTexture(anisotropy: number, grid: boolean): THREE.CanvasTexture {
+function makeGlobeTexture(anisotropy: number): THREE.CanvasTexture {
 
   const W = 512, H = W/2;
   const c = document.createElement("canvas");
@@ -355,7 +358,6 @@ function makeGlobeTexture(anisotropy: number, grid: boolean): THREE.CanvasTextur
   southIce.addColorStop(1, "rgba(222, 238, 248, 0.76)");
   ctx.fillStyle = southIce;
   ctx.fillRect(0, iceY(-64), W, H - iceY(-64));
-  if (grid) drawGraticule(ctx, W, H);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
@@ -365,74 +367,35 @@ function makeGlobeTexture(anisotropy: number, grid: boolean): THREE.CanvasTextur
   return tex;
 }
 
-function drawGraticule(ctx: CanvasRenderingContext2D, W: number, H: number) {
-  ctx.strokeStyle = "rgba(155,208,235,0.095)";
-  ctx.lineWidth = 1;
-  for (let lon = -180; lon <= 180; lon += 15) {
-    const x = ((lon + 180) / 360) * W;
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, H);
-    ctx.stroke();
-  }
-  for (let lat = -75; lat <= 75; lat += 15) {
-    const y = ((90 - lat) / 180) * H;
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(W, y);
-    ctx.stroke();
-  }
-  // 赤道加粗
-  ctx.strokeStyle = "rgba(155,208,235,0.15)";
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(0, H / 2);
-  ctx.lineTo(W, H / 2);
-  ctx.stroke();
-}
-
 // Blue Marble: Next Generation, July 2004, NASA Earth Observatory.
 // Tag only the loaded color image. The procedural fallback retains its original encoding.
-function tryBlueMarble(map: THREE.CanvasTexture, size: number, grid: boolean, wake: () => void, failed: () => void) {
+function tryBlueMarble(map: THREE.CanvasTexture, size: number, wake: () => void, failed: () => void) {
   const image = new Image();
   image.fetchPriority = 'high';
   const canvas = map.image as HTMLCanvasElement;
-  let ready = false;
-  const repaint = () => {
-    if (!ready) return;
+  image.onload = () => {
+    if (image.naturalWidth !== size || image.naturalHeight !== size / 2) return failed();
+    map.dispose(); // Release a fallback allocation if interaction started before load.
+    canvas.width = size;
+    canvas.height = size/2;
     const { width, height } = canvas;
-    if (image.naturalWidth !== width || image.naturalHeight !== height) return;
     const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    if (!ctx) return failed();
     // Sphere UV zero is 90° W. The unshifted NASA image starts at 180° W.
     ctx.drawImage(image, -width / 4, 0);
     ctx.drawImage(image, 3 * width / 4, 0);
-    if (grid) drawGraticule(ctx, width, height);
     map.colorSpace = THREE.SRGBColorSpace;
     map.needsUpdate = true;
     wake();
   };
-  image.onload = () => {
-    if (image.naturalWidth !== size || image.naturalHeight !== size / 2) return failed();
-    map.dispose(); // release a fallback allocation if interaction started before load
-    canvas.width = size;
-    canvas.height = size/2;
-    ready = true;
-    repaint();
-  };
   image.onerror = failed;
   image.src = size === 8192 ? surface8 : size === 4096 ? surface4 : surface2;
   return {
-    setGrid(next: boolean) {
-      if (next === grid) return;
-      grid = next;
-      repaint(); // same CanvasTexture, no additional GPU allocation
-    },
-    dispose() { image.onload = image.onerror = null; ready = false; },
+    dispose() { image.onload = image.onerror = null; },
   };
 }
 
-export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, layers, spaceView = false, solarSource = "model", onExploring, onAuroraStatus, onSolarSource, onCaptionPosition, iss, rotationSpeed = 1, detailOpen = false, readerOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
+export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, layers, spaceView = false, solarSource = "model", auroraStatus, onAuroraStatus, onSolarSource, iss, rotationSpeed = 1, detailOpen = false, readerOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   // R-11：WebGL 初始化失败（无 WebGL2/驱动异常）时，effect 里抛错不会被
   // 错误边界捕获——改成记 state、在渲染阶段 throw，边界才能兜底显示。
@@ -440,9 +403,12 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
   // 欧洲聚合：相机拉远（z>7.8）时欧洲标记聚合为一簇，拉近（z<7.2）展开（迟滞防抖）
   const clusterRef = useRef(initialView?.cluster ?? false);
   const invalidate = useRef(()=>{});
-  const setSurfaceGrid = useRef<((grid: boolean) => void) | null>(null);
+  const switchMode = useRef<((space: boolean) => void) | null>(null);
   const spaceViewRef = useRef(spaceView);
-  spaceViewRef.current = spaceView;
+  useLayoutEffect(() => {
+    spaceViewRef.current = spaceView;
+    switchMode.current?.(spaceView);
+  }, [spaceView]);
   const [tourControl, setTourControl] = useState<LunarTour | null>(null);
   const observers = useRef({highlight,onHemisphere});
   observers.current = {highlight,onHemisphere};
@@ -657,7 +623,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     terrain.anisotropy = Math.min(4,caps.getMaxAnisotropy());
     // 地球本体
     const globeMat = new THREE.MeshPhongMaterial({
-      map: makeGlobeTexture(renderer.capabilities.getMaxAnisotropy(),!spaceViewRef.current),
+      map: makeGlobeTexture(renderer.capabilities.getMaxAnisotropy()),
       // 海洋镜面、陆地哑光：specularMap 海洋亮陆地黑
       specularMap: makeSpecularTexture(),
       normalMap: terrain,
@@ -675,7 +641,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     setTourControl(tour);
     const ephemeris = new Ephemeris().update(Date.now());
     const observer = new SkyObserver();
-    const skyOrigin = new THREE.Quaternion();
+    const precession = new THREE.Quaternion();
+    const newsSky = new THREE.Quaternion();
     let observing = false, orbitChanged = false;
     const sunUniform = { value: ephemeris.sunEarthFixed.clone() };
     const daylight = { value: +propsRef.current.layers.daylight };
@@ -712,6 +679,20 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           "#include <common>",
           "#include <common>\nvarying vec3 vLocalNormal;\nvarying vec3 vLocalEye;\nvarying vec2 vGlobeUv;\nuniform vec3 uSunDir;\nuniform float uDaylight; uniform sampler2D uNight;\nuniform float uSpaceOptics;\nuniform sampler2D uCloudMask;\nuniform float uCloudOffset; uniform float uReveal, uNightGain, uCloudGain, uIntroGrade;\n" + solarShading + spaceSurface,
         )
+        .replace("#include <map_fragment>", `
+          #include <map_fragment>
+          // Keep the same texture allocation on both sides of the transition.
+          // The 15° grid is a screen-filtered overlay on the news view only.
+          if (uSpaceOptics < .5) {
+            vec2 cell = vGlobeUv * vec2(24.,12.);
+            vec2 width = max(fwidth(cell),vec2(.00001));
+            vec2 dist = abs(fract(cell+.5)-.5)/width;
+            vec2 lines = (1.-smoothstep(vec2(.05),vec2(.85),dist)) *
+                         (1.-smoothstep(vec2(.09),vec2(.3),width));
+            float grid = max(lines.x,lines.y*mix(1.,1.5,step(abs(cell.y-6.),.5)));
+            diffuseColor.rgb = mix(diffuseColor.rgb, vec3(.32,.63,.83), grid*.031);
+          }
+        `)
         .replace("#include <specularmap_fragment>", `
           float specularStrength = 1.;
           #ifdef USE_SPECULARMAP
@@ -853,6 +834,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     group.add(heat.points);
 
     const sky=starField(mobile);
+    if (spaceViewRef.current) void sky.deepen(()=>invalidate.current());
     const compactSun = mobile || size < 4096;
     onSolarSource?.("model");
     const solar=solarDisc({compact:compactSun, url:compactSun?hmiSmall:hmiLarge,
@@ -959,7 +941,26 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       st.targetDist=camera.position.z=THREE.MathUtils.clamp(initialView.z,minZoomDist(camera.aspect),MAX_DIST);
       st.holdUntil=performance.now()+HOLD_AFTER_FOCUS_MS;
     }
+    // News rotation is intentionally independent of this fixed equatorial sky.
+    observer.orient(group.rotation.x,group.rotation.y,ephemeris.angle);
+    newsSky.multiplyQuaternions(observer.view,precessStars(Date.now(),precession));
+    sky.points.quaternion.copy(newsSky);
     if(controls) controls.current={
+      disk:()=>{
+        if(tour.active || opening) return;
+        const rect = mount.getBoundingClientRect();
+        return {x:rect.left+rect.width/2, y:rect.top+rect.height/2,
+          radius:rect.height*.5*projectedEarthRadius(RADIUS,camera.position.z,camera.zoom,camera.fov)};
+      },
+      present:()=>{
+        // View transitions suspend the next paint. Draw the new pose into the
+        // resized buffer in this task, before the browser captures the result.
+        if (document.hidden || !ioVisible || opening) return;
+        cancelAnimationFrame(st.raf);
+        window.clearTimeout(wakeTimer);
+        st.dirty = true;
+        animate(performance.now());
+      },
       read:()=>({lat:group.rotation.x*180/Math.PI,lon:THREE.MathUtils.euclideanModulo(-group.rotation.y*180/Math.PI+180,360)-180,z:camera.position.z,cluster:clusterRef.current}),
       reset:()=>{
         st.focusAnim=null; st.inertia=null; anchor=null;
@@ -1247,7 +1248,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       // 只做桌面鼠标悬停；触摸/笔不做长按替代（手机不触发）。
       // 拖动中、聚焦动画中不显示。悬停卡 pointer-events:none，
       // 点击仍穿透到标记，走原有 onSelect → 详情卡 → 站内阅读路径。
-      if (e.pointerType !== "mouse" || st.dragging || st.pointers.size > 0 || st.focusAnim) {
+      if (spaceViewRef.current || e.pointerType !== "mouse" || st.dragging || st.pointers.size > 0 || st.focusAnim) {
         clearHover();
         return;
       }
@@ -1372,15 +1373,22 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     el.addEventListener("pointercancel", onPointerUp);
     el.addEventListener("wheel", onWheel, { passive: false });
 
+    let viewportWidth=width, viewportHeight=height;
+    let resizePending=false;
     const onResize = () => {
       const w = mount.clientWidth || 800;
       const h = mount.clientHeight || 600;
+      if (w === viewportWidth && h === viewportHeight) return;
+      viewportWidth=w;
+      viewportHeight=h;
       const fitted=Math.abs(st.targetDist-fitDistance(st.camera.aspect))<.01;
       tour.resize(w,h);
       tour.homeZoom=homeLens(w,h,camera.fov);
       st.camera.aspect = w / h;
       st.camera.updateProjectionMatrix();
-      st.renderer.setSize(w, h);
+      // A canvas resize clears the drawing buffer. Defer it to the actual
+      // render so ResizeObserver cannot expose an empty frame.
+      resizePending=true;
       // 窄屏时保证圆盘宽度放得下（只拉远、不替用户拉近）；
       // 目标距离同步抬到下限之上，否则插值会把相机拉回下限以下。
       const fit = fitDistance(w / h);
@@ -1395,6 +1403,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     // ---- 动画循环 ----
     const timer = new THREE.Timer();
     let dx = 0, dy = 0, skyX = 0, skyY = 0, previousArrivalMs = -1;
+    let arrivalPausedAt: number | undefined;
     const shotSun = { center: new THREE.Vector2(), weight: 0, radiusScale: 1, gain: 1 };
     const realSun = ephemeris.sunEarthFixed;
     const shotLightWorld = new THREE.Vector3(.24, .96, -.12).normalize();
@@ -1409,6 +1418,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       frame = settled;
       group.visible = true;
       skyShift.set(0,0);
+      sky.uniforms.aperture.value=1;
       group.scale.setScalar(1);
       camera.position.z = st.targetDist;
       camera.zoom = 1; camera.clearViewOffset(); shotSun.weight = 0; shotSun.radiusScale = 1; introRim.value = 0;
@@ -1442,7 +1452,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       if (elapsed < rawElapsed) start = now-elapsed;
       previousArrivalMs = elapsed;
       if (elapsed >= INTRO_MS) { finish(); return; }
-      frame = arrival(elapsed);
+      const sunrise = !!propsRef.current.layers.sun;
+      frame = sunrise ? arrival(elapsed) : earthArrival(elapsed);
       group.visible = frame.surface > 0;
       group.scale.setScalar(frame.scale);
       camera.position.z = st.targetDist * frame.distance;
@@ -1451,15 +1462,19 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       // Enlarge the viewport itself during the close-up to avoid a visible
       // rectangular crop from the stage's normal narrow column.
       const cover = Math.max(1, innerWidth/w, innerHeight/h);
-      const canvasScale = 1 + (cover * 1.045 - 1) * shot.close;
+      const canvasScale = 1 + (cover * 1.045 - 1) * (sunrise ? shot.close : frame.center);
       skyShift.set(skyX*frame.center/canvasScale,skyY*frame.center/canvasScale);
-      camera.zoom = shot.zoom / canvasScale;
+      camera.zoom = (sunrise ? shot.zoom : 1) / canvasScale;
       introRim.value = shot.warmth * Number(!!propsRef.current.layers.sun);
       const r = RADIUS * frame.scale;
       const disk = projectedEarthRadius(r,camera.position.z,camera.zoom,camera.fov);
       const finalDisk = projectedEarthRadius(RADIUS,st.targetDist,1,camera.fov);
       const framing = sunriseFraming(shot,disk*canvasScale,finalDisk,camera.aspect,canvasScale);
-      camera.setViewOffset(w,h,0,framing.shiftY*h/2,w,h);
+      camera.setViewOffset(w,h,0,sunrise ? framing.shiftY*h/2 : 0,w,h);
+      // The sunrise horizon is a cinematic lens shift. Keep the stellar
+      // reference stable through the reveal and meet the normal lens exactly.
+      skyShift.y += camera.projectionMatrix.elements[9];
+      sky.uniforms.aperture.value = sunrise ? (1+.085*shot.close)/shot.zoom : 1;
       shotSun.center.set(framing.x,framing.y);
       shotSun.radiusScale = shot.sunSize / canvasScale;
       shotSun.gain = shot.introDiscGain;
@@ -1592,6 +1607,61 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const focusFrom = new THREE.Vector3(), focusPoint = new THREE.Vector3();
     const focusArc = new THREE.Quaternion(), focusStep = new THREE.Quaternion();
     let cachedFocus: typeof st.focusAnim = null;
+    const releaseInput = () => {
+      clearHover();
+      st.focusAnim = st.inertia = anchor = null;
+      st.dragging = false;
+      st.pinchDist = null;
+      st.dragVel.x = st.dragVel.y = 0;
+      for (const id of st.pointers.keys()) if (el.hasPointerCapture(id)) el.releasePointerCapture(id);
+      st.pointers.clear();
+      el.style.cursor = "grab";
+      orbitChanged = false;
+    };
+    // The mode switch happens in a layout effect, before ResizeObserver can
+    // refit the camera for the new stage. A tour's home and a news pose differ.
+    let news: NewsPose | undefined;
+    let presentedSpace = spaceViewRef.current;
+    switchMode.current = space => {
+      if (presentedSpace === space) return;
+      presentedSpace = space;
+      if (opening) finish();
+      const now = performance.now();
+      releaseInput();
+      if (space) {
+        news = {
+          pitch:group.rotation.x, yaw:group.rotation.y, distance:camera.position.z,
+          aspect:camera.aspect, clustered:clusterRef.current, hold:Math.max(0,st.holdUntil-now),
+        };
+        st.targetDist=camera.position.z;
+        onResize();
+        // Start with a complete Earth even if news was at a regional zoom.
+        st.targetDist=camera.position.z=Math.max(camera.position.z,fitDistance(camera.aspect));
+        void sky.deepen(()=>invalidate.current());
+      } else {
+        tour.pending=undefined;
+        tour.setActive(false,group,camera,Date.now());
+        tour.setHomeRadius(5);
+        tour.updateHomeRadius(0,true);
+        clock.resumeLive();
+        camera.zoom=1;
+        camera.clearViewOffset();
+        onResize();
+        if (news) {
+          group.rotation.set(news.pitch,news.yaw,0);
+          st.targetDist=camera.position.z=returnDistance(news,camera.aspect,minZoomDist(camera.aspect));
+          clusterRef.current=news.clustered;
+          region=news.clustered ? 0 : 1;
+          st.holdUntil=now+news.hold;
+          news=undefined;
+        }
+        sky.points.quaternion.copy(newsSky);
+      }
+      observing=false;
+      st.lastInteract=now;
+      st.lastLabelKey=null;
+      invalidate.current();
+    };
     const animate = (time?: number) => {
       st.raf=0;
       if (opening && !ready) return;
@@ -1610,21 +1680,14 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       if (!spaceViewRef.current) tour.pending=undefined;
       const explore = !opening && spaceViewRef.current && (tour.active || !!tour.pending);
       if (explore !== tour.active || tour.pending) {
-        st.focusAnim = st.inertia = anchor = null;
-        st.dragging = false;
-        st.pinchDist = null;
-        for (const id of st.pointers.keys()) if (el.hasPointerCapture(id)) el.releasePointerCapture(id);
-        st.pointers.clear();
-        el.style.cursor="grab";
+        releaseInput();
         if (explore!==tour.active) {
           if (explore) {
             st.targetDist=camera.position.z;
             observer.orient(group.rotation.x,group.rotation.y,ephemeris.angle);
           }
           tour.setActive(explore,group,camera,Date.now(),observer.view);
-          onExploring?.(explore);
         }
-        if (!explore) sky.points.quaternion.multiplyQuaternions(observer.view,skyOrigin);
         st.dirty = true;
         orbitChanged = false;
       }
@@ -1718,8 +1781,10 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       if(!zooming || st.focusAnim) anchor=null;
       // 欧洲聚合迟滞：拉远聚合、拉近展开。阈值随窄屏 fit 距离缩放，
       // 否则手机端初始距离（约 10）恒超写死的 7.8，聚合恒开无法展开。
-      {
-        const z = st.camera.position.z;
+      if (!spaceViewRef.current) {
+        // Cluster for the final news lens before labels fade in. The opening
+        // dolly must not toggle a group of markers at the end of the shot.
+        const z = opening ? st.targetDist : st.camera.position.z;
         const th = clusterThresholds(mount.clientWidth / Math.max(1, mount.clientHeight));
         const want = clusterRef.current ? z > th.off : z > th.on;
         if (want !== clusterRef.current) {
@@ -1831,13 +1896,12 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         movingTour = tour.update(now,dt,st.reducedMotion,utc,ephemeris,lunar,camera,group,RADIUS,moon.source());
         if (tour.close || (tour.mode!=="home" && tour.mode!=="sun") || p.layers.moon) moon.load(tour.close);
         if (tour.mode==="sun") solar.load();
-        sky.points.quaternion.multiplyQuaternions(tour.view, skyOrigin);
+        sky.points.quaternion.multiplyQuaternions(tour.view, precessStars(utc,precession));
         if (tour.mode==="home" && !tour.flight) {
           tour.setActive(false,group,camera,wall);
           camera.zoom=tour.homeZoom;
           camera.updateProjectionMatrix();
           group.rotation.y=observer.earthYaw(ephemeris.angle,group.rotation.y);
-          onExploring?.(false);
           st.dirty=true;
         }
       } else if (inSpace) {
@@ -1849,10 +1913,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           group.rotation.y = observer.earthYaw(ephemeris.angle, group.rotation.y);
         }
         observer.update(ephemeris, eyeKm);
-        // The synthetic backdrop has no absolute RA. Anchor it at entry to
-        // preserve the preceding frame, then rotate only with observer motion.
-        if (!observing) skyOrigin.copy(observer.view).invert().multiply(sky.points.quaternion);
-        sky.points.quaternion.multiplyQuaternions(observer.view, skyOrigin);
+        sky.points.quaternion.multiplyQuaternions(observer.view, precessStars(utc,precession));
         if (p.layers.moon) moon.load();
       } else {
         if (observing) clock.resumeLive();
@@ -1861,32 +1922,42 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       orbitChanged = false;
       aurora.setEnabled(!opening && !explore && !!p.layers.aurora && clock.live);
       const instantSky = st.reducedMotion || !inSpace;
+      const resizingBodies = inSpace && !explore && tour.updateHomeRadius(dt,st.reducedMotion);
+      const fadingStars = sky.expose(inSpace,dt,instantSky);
       solarFrame.eyeKm=explore ? 0 : eyeKm;
       solarFrame.offset=explore ? tour.eye : undefined;
       solarFrame.view=explore ? tour.view : observer.view;
       solarFrame.earthRadius=explore ? earthKm*tour.pose.earthScale : RADIUS;
-      solarFrame.scale=explore ? tour.pose.sunScale : 5;
+      solarFrame.scale=explore ? tour.pose.sunScale : tour.homeRadius;
       solarFrame.range=explore ? tour.sunDistance : 66;
       solarFrame.time=now;
       const solarFade=solar.update(explore ? tour.sun : observer.sun,camera,(opening || inSpace) && (!!p.layers.sun || (explore && tour.mode==="sun")),frame.sun,dt,instantSky,skyShift,opening ? shotSun : undefined,solarFrame);
-      // Make room for the Sun without changing its astronomical coordinates.
-      // Hysteresis keeps the caption still while dragging near its boundary.
-      const center=solar.mesh.material.uniforms.center.value;
-      const moveCaption=inSpace && !explore && solar.body.visible &&
-        center.y < (captionTop ? -.43 : -.58) && center.x < (camera.aspect < .9 ? .65 : -.32);
-      if (captionTop !== moveCaption) {
-        captionTop = moveCaption;
-        onCaptionPosition?.(captionTop);
-      }
       const moonFade=moon.update(lunar,explore ? tour.view : observer.view,explore ? tour.moon : observer.moon,
         camera,inSpace && (!!p.layers.moon || (explore && tour.mode!=="sun" && tour.mode!=="home")),frame.moon,dt,
         instantSky || (!explore && !p.layers.moon),explore && tour.detailed,
-        explore ? tour.pose.moonScale : 5,explore ? tour.moonDistance : 34);
+        explore ? tour.pose.moonScale : tour.homeRadius,explore ? tour.moonDistance : 34);
+      if (inSpace && !explore) {
+        // Move only the caption, never the sky. Hysteresis avoids repeated
+        // flips when either limb grazes the reserved lower-left corner.
+        const behindCaption = (object:THREE.Mesh) => {
+          const z = camera.position.z-object.position.z;
+          if (!object.visible || z<=0) return false;
+          const projection=camera.projectionMatrix.elements;
+          const x=projection[0]*object.position.x/z, y=projection[5]*object.position.y/z;
+          const r=object.scale.x/z;
+          const right=2*Math.min(viewportWidth-16,312+(captionTop?28:0))/viewportWidth-1;
+          const top=2*(captionTop?170:145)/viewportHeight-1;
+          return x-projection[0]*r<right && x+projection[0]*r>-1 &&
+            y-projection[5]*r<top && y+projection[5]*r>-1;
+        };
+        captionTop=behindCaption(solar.body)||behindCaption(moon.mesh);
+        tour.reportHome?.(wall,captionTop);
+      }
       const auroraActive=aurora.update(wall,dt,st.reducedMotion,frame.aurora,modalOpen);
       const density=sky.uniforms.density;
       const changingSky=density.value!==densityTarget;
       density.value=st.reducedMotion?densityTarget:density.value+THREE.MathUtils.clamp(densityTarget-density.value,-dt,dt);
-      const active = movingTour || (inSpace && clock.playing) || solarFade || moonFade || auroraActive || changingSky || opening || wasFocusing || wasInertial || movingDrag || rotating || zooming;
+      const active = resizingBodies || fadingStars || movingTour || (inSpace && clock.playing) || solarFade || moonFade || auroraActive || changingSky || opening || wasFocusing || wasInertial || movingDrag || rotating || zooming;
       const targetRegion=clusterRef.current?0:1;
       const targetDetail=camera.position.z<5.5 || (p.selectedId && p.selectedId!=="global")?1:0;
       const fading=region!==targetRegion || detail!==targetDetail;
@@ -1902,6 +1973,10 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       const ambientMotion = (showHeat && !st.pointers.size && !modalOpen) || aurora.moving;
       const tick=Math.floor(now/40);
       if (active || fading || st.dirty || (ambientMotion && lastTick!==tick)) {
+        if (resizePending) {
+          st.renderer.setSize(viewportWidth,viewportHeight);
+          resizePending=false;
+        }
         if (frame.labels > 0) updateLabelFacing();
         else for (const label of labelGroup.children) label.visible=false;
         // 弧线微动：减速模式下固定 0.3 不脉动。
@@ -1955,7 +2030,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           sprite.material.color.setScalar(selected?2.2:1);
           if(sprite.userData.size) sprite.scale.setScalar(sprite.userData.size*(selected?1.65:1));
         }
-        if(!explore && observers.current.onHemisphere && (!active||now-lastCheck>120)){
+        if(!inSpace && observers.current.onHemisphere && (!active||now-lastCheck>120)){
           lastCheck=now;
           const ids=p.channels.filter(c=>c.id!=="global" && latLonToVec3Into(c.lat,c.lon,1,_tmpV1).applyEuler(group.rotation).z>0).map(c=>c.id);
           if(ids.join()!==lastHemisphere){lastHemisphere=ids.join();observers.current.onHemisphere(ids);}
@@ -1983,9 +2058,12 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         const delay=resume?Math.max(1,st.lastInteract+3001-now,st.holdUntil+1-now):Infinity;
         // A full minute of sidereal motion is visible at close zoom. Reuse
         // the idle timer, without keeping rAF or any network request alive.
-        const sidereal = inSpace && clock.live && (explore || !st.reducedMotion) && !modalOpen;
+        const sidereal = inSpace && clock.live && !modalOpen;
+        // In reduced motion, keep the home UTC readout accurate without an
+        // animation loop. The destination readouts also display seconds.
+        const cadence = explore ? 750 : st.reducedMotion ? 60000-wall%60000 : 1000;
         if(ambientMotion || resume || sidereal) wakeTimer=window.setTimeout(startLoop,
-          Math.min(delay, ambientMotion ? Math.max(1,40-now%40) : Infinity, sidereal ? (explore ? 750 : 1000) : Infinity));
+          Math.min(delay, ambientMotion ? Math.max(1,40-now%40) : Infinity, sidereal ? cadence : Infinity));
       }
     };
     // 自适应像素比应用（2.0 第二阶段）：改像素比后必须 setSize 才会生效。
@@ -2078,6 +2156,10 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     let ioVisible=true, wakeTimer=0, lastRender=0;
     const startLoop = () => {
       if (!ioVisible || document.hidden || st.raf!==0) return;
+      if (opening && arrivalPausedAt !== undefined) {
+        start += performance.now() - arrivalPausedAt;
+        arrivalPausedAt = undefined;
+      }
       window.clearTimeout(wakeTimer);
       st.perf.frames = 0;
       st.perf.windowStart = performance.now();
@@ -2094,6 +2176,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       st.raf=requestAnimationFrame(animate);
     };
     const stopLoop = () => {
+      if (opening && start >= 0) arrivalPausedAt ??= performance.now();
       tour.pauseClock();
       window.clearTimeout(wakeTimer);
       lastRender=0;
@@ -2141,13 +2224,12 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       assetReady('cloud');
     },failAsset);
     const mapLoader = globeMat.map instanceof THREE.CanvasTexture
-      ? tryBlueMarble(globeMat.map, size, !spaceViewRef.current, () => {
+      ? tryBlueMarble(globeMat.map, size, () => {
           // Only raise ambient light after the sRGB image replaces the fallback.
           ambient.intensity = 3.6;
           assetReady('surface');
         },failAsset)
       : undefined;
-    setSurfaceGrid.current = mapLoader?.setGrid ?? null;
 
     return () => {
       disposed = true;
@@ -2157,7 +2239,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       pendingMarker?.material.dispose();
       window.removeEventListener("arrivalend",endArrival);
       window.removeEventListener("orientationchange",onOrientation);
-      setSurfaceGrid.current = null;
+      switchMode.current = null;
+      sky.dispose();
       mapLoader?.dispose();
       cancelNight();
       cancelCloud?.();
@@ -2408,13 +2491,6 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     );
   }, [channels, selectedId, layers.arcs]);
 
-  // A mode toggle invalidates once without remounting the scene or altering
-  // the user's saved layers. If imagery is still loading it uses the latest mode.
-  useEffect(() => {
-    setSurfaceGrid.current?.(!spaceView);
-    invalidate.current();
-  }, [spaceView]);
-
   // ---- ISS 标记 ----
   // （2.0 第二阶段：辉光与“ISS”标签纹理只建一次，精灵只建一次；
   // 10 秒轮询位置不变时（重复对象）直接返回，零工作；位置变了只改 position，
@@ -2518,6 +2594,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
 
   return <>
     <div ref={mountRef} className="globe-mount" aria-label={spaceView ? "深空天体观察" : "3D 地球"} />
-    {spaceView && tourControl && <Suspense fallback={null}><SpaceConsole tour={tourControl} source={solarSource}/></Suspense>}
+    {spaceView && tourControl && <Suspense fallback={<p className="sky-load-status waiting" role="status">正在加载天体导航…</p>}>
+      <SpaceConsole tour={tourControl} source={solarSource}
+      sun={!!layers.sun} moon={!!layers.moon} aurora={layers.aurora ? auroraStatus : undefined}/></Suspense>}
   </>;
 }
