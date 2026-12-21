@@ -29,6 +29,7 @@ export const TIME_EVIDENCE_REGISTRY: Record<string, TimeEvidence> = {
   "npr-rss": { field: "pubDate", timezone: "-0500", precision: "second", evidence: "Sun, 13 Dec 2026 07:45:12 -0500", verifiedAt: "2026-12-13" },
   "pbs-rss": { field: "pubDate", timezone: "-0500", precision: "second", evidence: "Sat, 12 Dec 2026 19:00:36 -0500", verifiedAt: "2026-12-13" },
   "abc-us-rss": { field: "pubDate", timezone: "-0500", precision: "second", evidence: "Sun, 13 Dec 2026 00:14:51 -0500", verifiedAt: "2026-12-13" },
+  "rollcall-rss": { field: "pubDate", timezone: "+0000", precision: "second", evidence: "Mon, 21 Dec 2026 06:24:20 +0000", verifiedAt: "2026-12-21" },
   "indian-express-rss": { field: "pubDate", timezone: "+0000", precision: "second", evidence: "Sun, 13 Dec 2026 14:24:36 +0000", verifiedAt: "2026-12-13" },
   "the-hindu-rss": { field: "pubDate", timezone: "+0530", precision: "second", evidence: "Sun, 13 Dec 2026 20:28:38 +0530", verifiedAt: "2026-12-13" },
   "matichon-rss": { field: "pubDate", timezone: "+0000", precision: "second", evidence: "Sun, 13 Dec 2026 14:20:21 +0000", verifiedAt: "2026-12-13" },

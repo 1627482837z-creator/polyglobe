@@ -166,6 +166,10 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     { id: "pbs-rss", name: "PBS NewsHour", url: "https://www.pbs.org/newshour/feeds/rss/headlines", language: "en", priority: 3 },
     // ABC 作兜底源（NPR 对 Railway 出口 403）；直播/视频条由 liveVideoFilter 过滤
     { id: "abc-us-rss", name: "ABC News", url: "https://abcnews.go.com/abcnews/topstories", language: "en", priority: 4 },
+    // Roll Call 替代 Politico（整站对 Railway 出口 403 已拉黑）：2026-12-21
+    // 审计 RSS 100 条、正文抽样 5/5 无付费墙，国会垂类与 Politico 国会线对位；
+    // 摘要薄、周末更新慢，上线后须以 Railway 出口复测正文（见替代源审计报告）
+    { id: "rollcall-rss", name: "Roll Call", url: "https://rollcall.com/feed/", language: "en", priority: 5 },
   ],
   fr: [
     // 线上实测只有 franceinfo 正文可读；France 24/RFI 的 RSS 虽 200，
@@ -267,9 +271,10 @@ export function validateDirectRssConfig(
   const problems: string[] = [];
   const ids = new Set<string>();
   for (const [channelId, sources] of Object.entries(config)) {
-    // us 例外 4 源：NPR 对 Railway 出口 403 只作摘要补充，Guardian US
-    // 2026-12-19 审计后加入替代 USA Today（Ethan 批准），其余频道仍 1-3 源
-    const maxSources = channelId === "us" ? 4 : 3;
+    // us 例外 5 源：NPR 对 Railway 出口 403 只作摘要补充，Guardian US
+    // 2026-12-19 审计后加入替代 USA Today，Roll Call 2026-12-21 审计后
+    // 加入替代 Politico（均 Ethan 批准），其余频道仍 1-3 源
+    const maxSources = channelId === "us" ? 5 : 3;
     if (sources.length < 1 || sources.length > maxSources)
       problems.push(`${channelId}: 每频道应配置 1-${maxSources} 个源，实际 ${sources.length}`);
     const priorities = new Set<number>();

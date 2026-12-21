@@ -49,8 +49,12 @@ const BLOCKED_HOSTS = [
   // USA Today：付费墙 402 且 RSS 无摘要，只剩标题（2026-12-19 Ethan 批准
   // 审计方案，Guardian US 替代）
   "usatoday.com",
+  // Politico：整站对 Railway 出口 403 反爬，2026-12-21 线上两篇实测
+  // /api/article 均 403、强制重试仍 403，占 global/us 名额点不开
+  // （Ethan 批准拉黑，Roll Call 替代其国会垂类供给）
+  "politico.com",
 ];
-const BLOCKED_SOURCE_NAMES = new Set(["reuters", "路透社", "路透"]);
+const BLOCKED_SOURCE_NAMES = new Set(["reuters", "路透社", "路透", "politico"]);
 
 function hostOf(value: string | undefined | null): string {
   if (!value) return "";

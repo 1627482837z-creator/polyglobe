@@ -37,3 +37,12 @@ describe("USA Today 拉黑（2026-12-19 Guardian US 替代）", () => {
     expect(isBlockedSource({ source: "The Guardian US", url: "https://www.theguardian.com/us-news/2026/dec/19/x" })).toBe(false);
   });
 });
+
+describe("Politico 拉黑（2026-12-21 线上 403 实测，Roll Call 替代）", () => {
+  test("politico.com 及来源名命中，Roll Call 不命中", () => {
+    expect(isBlockedSource({ source: "Politico", url: "https://www.politico.com/news/2026/12/21/x" })).toBe(true);
+    expect(isBlockedSource({ source: "Politico", url: "https://news.google.com/rss/articles/x" })).toBe(true);
+    expect(isBlockedSource({ source: "Roll Call", url: "https://rollcall.com/2026/12/21/x" })).toBe(false);
+    expect(isBlockedSource({ source: "X", url: "https://notpolitico.com/a" })).toBe(false);
+  });
+});
