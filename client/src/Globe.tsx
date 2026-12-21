@@ -592,6 +592,10 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       loaded.add(key);
       if (loaded.size !== 4) return;
       performance.mark("earth-textures-ready");
+      // News columns can finish layout while the textures are loading. Warm
+      // the final buffer, not the stale one that would be discarded on frame 1.
+      onResize();
+      applyViewport();
       // Warm the same programs and allocations used by the animation.
       for (const tex of [globeMat.map!,globeMat.specularMap!,terrain,nightUniform.value,cloudShadowTexture.value])
         renderer.initTexture(tex);
@@ -1375,6 +1379,11 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
 
     let viewportWidth=width, viewportHeight=height;
     let resizePending=false;
+    const applyViewport = () => {
+      if (!resizePending) return;
+      renderer.setSize(viewportWidth,viewportHeight);
+      resizePending=false;
+    };
     const onResize = () => {
       const w = mount.clientWidth || 800;
       const h = mount.clientHeight || 600;
@@ -1404,6 +1413,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const timer = new THREE.Timer();
     let dx = 0, dy = 0, skyX = 0, skyY = 0, previousArrivalMs = -1;
     let arrivalPausedAt: number | undefined;
+    let arrivalCanvasScale = 1;
     const shotSun = { center: new THREE.Vector2(), weight: 0, radiusScale: 1, gain: 1 };
     const realSun = ephemeris.sunEarthFixed;
     const shotLightWorld = new THREE.Vector3(.24, .96, -.12).normalize();
@@ -1458,11 +1468,12 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       group.scale.setScalar(frame.scale);
       camera.position.z = st.targetDist * frame.distance;
       const shot = sunriseShot(elapsed);
-      const w = Math.max(1,mount.clientWidth), h = Math.max(1,mount.clientHeight);
+      const w = viewportWidth, h = viewportHeight;
       // Enlarge the viewport itself during the close-up to avoid a visible
       // rectangular crop from the stage's normal narrow column.
       const cover = Math.max(1, innerWidth/w, innerHeight/h);
       const canvasScale = 1 + (cover * 1.045 - 1) * (sunrise ? shot.close : frame.center);
+      arrivalCanvasScale = canvasScale;
       skyShift.set(skyX*frame.center/canvasScale,skyY*frame.center/canvasScale);
       camera.zoom = (sunrise ? shot.zoom : 1) / canvasScale;
       introRim.value = shot.warmth * Number(!!propsRef.current.layers.sun);
@@ -1495,11 +1506,15 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     let lastHeatKey: GlobeChannel[] | null=null;
     let particleRatio=1, slow=0, verySlow=0, healthy=0, lastTick=-1;
     const updateLabelFacing = () => {
-      // 脏检查（2.0 第二阶段）：先读一次 rect（浏览器有缓存、无 DOM 写时不强制同步布局），
+      // 脏检查（2.0 第二阶段）：在画布局部坐标中计算边缘与碰撞，
       // 与旋转角/相机距离/选中态/标签集版本/两组可见性/画布尺寸组成输入快照；
       // 与上次全等则整段跳过——透明度与缩放是这些输入的纯函数，无插值过渡，
       // 结果与重算完全一致。弧线脉动是时间函数，在 animate 里单独跑，不受影响。
-      const rect = el.getBoundingClientRect();
+      // The opening just wrote its CSS scale. The equivalent projected
+      // extent is already known, so don't synchronously lay out the page.
+      const rect = opening
+        ? { width: viewportWidth*arrivalCanvasScale, height: viewportHeight*arrivalCanvasScale }
+        : el.getBoundingClientRect();
       const key = {
         rotX: st.group.rotation.x,
         rotY: st.group.rotation.y,
@@ -1554,8 +1569,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
             channelId: ud.channelId,
             hasNew: ud.hasNew,
             facing,
-            sx: rect.left + ((v.x + 1) / 2) * rect.width,
-            sy: rect.top + ((1 - v.y) / 2) * rect.height + (s.center.y-.5)*ud.baseH*worldPixels*scale,
+            sx: ((v.x + 1) / 2) * rect.width,
+            sy: ((1 - v.y) / 2) * rect.height + (s.center.y-.5)*ud.baseH*worldPixels*scale,
             baseW: ud.baseW*scale,
             baseH: ud.baseH*scale,
           });
@@ -1586,10 +1601,10 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           (k) => Math.abs(e.sx - k.x) < (w + k.w) / 2 + pad.x && Math.abs(e.sy - k.y) < (h + k.h) / 2 + pad.y,
         );
         const marginPx = Math.min(
-          e.sx - w / 2 - rect.left,
-          rect.right - (e.sx + w / 2),
-          e.sy - h / 2 - rect.top,
-          rect.bottom - (e.sy + h / 2),
+          e.sx - w / 2,
+          rect.width - (e.sx + w / 2),
+          e.sy - h / 2,
+          rect.height - (e.sy + h / 2),
         );
         const { opacity, visible } = labelVisibility({
           facing: e.facing,
@@ -1665,6 +1680,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const animate = (time?: number) => {
       st.raf=0;
       if (opening && !ready) return;
+      // A resize can still arrive between the warm render and the first shot.
+      if (opening && start < 0) applyViewport();
       if (opening && warmFrames > 0) {
         warmFrames--;
         st.raf = requestAnimationFrame(animate);
@@ -1785,7 +1802,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         // Cluster for the final news lens before labels fade in. The opening
         // dolly must not toggle a group of markers at the end of the shot.
         const z = opening ? st.targetDist : st.camera.position.z;
-        const th = clusterThresholds(mount.clientWidth / Math.max(1, mount.clientHeight));
+        const th = clusterThresholds(viewportWidth / viewportHeight);
         const want = clusterRef.current ? z > th.off : z > th.on;
         if (want !== clusterRef.current) {
           clusterRef.current = want;
@@ -1973,10 +1990,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       const ambientMotion = (showHeat && !st.pointers.size && !modalOpen) || aurora.moving;
       const tick=Math.floor(now/40);
       if (active || fading || st.dirty || (ambientMotion && lastTick!==tick)) {
-        if (resizePending) {
-          st.renderer.setSize(viewportWidth,viewportHeight);
-          resizePending=false;
-        }
+        applyViewport();
         if (frame.labels > 0) updateLabelFacing();
         else for (const label of labelGroup.children) label.visible=false;
         // 弧线微动：减速模式下固定 0.3 不脉动。
