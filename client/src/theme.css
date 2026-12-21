@@ -869,22 +869,33 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
   position: fixed; right: var(--space-3); bottom: 0; z-index: 5; pointer-events: none;
   font-size: 10px; line-height: 12px; color: var(--secondary); background: var(--bg);
 }
-.app-space-view .earth-credits { color: #a8bdd5; background: transparent; }
 .space-view-caption {
   position: absolute;
   z-index: 2;
-  left: max(16px, env(safe-area-inset-left));
-  bottom: max(25px, env(safe-area-inset-bottom));
   display: grid;
-  gap: var(--space-1);
-  color: #a8bdd5;
-  padding: 8px 10px;
-  border-radius: var(--radius-sm);
-  background: rgba(2,3,6,.78);
-  font-size: var(--fs-meta);
   pointer-events: none;
 }
-.space-view-caption strong { color: #ecf5ff; font-size: var(--fs-title); }
+.space-view-caption strong { color: #ecf5ff; }
+.sky-load-status {
+  position: absolute; z-index: 5; bottom: max(18px,env(safe-area-inset-bottom)); left: 16px;
+  max-width: min(320px,100% - 32px); margin: 0; padding: 9px 12px; border-radius: 10px;
+  font-size: 13px; line-height: 1.6; color: #c8d9e8; background: #0b141fe6; pointer-events: none;
+}
+@keyframes sky-load-delay { from { visibility: hidden; } to { visibility: visible; } }
+.sky-load-status.waiting { animation: sky-load-delay .01s .45s both; }
+.solar-archive { pointer-events: auto; width: fit-content; }
+.solar-archive summary { cursor: pointer; color: #f5d6a0; padding: 5px 0; }
+.solar-archive > div {
+  position: absolute; bottom: calc(100% + 8px); left: 0;
+  box-sizing: border-box; width: min(302px, 100vw - 38px);
+  max-height: max(84px, 100dvh - 218px); overflow-y: auto; overscroll-behavior: contain;
+  padding: 14px; line-height: 1.55; border-radius: 12px;
+  background: #080e17f7; border: 1px solid #293748; color: #c1ccda;
+}
+.solar-archive p { margin: 6px 0; }
+.solar-archive img { display: block; width: 100%; height: auto; margin: 10px 0; border-radius: 6px; }
+.solar-archive a { color: #ffd793; text-underline-offset: 3px; }
+.solar-archive span, .solar-archive small { display: block; }
 .polar-status {
   position: absolute; z-index: 2; left: 50%; top: 54px; transform: translateX(-50%);
   padding: 3px 9px; background: rgb(2 8 15 / .76); border-radius: 5px;
@@ -896,7 +907,6 @@ button.region-title[aria-expanded=true]::before { transform: translateY(-2px) ro
 @media (max-width: 960px) {
   .space-view-toggle { top: auto; bottom: max(12px, env(safe-area-inset-bottom)); }
   .app-space-view .space-view-toggle { top: max(12px, env(safe-area-inset-top)); bottom: auto; }
-  .space-view-hint { display: none; }
 }
 
 /* 文章搜索结果（2026-12-18）：左栏内列命中文章，移动端不横溢 */

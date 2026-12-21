@@ -2,7 +2,12 @@ import type { GlobeLayers } from "./Globe";
 
 export const layerKeys = ["markers","labels","arcs","daylight","particles","iss","autoRotate","rates"] as const;
 export type View = { lat: number; lon: number; z: number; cluster: boolean };
-export type Controls = { read: () => View; reset: () => void };
+export type Controls = {
+  read: () => View;
+  reset: () => void;
+  disk: () => import("./spaceView").Disk | undefined;
+  present: () => void;
+};
 
 export function readView(params: URLSearchParams) {
   const fields = params.get("view")?.split(",");

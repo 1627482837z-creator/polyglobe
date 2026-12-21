@@ -1,7 +1,64 @@
 import { test, expect } from "bun:test";
-import { PerspectiveCamera, Vector2, Vector3 } from "three";
+import { PerspectiveCamera, Quaternion, Vector2, Vector3 } from "three";
 import { solarDisc } from "../client/src/sunDisc";
 import { arrival, INTRO_MS, sunriseShot } from "../client/src/arrival";
+
+test("a fully occulted Sun suppresses its corona and avoids an archive request", () => {
+  const solar=solarDisc({compact:true,url:"unused",source(){},wake(){}});
+  const camera=new PerspectiveCamera(42,1.8,.1,100);
+  camera.position.z=8;
+  const observer={eyeKm:25484,earthRadius:2,view:new Quaternion(),time:0};
+  for(const x of [0,.04,.15,.21,2]){
+    solar.update(new Vector3(x,0,-1).multiplyScalar(149597870),camera,true,1,.016,true,new Vector2(),undefined,observer);
+    expect(solar.mesh.visible).toBe(false);
+    expect(solar.body.visible).toBe(false);
+    expect(solar.mesh.material.uniforms.gain.value).toBe(0);
+  }
+  expect(solar.texture.image).toBeNull();
+  solar.dispose();
+});
+
+test("a travelling observer sees an off-axis eclipse only when Earth is nearer", () => {
+  const solar=solarDisc(), camera=new PerspectiveCamera(42,1.8,.1,100);
+  camera.position.z=8;
+  const ray=new Vector3(.27,-.09,-1).normalize().multiplyScalar(149597870);
+  const offset=ray.clone().setLength(-25484);
+  const observer={eyeKm:0,offset,earthRadius:6371,view:new Quaternion(),time:0,scale:1,range:62};
+  const show=()=>solar.update(ray,camera,true,1,.016,true,new Vector2(),undefined,observer);
+  show();
+  expect(solar.mesh.visible).toBe(false);
+  expect(solar.body.visible).toBe(false);
+  offset.set(0,0,25484);show();
+  expect(solar.body.visible).toBe(true);
+  offset.copy(ray).setLength(-2*ray.length());show();
+  expect(solar.body.visible).toBe(true);
+  solar.dispose();
+});
+
+test("3D photosphere lies behind the Moon and projects along the S1 ray", () => {
+  const solar=solarDisc(), camera=new PerspectiveCamera(42,1.78,.1,100);
+  camera.position.z=8;
+  camera.updateMatrixWorld();
+  const observer={eyeKm:25484,earthRadius:2,view:new Quaternion(),time:1000};
+  const ray=new Vector3(.41,.01,-1).normalize().multiplyScalar(149597870);
+  solar.update(ray,camera,true,1,.016,true,new Vector2(),undefined,observer);
+  expect(solar.body.visible).toBe(true);
+  expect(solar.body.geometry.type).toBe("SphereGeometry");
+  const distance=solar.body.position.distanceTo(camera.position);
+  expect(distance).toBeGreaterThan(34);
+  expect(distance+solar.body.scale.x).toBeLessThan(camera.far);
+  expect(solar.body.scale.x/distance).toBeCloseTo(5*695700/ray.length(),10);
+  const expected=ray.clone().add(camera.position).project(camera);
+  const projected=solar.body.position.clone().project(camera);
+  expect(projected.x).toBeCloseTo(expected.x,10);
+  expect(projected.y).toBeCloseTo(expected.y,10);
+  const north=new Vector3(0,0,1).applyQuaternion(solar.body.quaternion);
+  expect(north.dot(ray.clone().add(new Vector3(0,0,observer.eyeKm)).normalize())).toBeCloseTo(-1,9);
+  expect(solar.mesh.material.uniforms.phase.value).toBe(0);
+  solar.update(ray,camera,false,1,.016,true,new Vector2(),undefined,observer);
+  expect(solar.body.visible).toBe(false);
+  solar.dispose();
+});
 
 test("the sky Sun follows perspective and can leave the frame on either side", () => {
   const {mesh,update} = solarDisc();

@@ -29,18 +29,34 @@ export const fullGlobeLimb = /* glsl */ `
 `;
 
 export const spaceSurface = /* glsl */ `
+  // VIIRS is a historical composite, not a map of live electricity use.
+  vec3 cityRadiance(float power, float cover, float mu, float facing, float ocean) {
+    float night = 1. - smoothstep(-.245, -.018, mu);
+    float haze = uCloudGain * smoothstep(.16,.88,cover);
+    float transmission = (1.-.59*haze) * mix(.32,1.,smoothstep(.015,.49,facing));
+    // Retain bright ports where the coarse land mask misses the shoreline.
+    float coast = 1.-smoothstep(.24,.535,ocean) * mix(.98,.52,smoothstep(.10,.44,power));
+    float signal = power * smoothstep(.012,.084,power);
+    float core = signal * (1.04+.44*signal) / (1.+.64*signal);
+    vec3 tint = mix(vec3(1.,.445,.139),vec3(1.,.798,.539),smoothstep(.19,.94,signal));
+    return tint * (core * night * coast * transmission * uNightGain * uDaylight);
+  }
+
   vec2 earthMaskUv(vec3 v) {
     vec3 n = normalize(v);
     return vec2(fract(atan(n.z,-n.x)/6.28318530718),
                 .5+asin(clamp(n.y,-1.,1.))/3.14159265359);
   }
 
-  float modelCloudShadow(vec3 n, vec3 sun, float mu) {
+  // Daytime shadows follow the solar ray. At night the lamp is below the
+  // local cloud column. Only one cover lookup is needed on either side.
+  float cloudColumn(vec2 uv, vec3 n, vec3 sun, float mu) {
     const float dh = ${CLOUD_SHELL_RATIO.toFixed(8)} * ${CLOUD_SHELL_RATIO.toFixed(8)} - 1.;
-    float t = dh / (sqrt(mu*mu+dh)+mu);
-    vec2 uv = earthMaskUv(n+t*sun)+vec2(uCloudOffset,0.);
-    float cover = texture2D(uCloudMask, uv).r;
-    return .35*smoothstep(.18,.81,cover)*smoothstep(.055,.24,mu);
+    if (mu > .055) {
+      float t = dh / (sqrt(mu*mu+dh)+mu);
+      uv = earthMaskUv(n+t*sun);
+    }
+    return texture2D(uCloudMask,uv+vec2(uCloudOffset,0.)).r;
   }
 
   float modeledOceanGlint(vec3 n, vec3 eye, vec3 sun, float water) {
