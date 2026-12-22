@@ -1,6 +1,6 @@
 import { digest, publisherLink } from "./publicationGate";
 import { hostOf, domainConsistency } from "./domainAliases";
-import { stage, publicChannels, HISTORY_WINDOW, channelItemCap } from "./publications";
+import { stage, publicChannels, HISTORY_WINDOW, channelItemCap, nextPreviewFailureExpiry } from "./publications";
 import { eq } from "drizzle-orm";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -235,7 +235,7 @@ export function getGlobeData(since?:string,now=Date.now()):GlobeData {
   if (!projection || stamp!==projection.stamp || eff<projection.at || eff>=projection.until) {
     const rows = publicChannels(eff,true);
     const dates = rows.flatMap(c=>c.items.map(i=>Date.parse(i.articleVerdictExpiresAt ?? i.previewExpiresAt!))).filter(Number.isFinite);
-    projection = {stamp,rows,at:eff,until:dates.length?Math.min(...dates):eff+60_000,
+    projection = {stamp,rows,at:eff,until:Math.min(dates.length?Math.min(...dates):eff+60_000,nextPreviewFailureExpiry(eff)),
       version:digest(JSON.stringify(rows)+(frozen?`:frozen:${frozen.snapshotAsOf}`:""))};
   }
   const {rows,version} = projection;

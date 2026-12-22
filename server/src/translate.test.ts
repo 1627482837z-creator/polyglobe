@@ -27,6 +27,7 @@ import {
   resetGoogleGatewayForTests,
   resolveChain,
   splitIntoChunks,
+  splitArticleTranslationChunks,
   stripInlineCodeJunk,
   translateArticle,
   translateTitles,
@@ -1479,4 +1480,18 @@ describe("阿里云机器翻译保底（2026-12-19 接入）", () => {
     expect(r.results[0].ok).toBe(false);
     expect(r.results[0].translated).toBe("Some headline here");
   });
+});
+
+test("near-limit named-entity list retains sentence context without relaxing validation",()=>{
+  const names=Array.from({length:44},(_,i)=>"County"+String(i).padStart(2,"0")).join(", ");
+  const paragraph="The expected rainfall will affect "+names+".";
+  expect(paragraph.length).toBeGreaterThan(400);
+  expect(new TextEncoder().encode(paragraph).length).toBeLessThanOrEqual(480);
+  expect(splitIntoChunks([paragraph]).chunks.length).toBe(2);
+  expect(splitArticleTranslationChunks(["First.",paragraph,"Last."])).toEqual({
+    chunks:["First.",paragraph,"Last."],paraOfChunk:[0,1,2]
+  });
+  const enormous=paragraph.repeat(3);
+  expect(splitArticleTranslationChunks([enormous]).chunks).toEqual(splitIntoChunks([enormous]).chunks);
+  expect(isPlausibleTranslation(paragraph,paragraph,"zh-Hans")).toBe(false);
 });

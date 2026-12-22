@@ -207,6 +207,23 @@ export function markPublishedRead(channel:string) {
   return sql.run("UPDATE vf_publications SET unread=0 WHERE unread=1 AND fingerprint IN (SELECT fingerprint FROM vf_members WHERE channel='global')").changes ? 1 : 0;
 }
 
+// The article cache records failures even when an item has not yet been
+// adjudicated by the background publication verifier. Use that same evidence
+// in every channel. This is a visibility rule, not a new extraction verdict.
+type NegativePreview = {url_key:string; category:string|null; expires_at:number; summary_qualified:number|null; summary_kind:string|null};
+function activePreviewFailures(now:number) {
+  return sql.query(`SELECT DISTINCT c.url_key,v.category,v.expires_at,v.summary_qualified,v.summary_kind
+    FROM vf_members m JOIN vf_candidates c USING(fingerprint)
+    JOIN article_verdicts v ON v.url_key=c.url_key
+    WHERE m.seen>? AND m.seen<=? AND v.verdict='failed'
+      AND v.checked_at<=? AND v.expires_at>?`)
+    .all(now-HISTORY_WINDOW,now,now,now) as NegativePreview[];
+}
+const HARD_PREVIEW_FAILURES = new Set(["blocked","paywall","js-required","no-content","not-found","title-mismatch","invalid-url"]);
+export function nextPreviewFailureExpiry(now:number):number {
+  return Math.min(Infinity,...activePreviewFailures(now).map(r=>r.expires_at));
+}
+
 export function publicChannels(now=Date.now(), includeLinks=false) {
   const groups = new Map(CHANNELS.map(ch => [ch.id, [] as NewsItem[]]));
   const unread = new Set<string>();
@@ -229,6 +246,7 @@ export function publicChannels(now=Date.now(), includeLinks=false) {
     // A shared body can be current in one channel and historical in another.
     const membership = (r: Member) => r.channel + ":" + r.fingerprint;
     const ready = new Set(rows.map(membership));
+    const negative = new Map(activePreviewFailures(now).map(r=>[r.url_key,r]));
     const candidates = sql.query("SELECT c.*,m.*"+members+"WHERE m.seen>? AND m.seen<=? ORDER BY m.rowid").all(now-HISTORY_WINDOW,now) as Member[];
     for (const r of candidates) {
       if (isBlockedSource({source:r.source,url:r.url_key}) || isLiveVideoItem({title:r.title,url:r.url_key}) || excludesMembership(r) || ready.has(membership(r)) || r.fingerprint !== fingerprint(r) ||
@@ -236,21 +254,29 @@ export function publicChannels(now=Date.now(), includeLinks=false) {
       const m = JSON.parse(r.metadata);
       const url = publisherLink(r,m.canonicalUrl || m.originalUrl || m.url);
       if (!url) continue;
-      const limited = r.retry_at > now;
+      const failure = negative.get(r.url_key);
+      const limited = r.retry_at > now || !!failure;
       const historical = r.seen <= now-DAY;
-      if (historical && r.reason && r.reason !== "pass") continue;
+      if (historical && ((r.reason && r.reason !== "pass") || failure)) continue;
       const linkOnly = historical || isPublisherOnly(url);
       const summary = linkOnly || isLivePromoSummary(m.summary) ? undefined : m.summary;
+      // A qualified publisher-provided RSS summary is useful, but never
+      // represents a verified full article. Other hard failures stay in the
+      // candidate pool and are excluded only while the stored verdict is fresh.
+      const qualifiedSummary = !!summary && failure?.summary_qualified === 1 && failure.summary_kind === m.summaryKind;
+      if (failure && HARD_PREVIEW_FAILURES.has(failure.category ?? "") &&
+          !qualifiedSummary && !linkOnly) continue;
+      const displayedSummary = failure && !qualifiedSummary ? undefined : summary;
       groups.get(r.channel)?.push({
         rank:m.rank, title:r.title, source:r.source, storyId:r.fingerprint,
         url, canonicalUrl:url, sourceDomain:new URL(url).hostname,
         publishedAt:m.publishedAt,publishedAtKind:m.publishedAtKind,publishedAtPrecision:m.publishedAtPrecision,
         urlStatus:"resolved", urlSource:m.urlSource, readable:false, articleReadable:false,
-        readerState:linkOnly ? "publisher-only" : limited ? (summary ? "summary-only" : "verified-failed") : "unverified",
-        summary, summaryKind:summary ? m.summaryKind : undefined,
+        readerState:linkOnly ? "publisher-only" : limited ? (displayedSummary ? "summary-only" : "verified-failed") : "unverified",
+        summary:displayedSummary, summaryKind:displayedSummary ? m.summaryKind : undefined,
         historical, lastSeenAt:new Date(r.seen).toISOString(),
         previewExpiresAt:new Date(historical ? r.seen+HISTORY_WINDOW :
-          Math.min(r.seen+DAY,limited ? r.retry_at : Infinity)).toISOString(),
+          Math.min(r.seen+DAY,r.retry_at > now ? r.retry_at : Infinity,failure?.expires_at ?? Infinity)).toISOString(),
       });
     }
     const tier = (i:NewsItem) => i.historical ? 3 : i.publicationId ? 0 : i.readerState==="unverified" ? 1 : 2;

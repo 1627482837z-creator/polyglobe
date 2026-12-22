@@ -217,3 +217,5 @@ describe("P0.1 墨西哥直连源", () => {
     expect(DIRECT_RSS_SOURCES.mx[2].url).toContain("jornada.com.mx/rss/edicion.xml");
   });
 });
+
+test("Pakistan prefers Express Tribune while retaining mixed-success Dawn",()=>{ expect(DIRECT_RSS_SOURCES.pk.map(s=>s.id)).toEqual(["express-tribune-rss","dawn-rss"]); expect(DIRECT_RSS_SOURCES.pk.map(s=>s.priority)).toEqual([1,2]); });

@@ -1496,6 +1496,25 @@ export function splitIntoChunks(
   return { chunks, paraOfChunk };
 }
 
+/**
+ * Keep a near-limit paragraph intact when its UTF-8 length still fits the
+ * smallest provider's 500-byte input cap (20-byte margin). Splitting at the
+ * former 400-character boundary can orphan a list of names with no sentence
+ * context and correctly trigger the unchanged language-quality guard.
+ * Longer paragraphs retain the existing chunking and provider behavior.
+ */
+export function splitArticleTranslationChunks(paragraphs:string[]) {
+  const chunks:string[] = [], paraOfChunk:number[] = [];
+  const encoder = new TextEncoder();
+  for(const [pi,p] of paragraphs.entries()) {
+    if (!p) continue;
+    const parts = encoder.encode(p).length <= 480
+      ? [p] : splitIntoChunks([p]).chunks;
+    for (const part of parts) { chunks.push(part); paraOfChunk.push(pi); }
+  }
+  return {chunks,paraOfChunk};
+}
+
 export type TranslateArticleResult = {
   translated: string[];
   fromCache: boolean;
@@ -1610,7 +1629,7 @@ export async function translateArticle(
       );
   }
 
-  const { chunks, paraOfChunk } = splitIntoChunks(workParas);
+  const { chunks, paraOfChunk } = splitArticleTranslationChunks(workParas);
   if (chunks.length === 0) {
     // 全是代码段/空段：没什么可翻的，直接回原文（ok=true，与空正文同义）
     return { translated: paragraphs, fromCache: false, ok: true, provider: "none" };

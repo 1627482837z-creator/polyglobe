@@ -131,8 +131,10 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
     { id: "hankyoreh-rss", name: "Hankyoreh", url: "https://www.hani.co.kr/rss/", language: "ko", priority: 2 },
   ],
   pk: [
-    { id: "dawn-rss", name: "Dawn", url: "https://www.dawn.com/feeds/home", language: "en", priority: 1 },
-    { id: "express-tribune-rss", name: "Express Tribune", url: "https://tribune.com.pk/feed/home", language: "en", priority: 2 },
+    // 2026-12-22: Express Tribune 2/2 live body responses; Dawn 3/5.
+    // Retain Dawn as a mixed-success source rather than blocking the entire host.
+    { id: "express-tribune-rss", name: "Express Tribune", url: "https://tribune.com.pk/feed/home", language: "en", priority: 1 },
+    { id: "dawn-rss", name: "Dawn", url: "https://www.dawn.com/feeds/home", language: "en", priority: 2 },
   ],
   id: [
     { id: "antara-rss", name: "ANTARA", url: "https://www.antaranews.com/rss/terkini.xml", language: "id", priority: 1 },

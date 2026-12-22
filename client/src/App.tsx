@@ -1321,7 +1321,7 @@ export default function App() {
   // 本小时翻译成功率文案：样本 <10 不给假精确数字
   const translateRateText =
     translateStats && translateStats.attempted >= 10 && translateStats.rate !== null
-      ? `本小时翻译成功率 ${Math.round(translateStats.rate * 100)}%`
+      ? `本小时综合翻译成功率 ${Math.round(translateStats.rate * 100)}%`
       : "本小时翻译样本不足";
   // 全局提示只在成功率跌破 50% 且样本足够时出现，可手动关闭；
   // 逐条状态才是常驻的诚实信号。
@@ -2331,7 +2331,10 @@ export default function App() {
                   {renderReader.article && (
                     <span>{renderReader.article.summaryOnly ? "RSS 更新于" : "正文抓取于"} {fmtTime(renderReader.article.fetchedAt)}</span>
                   )}
-                  {targetLang !== "orig" && <span>{translateRateText}</span>}
+                  {targetLang !== "orig" && renderReader.article && <span role="status">{
+                    readerTranslating ? "本篇翻译中…" : readerTranslateWarning ? "本篇翻译失败，保留原文"
+                      : readerTranslated ? "本篇译文已取得" : "本篇当前显示原文"
+                  }</span>}
                 </div>
               </header>
               {renderReader.status === "ready" && renderReader.article && targetLang !== "orig" && (

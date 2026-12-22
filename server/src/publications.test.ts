@@ -1,6 +1,6 @@
 import { beforeAll, afterEach, expect, test } from "bun:test";
 import { runMigrations, sqliteDb as sql } from "./db";
-import { auditBodies, restorePool, stage, publicationStats, readPublished, publicChannels, verifyCandidate, queueChannels, exposure, prunePublications } from "./publications";
+import { auditBodies, restorePool, stage, publicationStats, readPublished, publicChannels, verifyCandidate, queueChannels, exposure, prunePublications, nextPreviewFailureExpiry } from "./publications";
 import { assess, DAY, POLICY } from "./publicationGate";
 import { currentEditionProof, EDITION_PROOF } from "./publisherIdentity";
 import { extractDomContainer, verificationPages, ARTICLE_PARSER_VERSION, type ArticleResult } from "./article";
@@ -9,6 +9,7 @@ import { buildCandidates } from "./verifyQueue";
 import { getGlobeData } from "./news";
 import { normalizeUrl, parseRssItems } from "./rss";
 import type { NewsItem } from "./schema";
+import { CHANNELS } from "./channels";
 
 function clearPublications() {
   for (const t of ["vf_exposure","vf_publications","vf_bodies","vf_attempts","vf_members","vf_candidates"]) sql.run("DELETE FROM "+t);
@@ -767,4 +768,58 @@ test("channel pool and API exclude US-local AU mismatch but retain Australian co
   expect(data.channels.find(c=>c.id==="au")!.items.map(i=>i.url)).toEqual([goodUrl]);
   expect(data.channels.find(c=>c.id==="us")!.items.map(i=>i.url)).toEqual([badUrl]);
   expect(data.channels.find(c=>c.id==="kr")!.items.map(i=>i.url)).toEqual([koreaUrl]);
+});
+
+test("all channels suppress hard cached failures but retain candidates and healthy articles",async()=>{
+  const at=Date.now();
+  const blocked={...item,rank:1,title:"Blocked report about local trade",url:url+"-all-blocked",canonicalUrl:url+"-all-blocked"};
+  const healthy={...item,rank:2,title:"Independent report about railways",url:url+"-all-healthy",canonicalUrl:url+"-all-healthy"};
+  const transient={...item,rank:3,title:"Other report about agriculture",url:url+"-all-transient",canonicalUrl:url+"-all-transient"};
+  const ids=CHANNELS.map(c=>c.id);
+  try {
+    // Unique URLs per channel avoid the shared-story display deduplication.
+    for(const id of ids){
+      const member=(v:NewsItem)=>({...v,url:v.url+"-"+id,canonicalUrl:v.url+"-"+id});
+      stage(id,[member(blocked),member(healthy),member(transient)],at);
+      await recordVerdict([member(blocked).url],{verdict:"failed",category:"blocked",httpStatus:403,origin:"user"});
+      await recordVerdict([member(transient).url],{verdict:"failed",category:"network",origin:"user"});
+    }
+    const view=publicChannels(Date.now(),true);
+    for(const id of ids){
+      const result=view.find(c=>c.channelId===id)!.items;
+      expect(result.map(i=>i.url)).toEqual([healthy.url+"-"+id,transient.url+"-"+id]);
+      expect(result[1].readerState).toBe("verified-failed");
+      expect(queueChannels().find(c=>c.id===id)!.items.map(i=>i.url)).toContain(blocked.url+"-"+id);
+    }
+    expect(nextPreviewFailureExpiry(Date.now())).toBeGreaterThan(at);
+    await recordVerdict([blocked.url+"-pk"],{verdict:"ok"});
+    expect(publicChannels(Date.now(),true).find(c=>c.channelId==="pk")!.items.map(i=>i.url)).toContain(blocked.url+"-pk");
+  } finally { for (const id of ids) for (const v of [blocked,transient]) sql.run("DELETE FROM article_verdicts WHERE url_key=?",[v.url+"-"+id]); }
+});
+
+test("qualified summary survives a cached paywall, but not as full text",async()=>{
+  const link=url+"-qualified-paywall";
+  try {
+    stage("ke",[{...item,url:link,canonicalUrl:link,summary:paragraphs[0],summaryKind:"rss-description"}],Date.now());
+    await recordVerdict([link],{verdict:"failed",category:"paywall",httpStatus:402,summaryQualified:true,summaryKind:"rss-description",origin:"user"});
+    const v=publicChannels(Date.now(),true).find(c=>c.channelId==="ke")!.items[0];
+    expect(v.readerState).toBe("summary-only");
+    expect(v.readable).toBe(false);
+    expect(v.summary).toBe(paragraphs[0]);
+  } finally { sql.run("DELETE FROM article_verdicts WHERE url_key=?",[link]); }
+});
+
+test("expired negative visibility cache recovers candidate without calling source",async()=>{
+  const now=Date.now();
+  const link=url+"-expired-block";
+  try {
+    stage("ke",[{...item,url:link,canonicalUrl:link}],now);
+    await recordVerdict([link],{verdict:"failed",category:"blocked",httpStatus:403,origin:"user"});
+    // Explicit near-term expiry as a reproducible fixture, not production TTL.
+    sql.run("UPDATE article_verdicts SET expires_at=? WHERE url_key=?",[now+60000,link]);
+    const before=getGlobeData(undefined,now+1000);
+    expect(!before.unchanged && before.channels.find(c=>c.id==="ke")!.items).toHaveLength(0);
+    const after=getGlobeData(undefined,now+60001);
+    expect(!after.unchanged && after.channels.find(c=>c.id==="ke")!.items[0].readerState).toBe("unverified");
+  } finally { sql.run("DELETE FROM article_verdicts WHERE url_key=?",[link]); }
 });
