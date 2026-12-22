@@ -45,7 +45,7 @@ export { resetGoogleGatewayForTests } from "./translateGateway";
  * 正文翻译输入上限（2026-12-13 与提取口径对齐）：提取层最多给
  * 60 段（article.ts cleanTextParagraphs），CBS 长篇实测 60 段
  * 21569 字，旧的 20000 字硬限把提取放行的正文在翻译门口拒掉，
- * 且未进翻译链。60000 字约 150 个 400 字块、并发 4，正常长文
+ * 且未进翻译链。60000 字约 150 个 400 字块、阿里云并发 10，正常长文
  * 量级可覆盖；超限仍诚实 400，不无限放行烧免费额度。
  */
 export const MAX_ARTICLE_PARAGRAPHS = 60;
@@ -1023,9 +1023,15 @@ export function signAliyunRequest(opts: {
 
 /**
  * 阿里云机器翻译通用版批量翻译（保底）。官方 TranslateGeneral 单条文本
- * 一次请求、SourceText ≤5000 字符、QPS 上限 50；内部 4 并发逐条调用，
- * 任一条失败整批返回 null 留给下一家（已记账字符不退，见
- * reserveProviderChars）。错误响应（Code 非 200）不当译文。
+ * 一次请求、SourceText ≤5000 字符、QPS 上限 50；内部 10 并发逐条调用
+ * （2026-12-22 本地演示提速：4→10）。
+ * 部分失败不整批作废（2026-12-22）：单条失败先自动重试一次，仍失败只让
+ * 该条返回空字符串，其余成功照常返回；调用方 tryBatch/tryBatchArticle
+ * 的质量校验会把空字符串留作失败项（不缓存、不计成功、留给下一家）。
+ * 记账：每条只在首次尝试前 reserveAliyunChars 一次，重试不重复记账——
+ * 月度硬上限是内部护栏，重试同文本的少量低估有界（每条至多一次），
+ * 不会突破数量级；已记账字符不退（见 reserveProviderChars）。
+ * 错误响应（Code 非 200）不当译文。未配 key/语种不支持仍整批 null。
  */
 async function translateBatchViaAliyun(
   texts: string[],
@@ -1039,69 +1045,67 @@ async function translateBatchViaAliyun(
   const src = aliyunLang(sourceLang);
   const tgt = aliyunLang(targetLang);
   if (!src || !tgt) return null;
-  if (texts.some((t) => t.length > 5000)) return null;
-  const out: (string | null)[] = texts.map(() => null);
+  const out: string[] = texts.map(() => "");
   const queue = texts.map((_, i) => i);
-  let failed = false;
+
+  async function attempt(i: number, text: string): Promise<string | null> {
+    const { body } = signAliyunRequest({
+      accessKeyId: accessKeyId!,
+      accessKeySecret: accessKeySecret!,
+      params: {
+        Action: "TranslateGeneral",
+        FormatType: "text",
+        Scene: "general",
+        SourceLanguage: src!,
+        SourceText: text,
+        TargetLanguage: tgt!,
+      },
+      date: new Date(),
+      nonce: createHash("sha256")
+        .update(`${Date.now()}-${i}-${Math.random()}`)
+        .digest("hex"),
+    });
+    const res = await fetch("https://mt.cn-hangzhou.aliyuncs.com/", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body,
+      signal: AbortSignal.timeout(30_000),
+    }).catch(() => null);
+    if (!res || !res.ok) return null;
+    const json = (await res.json().catch(() => null)) as {
+      Code?: number | string;
+      Data?: { Translated?: string };
+    } | null;
+    const translated = json?.Data?.Translated?.trim();
+    if (
+      !json ||
+      Number(json.Code) !== 200 ||
+      !translated ||
+      isTranslationErrorText(translated)
+    ) {
+      return null;
+    }
+    return translated;
+  }
+
   const workers = Array.from(
-    { length: Math.min(4, queue.length) },
+    { length: Math.min(10, queue.length) },
     async () => {
-      while (queue.length > 0 && !failed) {
+      while (queue.length > 0) {
         const i = queue.shift()!;
         const text = texts[i];
-        if (!reserveAliyunChars(text.length)) {
-          failed = true;
-          return;
-        }
-        const { body } = signAliyunRequest({
-          accessKeyId,
-          accessKeySecret,
-          params: {
-            Action: "TranslateGeneral",
-            FormatType: "text",
-            Scene: "general",
-            SourceLanguage: src,
-            SourceText: text,
-            TargetLanguage: tgt,
-          },
-          date: new Date(),
-          nonce: createHash("sha256")
-            .update(`${Date.now()}-${i}-${Math.random()}`)
-            .digest("hex"),
-        });
-        const res = await fetch("https://mt.cn-hangzhou.aliyuncs.com/", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded",
-          },
-          body,
-          signal: AbortSignal.timeout(30_000),
-        }).catch(() => null);
-        if (!res || !res.ok) {
-          failed = true;
-          return;
-        }
-        const json = (await res.json().catch(() => null)) as {
-          Code?: number | string;
-          Data?: { Translated?: string };
-        } | null;
-        const translated = json?.Data?.Translated?.trim();
-        if (
-          !json ||
-          Number(json.Code) !== 200 ||
-          !translated ||
-          isTranslationErrorText(translated)
-        ) {
-          failed = true;
-          return;
-        }
-        out[i] = translated;
+        if (text.length > 5000) continue; // 单条超限只废该条
+        if (!reserveAliyunChars(text.length)) continue; // 额度到顶只废该条
+        const translated =
+          (await attempt(i, text)) ?? (await attempt(i, text));
+        if (translated) out[i] = translated;
       }
     },
   );
   await Promise.all(workers);
-  if (failed || out.some((x) => x === null)) return null;
-  return out as string[];
+  return out;
 }
 
 export type TranslateItem = {
@@ -1294,13 +1298,13 @@ export async function translateTitles(
       });
   }
 
-  /** 逐条提供方（Google / MyMemory）：并发 4，成功的从 remaining 里去掉。 */
+  /** 逐条提供方（Google / MyMemory）：并发 8（2026-12-22 提速：4→8），成功的从 remaining 里去掉。 */
   async function tryPerItem(
     fn: (title: string, sourceLang: string, targetLang: string) => Promise<string | null>,
   ) {
     const queue = [...remaining];
     const succeeded = new Set<string>();
-    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+    const workers = Array.from({ length: Math.min(8, queue.length) }, async () => {
       while (queue.length > 0) {
         const item = queue.shift()!;
         const translated = await fn(
@@ -1645,7 +1649,8 @@ export async function translateArticle(
   // 否则下次还会查错方向（2026-12-11 央视中→英误杀教训）。
   let validationRejected = false;
   const validChunk = (t: string | null | undefined, source: string): t is string => {
-    if (typeof t !== "string") return false;
+    // 空字符串=提供方该条失败（阿里云部分失败），不是质量校验拦截
+    if (typeof t !== "string" || !t.trim()) return false;
     if (isPlausibleTranslation(source, t, targetLang)) return true;
     validationRejected = true;
     return false;
@@ -1689,7 +1694,7 @@ export async function translateArticle(
         });
       }
     }
-    await Promise.all([worker(), worker()]);
+    await Promise.all([worker(), worker(), worker(), worker()]); // 2026-12-22 提速：2→4 worker
   }
 
   /** MyMemory 只翻未命中的块。 */
@@ -1697,7 +1702,7 @@ export async function translateArticle(
     fn: (text: string, sourceLang: string, targetLang: string) => Promise<string | null>,
   ) {
     const queue = remainingIdx();
-    const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
+    const workers = Array.from({ length: Math.min(8, queue.length) }, async () => {
       while (queue.length > 0) {
         const i = queue.shift()!;
         const t = await fn(chunks[i], sourceLang, targetLang).catch(() => null);

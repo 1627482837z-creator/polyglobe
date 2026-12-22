@@ -675,9 +675,9 @@ async function refreshNewsInner(startedAt: number,retryIds?:ReadonlySet<string>)
   const updated: string[] = [];
   const failed: { id: string; error: string }[] = [];
 
-  // 并发上限 6，避免同时打 34 个请求
+  // 并发上限 12（2026-12-22 本地演示提速：6→12），避免同时打 34 个请求
   const queue = CHANNELS.filter(ch=>!retryIds || retryIds.has(ch.id));
-  const workers = Array.from({ length: 6 }, async () => {
+  const workers = Array.from({ length: 12 }, async () => {
     while (queue.length > 0) {
       // R-02：超预算就不再开新频道，已开的等它自己超时/完成
       if (Date.now() > deadline) {

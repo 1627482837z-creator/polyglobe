@@ -1362,6 +1362,56 @@ describe("火山机器翻译保底（2026-12-19 接入）", () => {
     expect(r.results[0].ok).toBe(false);
     expect(r.results[0].translated).toBe("Some headline here");
   });
+
+  test("部分失败不整批作废：失败条重试一次，仍失败只废该条、记账不重复", async () => {
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_ID = "test-ak";
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_SECRET = "test-secret";
+    process.env.TRANSLATION_PROVIDER = "aliyun";
+    const calls = new Map<string, number>();
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      const text = new URLSearchParams(String(init?.body ?? "")).get("SourceText") ?? "";
+      calls.set(text, (calls.get(text) ?? 0) + 1);
+      if (text.includes("Flaky") && calls.get(text) === 1) {
+        return Response.json({ Code: 10010, Message: "transient" });
+      }
+      if (text.includes("Broken")) {
+        return Response.json({ Code: 10010, Message: "always fails" });
+      }
+      return Response.json({
+        Code: 200,
+        Message: "success",
+        Data: { Translated: "译文：" + text },
+      });
+    }) as typeof fetch;
+    const uniq = Date.now().toString(36);
+    const titles = [
+      `Good headline alpha ${uniq}`,
+      `Flaky headline beta ${uniq}`,
+      `Broken headline gamma ${uniq}`,
+    ];
+    const r = await translateTitles(
+      titles.map((title, i) => ({
+        channelId: "us",
+        url: `https://example.com/aliyun-partial-${uniq}-${i}`,
+        title,
+        sourceLang: "en",
+      })),
+      "zh-Hans",
+    );
+    const byTitle = new Map(r.results.map((x) => [x.title, x]));
+    expect(byTitle.get(titles[0])?.ok).toBe(true);
+    expect(byTitle.get(titles[1])?.ok).toBe(true); // 重试后成功
+    expect(byTitle.get(titles[2])?.ok).toBe(false); // 只废该条
+    expect(byTitle.get(titles[2])?.translated).toBe(titles[2]);
+    expect(calls.get(titles[0])).toBe(1);
+    expect(calls.get(titles[1])).toBe(2);
+    expect(calls.get(titles[2])).toBe(2);
+    const row = sqliteDb
+      .query("SELECT chars FROM translation_usage WHERE provider = 'aliyun' AND month = ?")
+      .get(volcMonthKey()) as { chars: number };
+    // 每条只记账一次，重试不重复记账
+    expect(row.chars).toBe(titles.reduce((n, t) => n + t.length, 0));
+  });
 });
 
 describe("阿里云机器翻译保底（2026-12-19 接入）", () => {
@@ -1479,6 +1529,56 @@ describe("阿里云机器翻译保底（2026-12-19 接入）", () => {
     );
     expect(r.results[0].ok).toBe(false);
     expect(r.results[0].translated).toBe("Some headline here");
+  });
+
+  test("部分失败不整批作废：失败条重试一次，仍失败只废该条、记账不重复", async () => {
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_ID = "test-ak";
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_SECRET = "test-secret";
+    process.env.TRANSLATION_PROVIDER = "aliyun";
+    const calls = new Map<string, number>();
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      const text = new URLSearchParams(String(init?.body ?? "")).get("SourceText") ?? "";
+      calls.set(text, (calls.get(text) ?? 0) + 1);
+      if (text.includes("Flaky") && calls.get(text) === 1) {
+        return Response.json({ Code: 10010, Message: "transient" });
+      }
+      if (text.includes("Broken")) {
+        return Response.json({ Code: 10010, Message: "always fails" });
+      }
+      return Response.json({
+        Code: 200,
+        Message: "success",
+        Data: { Translated: "译文：" + text },
+      });
+    }) as typeof fetch;
+    const uniq = Date.now().toString(36);
+    const titles = [
+      `Good headline alpha ${uniq}`,
+      `Flaky headline beta ${uniq}`,
+      `Broken headline gamma ${uniq}`,
+    ];
+    const r = await translateTitles(
+      titles.map((title, i) => ({
+        channelId: "us",
+        url: `https://example.com/aliyun-partial-${uniq}-${i}`,
+        title,
+        sourceLang: "en",
+      })),
+      "zh-Hans",
+    );
+    const byTitle = new Map(r.results.map((x) => [x.title, x]));
+    expect(byTitle.get(titles[0])?.ok).toBe(true);
+    expect(byTitle.get(titles[1])?.ok).toBe(true); // 重试后成功
+    expect(byTitle.get(titles[2])?.ok).toBe(false); // 只废该条
+    expect(byTitle.get(titles[2])?.translated).toBe(titles[2]);
+    expect(calls.get(titles[0])).toBe(1);
+    expect(calls.get(titles[1])).toBe(2);
+    expect(calls.get(titles[2])).toBe(2);
+    const row = sqliteDb
+      .query("SELECT chars FROM translation_usage WHERE provider = 'aliyun' AND month = ?")
+      .get(volcMonthKey()) as { chars: number };
+    // 每条只记账一次，重试不重复记账
+    expect(row.chars).toBe(titles.reduce((n, t) => n + t.length, 0));
   });
 });
 
