@@ -7,7 +7,8 @@ import nightLarge from "./viirs-2016-4k.webp?url";
 import { lunarBody } from "./moon";
 import { LunarFrame } from "./lunarFrame";
 import { LunarTour } from "./lunarTour";
-import { homeLens } from "./spaceFlight";
+import { homeLens, type Body } from "./spaceFlight";
+import { isSkyTap, skyPicker, type SkyPress } from "./skyPick";
 import { polarLight } from "./aurora";
 import { arrival, earthArrival, INTRO_MS, settled, sunriseShot, projectedEarthRadius, preserveArrivalBeat, sunriseFraming } from "./arrival";
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -397,6 +398,7 @@ function tryBlueMarble(map: THREE.CanvasTexture, size: number, wake: () => void,
 
 export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, layers, spaceView = false, solarSource = "model", auroraStatus, onAuroraStatus, onSolarSource, iss, rotationSpeed = 1, detailOpen = false, readerOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
   const mountRef = useRef<HTMLDivElement>(null);
+  const skyHint = useRef<HTMLSpanElement>(null);
   // R-11：WebGL 初始化失败（无 WebGL2/驱动异常）时，effect 里抛错不会被
   // 错误边界捕获——改成记 state、在渲染阶段 throw，边界才能兜底显示。
   const [webglError, setWebglError] = useState<Error | null>(null);
@@ -1097,6 +1099,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     let hoverShown: string | null = null;
     let lastHoverCheck = 0;
     const clearHover = () => {
+      if (skyHint.current) skyHint.current.hidden=true;
       st.hoverSlow = false;
       window.clearTimeout(hoverTimer);
       hoverCandidate = null;
@@ -1132,9 +1135,39 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       group.rotation.set(THREE.MathUtils.clamp(pitch,-MAX_PITCH,MAX_PITCH),yaw,0);
       orbitChanged = true;
     };
+    const pickSky = skyPicker(camera,[
+      {body:"earth", object:group, radius:RADIUS},
+      {body:"moon", object:moon.mesh, radius:1},
+      {body:"sun", object:solar.body, radius:1},
+    ]);
+    let skyPress: SkyPress | undefined;
+    let earthOverview: number | undefined;
+    const canPickSky = () => spaceViewRef.current && !opening && !!tour.report && !tour.pending &&
+      (!tour.flight || tour.flight.held);
+    const visit = (body: Body, e: PointerEvent) => {
+      if (body==="earth" && !tour.active) {
+        // Approach the selected patch in the existing Earth controller.
+        // A second tap backs out. Neither change touches the saved news pose.
+        const fit=fitDistance(camera.aspect);
+        const approach=st.targetDist>=fit*.9;
+        if (approach) {
+          setAnchor(e.clientX,e.clientY);
+          earthOverview=st.targetDist;
+        }
+        st.targetDist=approach ? Math.max(minZoomDist(camera.aspect),fit*.68) : earthOverview ?? fit;
+        invalidate.current();
+      } else {
+        tour.visitBody(body);
+      }
+    };
     let coastUntil=0;
     const onPointerDown = (e: PointerEvent) => {
       if (st.pointers.size >= 2) return;
+      // The first press during a flight is always the existing pause gesture.
+      // Once paused a new tap may redirect the flight.
+      const body=canPickSky() && !st.pointers.size && e.isPrimary && e.button===0
+        ? pickSky(e.clientX,e.clientY,el.getBoundingClientRect(),e.pointerType!=="mouse") : undefined;
+      skyPress=body ? {body,id:e.pointerId,x:e.clientX,y:e.clientY,time:e.timeStamp} : undefined;
       if (tour.active) tour.interrupt();
       anchor=null;
       invalidate.current();
@@ -1184,6 +1217,11 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         return;
       }
       if (!st.dragging) return;
+      if (skyPress) {
+        // Do not start rotating a tiny target away from a resting finger.
+        if (Math.hypot(e.clientX-skyPress.x,e.clientY-skyPress.y)<6) return;
+        skyPress=undefined;
+      }
       anchor = null; // A resumed single-finger drag owns rotation during zoom settling.
       const dx = e.clientX - st.lastPointer.x;
       const dy = e.clientY - st.lastPointer.y;
@@ -1249,6 +1287,23 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       return best;
     };
     const onHoverMove = (e: PointerEvent) => {
+      if (spaceViewRef.current && e.pointerType==="mouse" && !st.pointers.size) {
+        const hit=canPickSky() ? pickSky(e.clientX,e.clientY,el.getBoundingClientRect(),false) : undefined;
+        const local=!tour.flight && (tour.active ? (tour.close && hit==="moon") ||
+          (tour.mode==="sun" && hit==="sun") : hit==="earth");
+        const close=tour.active ? tour.magnified : st.targetDist<fitDistance(camera.aspect)*.9;
+        el.style.cursor=hit ? (local ? (close?"zoom-out":"zoom-in") : "pointer") : "grab";
+        const hint=skyHint.current;
+        if (hint) {
+          hint.hidden=!hit || local;
+          if (hit && !local) {
+            hint.textContent=hit==="earth"?"返回地球":hit==="moon"?"飞往月球":"飞往太阳";
+            hint.style.left=Math.max(6,Math.min(e.clientX+15,window.innerWidth-108))+"px";
+            hint.style.top=(e.clientY<64 ? e.clientY+22 : e.clientY-43)+"px";
+          }
+        }
+        return;
+      }
       // 只做桌面鼠标悬停；触摸/笔不做长按替代（手机不触发）。
       // 拖动中、聚焦动画中不显示。悬停卡 pointer-events:none，
       // 点击仍穿透到标记，走原有 onSelect → 详情卡 → 站内阅读路径。
@@ -1287,6 +1342,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     };
     const onPointerUp = (e: PointerEvent) => {
       if (!st.pointers.has(e.pointerId)) return;
+      const press=skyPress;
+      skyPress=undefined;
       invalidate.current(); st.lastLabelKey=null;
       const wasPinch = st.pinchDist !== null;
       st.pointers.delete(e.pointerId);
@@ -1305,7 +1362,13 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         st.lastInteract = performance.now();
         return;
       }
-      if (tour.active) {
+      if (press && canPickSky() && st.dragging && isSkyTap(press,e)) {
+        // A moon in accelerated orbit may have moved since touch-down.
+        if (tour.time.clock.playing || press.body===pickSky(e.clientX,e.clientY,el.getBoundingClientRect(),e.pointerType!=="mouse")) {
+          visit(press.body,e);
+        }
+      }
+      if (tour.active || (spaceViewRef.current && st.moved<6)) {
         st.dragging = false;
         el.style.cursor = "grab";
         return;
@@ -1352,6 +1415,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       st.lastInteract = performance.now();
     };
     const onWheel = (e: WheelEvent) => {
+      if (skyHint.current) skyHint.current.hidden=true;
       e.preventDefault();
       if (!e.deltaY || st.pointers.size) return;
       const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientHeight : 1;
@@ -1369,6 +1433,10 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       st.lastInteract = performance.now();
       st.dirty = true; // 缩放目标变了，下一帧必须渲染
     };
+    const lostPress = (e:PointerEvent) => {
+      if (spaceViewRef.current && st.pointers.has(e.pointerId)) onPointerUp(e);
+    };
+    el.addEventListener("lostpointercapture", lostPress);
     el.addEventListener("pointerdown", onPointerDown);
     el.addEventListener("pointermove", onPointerMove);
     el.addEventListener("pointermove", onHoverMove);
@@ -1388,6 +1456,9 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       const w = mount.clientWidth || 800;
       const h = mount.clientHeight || 600;
       if (w === viewportWidth && h === viewportHeight) return;
+      skyPress=undefined;
+      earthOverview=undefined;
+      if(skyHint.current) skyHint.current.hidden=true;
       viewportWidth=w;
       viewportHeight=h;
       const fitted=Math.abs(st.targetDist-fitDistance(st.camera.aspect))<.01;
@@ -1624,6 +1695,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     let cachedFocus: typeof st.focusAnim = null;
     const releaseInput = () => {
       clearHover();
+      skyPress=undefined;
       st.focusAnim = st.inertia = anchor = null;
       st.dragging = false;
       st.pinchDist = null;
@@ -1644,6 +1716,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       const now = performance.now();
       releaseInput();
       if (space) {
+        earthOverview=undefined;
         news = {
           pitch:group.rotation.x, yaw:group.rotation.y, distance:camera.position.z,
           aspect:camera.aspect, clustered:clusterRef.current, hold:Math.max(0,st.holdUntil-now),
@@ -2276,6 +2349,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       resizeObserver.disconnect();
       window.clearTimeout(hoverTimer);
       el.removeEventListener("pointerdown", onPointerDown);
+      el.removeEventListener("lostpointercapture", lostPress);
       el.removeEventListener("pointermove", onPointerMove);
       el.removeEventListener("pointermove", onHoverMove);
       el.removeEventListener("pointerleave", onPointerLeave);
@@ -2608,6 +2682,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
 
   return <>
     <div ref={mountRef} className="globe-mount" aria-label={spaceView ? "深空天体观察" : "3D 地球"} />
+    {spaceView && <span className="sky-point-hint" ref={skyHint} hidden aria-hidden="true"/>}
     {spaceView && tourControl && <Suspense fallback={<p className="sky-load-status waiting" role="status">正在加载天体导航…</p>}>
       <SpaceConsole tour={tourControl} source={solarSource}
       sun={!!layers.sun} moon={!!layers.moon} aurora={layers.aurora ? auroraStatus : undefined}/></Suspense>}

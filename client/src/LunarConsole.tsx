@@ -1,8 +1,8 @@
 import { useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef } from "react";
-import { SolarArchive } from "./SolarArchive";
+import { SkyGuide } from "./SkyGuide";
 import type { SolarSource } from "./sunDisc";
-import { EarthConsole, type SkyProps } from "./EarthConsole";
-import type { Destination } from "./spaceFlight";
+import { EarthConsole, visibleBodies, type SkyProps } from "./EarthConsole";
+import type { Body, Destination } from "./spaceFlight";
 import { UiIcon } from "./components/UiIcon";
 import { phaseName } from "./lunarFrame";
 import { phaseStops, span, speeds } from "./lunarTime";
@@ -14,7 +14,7 @@ const views: [LunarView,string][] = [
   ["near","月球正面"], ["far","月球背面"], ["orbit","地月全景"], ["earth","回望地球"],
 ];
 const sources = {
-  loading:"正在加载月面", mapped:"NASA LRO · LROC / LOLA",
+  loading:"正在加载月面", mapped:"NASA LRO",
   "no-relief":"LROC 月面 · 地形不可用", preview:"LRO 低清月面 · 高清不可用",
   model:"月面影像不可用 · 模拟球体",
 };
@@ -76,14 +76,17 @@ function Journey({s,tour}:{s:LunarReadout;tour:LunarTour}) {
     <div className="sky-foot"><Time s={s}/><span>{stopped?"拖动环顾":"镜头演示"}</span></div>
   </section>;
 }
-function SunView({s,tour,source}:{s:LunarReadout;tour:LunarTour;source:SolarSource}) {
+type ViewProps={s:LunarReadout;tour:LunarTour;openGuide:()=>void};
+function SunView({s,tour,source,openGuide}: ViewProps & {source:SolarSource}) {
   const back=s.solarFacing<-.995, front=s.solarFacing>.995;
   return <section className="sun-observer" aria-label="太阳观察">
     <aside className="sun-heading">
       <div className="sun-kicker">距日心 {distance.format(s.range)} km</div>
       <strong>太阳</strong>
       <span>{back?"背面 · 程序模拟":front?(source==="hmi"?"朝向地球 · 历史影像":"朝向地球 · 程序模拟"):"自由环绕 · 背面为模拟"}</span>
-      <SolarArchive source={source}/>
+      <button type="button" className="sky-profile" aria-haspopup="dialog" onClick={openGuide}>
+        太阳资料 <span>{source==="hmi"?"SDO/HMI":source==="unavailable"?"影像不可用":"模拟日面"}</span><UiIcon name="right"/>
+      </button>
       <Time s={s}/>
       {!s.live && <button type="button" className="sun-now" onClick={()=>{tour.time.reset(Date.now());tour.invalidate()}}>回到现在</button>}
     </aside>
@@ -100,14 +103,13 @@ function SunView({s,tour,source}:{s:LunarReadout;tour:LunarTour;source:SolarSour
 export default function SpaceConsole(props:SkyProps) {
   const {tour,source} = props;
   const [s,set] = useState<LunarReadout>();
+  const [guide,setGuide]=useState<Body>();
   useLayoutEffect(()=>{
     tour.report = set;
     tour.invalidate();
     const escape=(e:KeyboardEvent)=>{
-      if(e.key!=="Escape"||e.defaultPrevented||!tour.active)return;
+      if(e.key!=="Escape"||e.defaultPrevented||!tour.active||document.querySelector(".sky-notes[open]"))return;
       e.preventDefault();
-      const info=document.querySelector<HTMLDetailsElement>(".globe-mount ~ .sky-tools details[open]");
-      if(info){info.open=false;info.querySelector("summary")?.focus();return;}
       tour.fly("home");
     };
     document.addEventListener("keydown",escape);
@@ -133,14 +135,16 @@ export default function SpaceConsole(props:SkyProps) {
       <FlightButton type="button" data-flight="sun" aria-label="探索太阳" aria-pressed={here==="sun"}
         onClick={()=>go("sun")}><UiIcon name="sun"/>太阳</FlightButton>
     </nav>
-    {!s && <EarthConsole {...props}/>}
+    {!s && <EarthConsole {...props} openGuide={()=>setGuide("earth")}/>}
     {s && (s.flight!=="settled" ? <Journey s={s} tour={tour}/> :
-      s.view==="sun" ? <SunView s={s} tour={tour} source={source}/> :
-      s.view!=="home" ? <LunarConsole s={s} tour={tour}/> : null)}
+      s.view==="sun" ? <SunView s={s} tour={tour} source={source} openGuide={()=>setGuide("sun")}/> :
+      s.view!=="home" ? <LunarConsole s={s} tour={tour} openGuide={()=>setGuide("moon")}/> : null)}
+    {guide && <SkyGuide initial={guide} source={source} readout={s} visible={visibleBodies(props)}
+      close={()=>setGuide(undefined)} visit={body=>tour.visitBody(body)}/>}
   </div>;
 }
 
-function LunarConsole({s,tour}:{s:LunarReadout;tour:LunarTour}) {
+function LunarConsole({s,tour,openGuide}:ViewProps) {
   const near = s.view === "near" || s.view === "far";
   const free = s.free && near;
   const stamp = new Date(s.utc).toISOString();
@@ -161,23 +165,10 @@ function LunarConsole({s,tour}:{s:LunarReadout;tour:LunarTour}) {
         onClick={()=>act(()=>{tour.realScale=!s.realScale;})}>
         {s.realScale ? "真实比例" : "地月半径 ×12"} <UiIcon name="refresh"/>
       </button>}
-      <details className="lunar-info" onKeyDown={e=>{
-        if (e.key==="Escape" && e.currentTarget.open) {
-          e.preventDefault();
-          e.currentTarget.open=false;
-          e.currentTarget.querySelector("summary")?.focus();
-        }
-      }}>
-        <summary>{s.view==="earth" ? "NASA · 历史云图与夜灯" :
-          s.view==="orbit" && s.source==="mapped" ? "NASA LRO · 轨道推算" : sources[s.source]}</summary>
-        <div>
-          <b>观测说明</b>
-          <p>按 UTC 近似计算地月位置和月相。地心照明率描述从地球看到的月面，不随镜头改变。未模拟月食。</p>
-          <p>月面朝地点为经度 {s.longitude.toFixed(2)}°、纬度 {s.latitude.toFixed(2)}°。同步自转与轨道速度差形成天平动。</p>
-          <p>月面来自 <a href="https://science.nasa.gov/svs/cgi-moon-kit/" target="_blank" rel="noreferrer">NASA CGI Moon Kit</a>。地球使用 2002 年云图和 2016 年夜灯。日面采用历史影像或程序模拟。</p>
-          <p>轨迹显示过去约一个恒星月的位置。全景可切换真实比例。回望地球使用月球方向的长焦视角。</p>
-        </div>
-      </details>
+      <button type="button" className="sky-profile" aria-haspopup="dialog" onClick={openGuide}>
+        月球资料 <span>{s.view==="earth" ? "历史云图与夜灯" : s.view==="orbit" ?
+          "地月轨道推算" : sources[s.source]}</span><UiIcon name="right"/>
+      </button>
     </div>
     <div className="lunar-transport" role="group" aria-label="公转时间">
       <div className="lunar-clock">

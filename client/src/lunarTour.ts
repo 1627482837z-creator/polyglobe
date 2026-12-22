@@ -2,7 +2,7 @@ import * as T from "three";
 import { AstronomyClock, earthKm, Ephemeris } from "./astronomy";
 import { dayMs, lunarKm, LunarFrame } from "./lunarFrame";
 import { LunarTime, span } from "./lunarTime";
-import { bodyOf, centerOf, type Destination, framingDistance, ObserverPose, origin, renderRange, solarKm, SpaceFlight } from "./spaceFlight";
+import { bodyOf, centerOf, type Body, type Destination, framingDistance, ObserverPose, origin, renderRange, solarKm, SpaceFlight } from "./spaceFlight";
 import type { MoonSource } from "./moon";
 
 export type LunarView = "near" | "far" | "orbit" | "earth";
@@ -139,6 +139,7 @@ export class LunarTour {
   sunDistance = 66;
   report?: (snapshot?: LunarReadout) => void;
   get close() { return this.mode === "near" || this.mode === "far"; }
+  get magnified() { return this.goal>1.1; }
   get detailed() { return this.close || this.pose.eye.distanceTo(this.lastMoon)<155000; }
   private readonly lastMoon = new T.Vector3();
 
@@ -207,6 +208,16 @@ export class LunarTour {
     this.pending=mode;
     this.turn=undefined;
     this.invalidate();
+  }
+  visitBody(body: Body) {
+    if (this.active && !this.flight && !this.pending &&
+        ((body==="moon" && this.close) || (body==="sun" && this.mode==="sun"))) {
+      // Keep the current hemisphere and the user's viewing direction.
+      this.goal=this.magnified ? 1 : 1.65;
+      this.invalidate();
+      return;
+    }
+    this.fly(body==="earth" ? "home" : body==="moon" ? "near" : "sun");
   }
   select(mode: LunarView, now: number) {
     if(this.flight || this.pending || !((this.close && (mode==="near"||mode==="far")) || this.mode===mode)) {

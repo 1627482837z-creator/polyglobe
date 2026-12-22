@@ -111,15 +111,18 @@
 .sun-observer { position: absolute; inset: 0; }
 .sun-kicker { font-size: 12px; letter-spacing: .035em; }
 .sun-heading strong { color: #fff3de; font-size: clamp(23px,2vw,32px); font-weight: 560; }
-.sun-heading .solar-archive { position: relative; z-index: 2; }
-.sun-heading .solar-archive summary { font-size: 12px; }
-.sun-heading .solar-archive > div {
-  top: calc(100% + 6px);
-  bottom: auto;
-  max-height: min(50dvh,450px);
-  width: min(316px,100vw - 36px);
-  overscroll-behavior: contain;
-  text-shadow: none;
+.sky-tools .sky-profile {
+  display: inline-flex; gap: 6px; align-items: center; padding: 0 8px 0 10px;
+  min-height: 34px; color: var(--sky-light); font-size: 12px; white-space: nowrap;
+  background: var(--sky-glass); border: var(--sky-line); border-radius: 10px;
+}
+.sky-profile span { font-size: 11px; color: #b7c7d7; }
+.sky-profile svg { width: 13px; height: 13px; }
+.sky-profile:hover { border-color: var(--sky-light); }
+.sky-point-hint {
+  position: fixed; z-index: 7; pointer-events: none; background: #0b131df2;
+  color: #f2f7fd; border: 1px solid #ffffff28; border-radius: 10px;
+  font-size: 12px; padding: 7px 12px; line-height: 1.4;
 }
 .sun-heading .sky-time { font-size: 12px; }
 .sun-heading .sun-now { color: #ffdaa4; border: var(--sky-line); background: var(--sky-glass); }
@@ -130,7 +133,7 @@
   .sky-tools .lunar-views button { padding: 0 3px; }
   .sun-heading { max-width: 150px; }
   .sun-heading .sky-time { display: grid; font-size: 11px; }
-  .sun-heading .solar-archive summary { font-size: 11px; }
+  .sky-tools .sky-profile { font-size: 11px; gap: 3px; padding: 0 5px; }
 }
 .sky-home-title, .sky-home-actions, .sky-home-actions button, .sky-notes header {
   display: flex;
@@ -172,21 +175,61 @@
 .sky-notes {
   pointer-events: auto;
   color-scheme: dark;
-  width: min(432px,100vw - 32px); max-height: calc(100dvh - 44px);
+  width: min(472px,100vw - 26px); max-height: min(820px,100dvh - 36px);
   overflow: auto; overscroll-behavior: contain;
   background: #0b111b; border: 1px solid #2d3c50; border-radius: 21px;
   color: #c0cede; font-size: 14px; line-height: 1.68; padding: 0;
 }
 .sky-notes::backdrop { background: #0009; }
-.sky-notes article { padding: 0 clamp(17px,4vw,26px) 20px; }
-.sky-notes header { position: sticky; top: 0; background: #0b111b; justify-content: space-between; padding: 16px 0 11px; border-bottom: 1px solid #ffffff19; }
+/* When a full column fits beside the disk, keep the subject in view. */
+@media (min-width: 1180px) and (min-aspect-ratio: 5/3) {
+  .sky-notes {
+    width: min(448px, 50vw - 36dvh - 30px);
+    margin: auto auto auto 18px;
+    scrollbar-width: thin; scrollbar-color: #344359 transparent;
+  }
+  .sky-notes::backdrop { background: linear-gradient(90deg,#01040999,transparent 48%); }
+  .sky-tools:has(.sky-notes[open]) :is(.lunar-heading,.sun-heading,.lunar-views,.lunar-help,.space-view-caption) {
+    visibility: hidden;
+  }
+}
+.sky-notes article { padding: 0 clamp(15px,4vw,24px); }
+.sky-notes header { position: sticky; top: 0; z-index: 1; background: #0b111b; justify-content: space-between; padding: 13px 0; }
 .sky-notes h2, .sky-notes h3 { margin: 0; font-weight: 550; color: #edf6ff; }
 .sky-notes h2 { font-size: 20px; }
-.sky-notes h3 { font-size: 15px; margin-top: 18px; }
+.sky-notes h3 { font-size: 15px; margin-top: 13px; }
 .sky-notes p { margin: 5px 0 10px; }
 .sky-notes a { color: #aad9ff; text-underline-offset: 3px; }
-.sky-notes .sky-credit { font-size: 12px; color: #9baebf; }
+.sky-notes .sky-credit { font-size: 12px; color: #a8bbcf; margin-top: 9px; }
 .sky-notes button { display: grid; place-items: center; padding: 0; width: 36px; border-radius: 50%; }
+.sky-notes[data-body=moon] { --sky-light: #d7e6f5; }
+.sky-notes[data-body=sun] { --sky-light: #ffd39e; }
+.sky-notes[data-body=earth] { --sky-light: #a3d7ff; }
+.sky-notes .guide-tabs { display: flex; padding: 4px; border-radius: 13px; background: #060a10; border: var(--sky-line); }
+.sky-notes .guide-tabs button,.sky-notes .guide-visit {
+  display: flex; flex: 1; width: auto; background: none; color: #acbdcf;
+  font-size: 13px; border-radius: 9px; border: none;
+}
+.sky-notes .guide-tabs button[aria-pressed=true] { color: var(--sky-light); background: #1e2a39; }
+.sky-notes .guide-heading { display: flex; align-items: center; justify-content: space-between; min-height: 83px; }
+.guide-heading strong { display: block; font-size: 28px; line-height: 1.4; color: #f4f7fc; font-weight: 550; }
+.guide-heading > svg { width: 54px; height: 54px; stroke-width: .95; margin-inline-end: 9px; }
+.guide-heading { font-size: 12px; color: var(--sky-light); }
+.guide-moon { display: flex; align-items: center; gap: 4px; flex-direction: row-reverse; }
+.guide-phase { display: block; width: 76px; height: 76px; }
+.sky-notes .guide-stamp { color: #acbed3; font-size: 12px; line-height: 1.5; margin: -2px 0 10px; }
+.guide-facts {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 0; padding: 10px 0;
+  border-block: 1px solid #fff2;
+}
+.guide-facts dt { font-size: 12px; color: #9dadbf; }
+.guide-facts dd { font-size: 16px; line-height: 1.55; margin: 0; font-weight: 520; color: #f1f5fc; }
+.sky-notes footer { position: sticky; bottom: 0; padding: 8px 0 13px; background: #0b111b; }
+.sky-notes .guide-visit { width: 100%; min-height: 42px; color: #091420; background: var(--sky-light); font-weight: 600; }
+.sky-notes .guide-visit:hover { background: #edf6ff; }
+.sky-notes .guide-visit:focus-visible { outline-offset: 2px; }
+.sky-notes .solar-archive summary { font-size: 13px; }
+.sky-notes .solar-archive strong { font-size: 14px; }
 .sky-notes .solar-archive { width: 100%; }
 .sky-notes .solar-archive > div { position: static; width: 100%; max-height: none; overflow: visible; }
 @media (max-width:1060px), (max-height:620px) {
@@ -194,6 +237,9 @@
   .app-space-view .space-view-caption { gap: 4px; bottom: max(14px,env(safe-area-inset-bottom)); }
   .sky-home-title strong { font-size: 20px; }
   .sky-home-actions button { min-height: 40px; }
+}
+@media (max-width: 780px) and (max-aspect-ratio: 2/3) and (min-height: 690px) {
+  .sky-tools .space-view-hint { display: block; }
 }
 @media (max-width:1060px) and (min-aspect-ratio:4/5), (max-height:545px) and (orientation:landscape) {
   .sky-home-actions { display: grid; justify-items: start; gap: 5px; }
@@ -238,7 +284,7 @@
   .sun-heading .sun-kicker { display: none; }
   .sun-heading strong { font-size: 18px; }
   .sun-heading .sky-time { flex-basis: 100%; font-size: 11px; }
-  .sun-heading .solar-archive { position: static; }
+  .sky-tools .sky-profile { min-height: 30px; font-size: 11px; gap: 4px; padding-inline: 7px; }
 }
 @media (max-height:545px) and (orientation:landscape) {
   .sky-tools { --sky-top: max(12px,env(safe-area-inset-top)); --sky-pad: max(12px,env(safe-area-inset-left)); }
@@ -252,9 +298,8 @@
   .sky-tools .lunar-views button { font-size: 11px; min-height: 29px; }
   .sky-tools .lunar-heading { max-width: 185px; }
   .sun-heading { display: grid; gap: 2px; top: 76px; max-width: 183px; font-size: 11px; }
-  .sun-heading .sky-time, .sun-heading .solar-archive summary { font-size: 10px; }
-  .sun-heading .solar-archive { position: static; }
-  .sun-heading .solar-archive > div { position: fixed; left: 12px; top: 166px; max-height: calc(100dvh - 178px); }
+  .sun-heading .sky-time { font-size: 10px; }
+  .sky-tools .sky-profile { min-height: 30px; gap: 3px; padding-inline: 6px; font-size: 11px; }
   .sky-tools .sky-flight { bottom: 12px; padding: 9px 14px; }
   .sky-track { margin: 7px 0; }
   .sky-tools .sun-look { bottom: 14px; }
@@ -263,6 +308,17 @@
 @media (max-height:710px) and (min-width:781px) and (orientation:landscape) {
   .sky-tools .lunar-heading { top: 76px; }
   .sky-tools .lunar-views { top: 76px; right: var(--sky-pad); left: auto; }
+}
+@media (max-width: 390px) {
+  .guide-facts { gap: 9px; }
+  .guide-facts dd { font-size: 14px; }
+  .guide-phase { height: 56px; width: 56px; }
+  .guide-moon { gap: 1px; font-size: 11px; }
+  .sky-notes .guide-stamp { font-size: 11px; }
+}
+@media (max-height: 545px) {
+  .sky-notes header { padding: 8px 0; }
+  .sky-notes footer { position: static; }
 }
 @keyframes sky-settle { from { opacity:0 } to { opacity:1 } }
 @media (prefers-reduced-motion:no-preference) {
