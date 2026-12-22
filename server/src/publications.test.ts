@@ -823,3 +823,21 @@ test("expired negative visibility cache recovers candidate without calling sourc
     expect(!after.unchanged && after.channels.find(c=>c.id==="ke")!.items[0].readerState).toBe("unverified");
   } finally { sql.run("DELETE FROM article_verdicts WHERE url_key=?",[link]); }
 });
+
+test("Tagesschau removes only linked recommendation cards, not actual reporting",()=>{
+  const head='<div class="article-head"><h1 class="article-head__headline">'+title+'</h1><p class="metatextline">Stand: 22.12.2026</p><p class="article-head__shorttext">An independently attributed report.</p></div>';
+  const card='<div class="copytext-element-wrapper"><div class="teaser-absatz"><a class="teaser-absatz__link" href="/ausland/europa/related-100.html"><p>12.06.2026</p><p>Related article, not this report.</p></a></div></div>';
+  const body=paragraphs.map(p=>'<p class="textabsatz">'+p+'</p>').join("");
+  const wrap=(extra:string)=>'<article class="container content-wrapper__group">'+head+body+extra+'</article>';
+  expect(publishedText(checkLayout("tagesschau.de","tagesschau",wrap(card)))).toEqual(["An independently attributed report.",...paragraphs]);
+  expect(checkLayout("tagesschau.de","tagesschau",wrap(card.replace("</a>","</a><p>Standalone body text.</p>"))).reason).not.toBe("pass");
+});
+
+test("Yahoo pickup remains a genuine original link but never a verified body or queue candidate",()=>{
+  const link="https://news.yahoo.co.jp/pickup/6607155";
+  stage("jp",[{...item,url:link,canonicalUrl:link,title:"Yahoo pickup fixture",source:"Yahoo!ニュース",claimedPublisherUrl:"https://news.yahoo.co.jp"}],Date.now());
+  const row=publicChannels(Date.now(),true).find(c=>c.channelId==="jp")!.items[0];
+  expect(row.readerState).toBe("publisher-only");
+  expect(row.readable).toBe(false);
+  expect(queueChannels().find(c=>c.id==="jp")!.items).toHaveLength(0);
+});

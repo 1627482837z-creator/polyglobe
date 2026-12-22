@@ -98,8 +98,10 @@ export type DirectRssSourceConfig = {
 
 export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
   mn: [
-    { id: "ikon-mn-rss", name: "iKon.mn", url: "https://ikon.mn/rss", language: "mn", priority: 1 },
-    { id: "mnb-rss", name: "МҮОНРТ", url: "https://www.mnb.mn/rss.xml", language: "mn", priority: 2 },
+    // 2026-12-22 cloud probe: MNB 3/3 passed the unchanged body gate.
+    // iKon remains publisher-link-only, not a substitute for full text.
+    { id: "mnb-rss", name: "МҮОНРТ", url: "https://www.mnb.mn/rss.xml", language: "mn", priority: 1 },
+    { id: "ikon-mn-rss", name: "iKon.mn", url: "https://ikon.mn/rss", language: "mn", priority: 2 },
   ],
   za: [
     { id: "sanews-rss", name: "SAnews", url: "https://www.sanews.gov.za/rss.xml", language: "en", priority: 1 },
@@ -142,8 +144,11 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
   ],
   au: [
     { id: "abc-au-rss", name: "ABC News", url: "https://www.abc.net.au/news/feed/45910/rss.xml", language: "en", priority: 1 },
-    { id: "guardian-au-rss", name: "The Guardian Australia", url: "https://www.theguardian.com/australia-news/rss", language: "en", priority: 2 },
-    // SMH 有付费墙迹象、正文偏短，作第三源兜底（Guardian AU 对 Railway 出口 403）
+    // Replace the historically 403-prone direct Guardian AU feed, not
+    // Guardian discovery articles (the live audit found mixed success).
+    // SBS official Australia feed: fresh RSS + 3/3 strict local body checks.
+    { id: "sbs-au-rss", name: "SBS News", url: "https://www.sbs.com.au/news/topic/australia/feed", language: "en", priority: 2 },
+    // SMH 有付费墙迹象、正文偏短，作第三源兜底
     { id: "smh-rss", name: "The Sydney Morning Herald", url: "https://www.smh.com.au/rss/feed.xml", language: "en", priority: 3 },
   ],
   tr: [
@@ -189,7 +194,10 @@ export const DIRECT_RSS_SOURCES: Record<string, DirectRssSourceConfig[]> = {
   ],
   th: [
     { id: "matichon-rss", name: "Matichon", url: "https://www.matichon.co.th/feed", language: "th", priority: 1 },
-    { id: "thairath-rss", name: "Thairath", url: "https://www.thairath.co.th/rss/news", language: "th", priority: 2 },
+    // Thairath is already blocked and its feed repeatedly returns 403.
+    // Bangkok Post Thailand feed returned fresh RSS and 3/3 body responses
+    // (2/3 passed the strict gate) in the Dec 22 cloud probe.
+    { id: "bangkok-post-rss", name: "Bangkok Post", url: "https://www.bangkokpost.com/rss/data/thailand.xml", language: "en", priority: 2 },
   ],
   vn: [
     { id: "tuoi-tre-rss", name: "Tuổi Trẻ", url: "https://tuoitre.vn/rss/tin-moi-nhat.rss", language: "vi", priority: 1 },

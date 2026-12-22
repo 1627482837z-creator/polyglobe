@@ -1,3 +1,4 @@
+import { isPublisherOnly } from "./domainAliases";
 import { auditBodies, readPublished, exposure, publicationStats, restorePool, prunePublications, queueChannels, markPublishedRead, recordUserVerification } from "./publications";
 import { SUPPORTED_LANGS, UnsupportedLanguageError, translateArticle, translateTitles } from "./translate";
 import { getSourceHealth } from "./directSources";
@@ -300,6 +301,8 @@ const server = Bun.serve({
           }
           const item = found.item;
           const readUrl = pickReadUrl(item);
+          if ([item.url,item.canonicalUrl,item.originalUrl].some(u=>u && isPublisherOnly(u)))
+            return json({error:"这篇报道仅提供原文链接，请前往媒体网站阅读。",code:"publisher-only"},403);
           if (!readUrl) return unavailableReason(NO_DIRECT_URL.code, NO_DIRECT_URL.message);
           try {
             article = await fetchArticle(readUrl,{title:item.title,source:item.source},{origin:"user"});
@@ -359,6 +362,8 @@ const server = Bun.serve({
           snapshot().channels.flatMap(c=>c.items), {itemUrls:[rawUrl]});
         if (!found.ok) return unavailableReason(found.code, found.message);
         const item = found.item;
+        if ([rawUrl,item.url,item.canonicalUrl,item.originalUrl].some(u=>u && isPublisherOnly(u)))
+          return json({error:"这篇报道仅提供原文链接，请前往媒体网站阅读。",code:"publisher-only"},403);
         try {
           const article = await fetchArticle(rawUrl,
             {title:item.title, source:item.source},

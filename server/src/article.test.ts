@@ -1,5 +1,5 @@
 import { describe, expect, test} from "bun:test";
-import { cleanTextParagraphs, extractArticleRegex, extractStructuredBody, isCodeJunk} from "./article";
+import { hasRestrictedArticleBody, cleanTextParagraphs, extractArticleRegex, extractStructuredBody, isCodeJunk} from "./article";
 
 // 2026-12-11 乱码杂质回归：线上实测央视混播放器 JS、中新网混畅言
 // 评论 JS、BBC 混图片说明样板。修法是正文出口统一过滤，见 article.ts。
@@ -107,6 +107,36 @@ const body = "First paragraph of the structured article body with enough detail 
 const html = `<html><head><script type="application/ld+json">${JSON.stringify({"@type":"NewsArticle",articleBody:body.replace(/\\n/g,"\n")})}</script></head><body></body></html>`;
 const out = extractStructuredBody(html);
 expect(out.join("")).toContain("First paragraph");
+});
+test("flat publisher JSON-LD body retains sentences beyond 2,000 chars", () => {
+  const body = Array.from({length: 48}, (_, i) =>
+    `Section ${i+1} reports the outcome in detail, including the comments from local officials and the next steps for the community.`
+  ).join(" ");
+  const html = `<script type="application/ld+json">${JSON.stringify({articleBody:body})}</script>`;
+  const out = extractStructuredBody(html);
+  expect(out.length).toBeGreaterThan(2);
+  expect(out.every(p => p.length <= 2000)).toBe(true);
+  expect(out.join(" ")).toBe(body);
+});
+test("explicit premium JSON-LD is never expanded by the long-body repair", () => {
+  const body = Array.from({length: 48}, (_, i) =>
+    `Section ${i+1} provides additional details about the event and reactions by local officials.`
+  ).join(" ");
+  const html = `<script type="application/ld+json">${JSON.stringify({isAccessibleForFree:false,articleBody:body})}</script>`;
+  expect(extractStructuredBody(html)).toEqual([]);
+});
+test("only article-level explicit restriction with body is treated as paywall", () => {
+  const html = (node: unknown) => `<script type="application/ld+json">${JSON.stringify(node)}</script>`;
+  expect(hasRestrictedArticleBody(html({articleBody:"preview",isAccessibleForFree:false}))).toBe(true);
+  expect(hasRestrictedArticleBody(html({"@graph":[{articleBody:"preview",isAccessibleForFree:"false"}]}))).toBe(true);
+  expect(hasRestrictedArticleBody(html({articleBody:"preview",isAccessibleForFree:"False"}))).toBe(true);
+  expect(hasRestrictedArticleBody(html({articleBody:"free",isAccessibleForFree:true}))).toBe(false);
+  expect(hasRestrictedArticleBody(html({isAccessibleForFree:false,name:"optional subscription"}))).toBe(false);
+});
+test("oversized unsplittable structured blob is not promoted as an article", () => {
+  const body = "unstructured ".repeat(250);
+  const html = `<script type="application/ld+json">${JSON.stringify({articleBody:body})}</script>`;
+  expect(extractStructuredBody(html)).toEqual([]);
 });
 test("无结构化正文返回空数组不编造", () => {
 expect(extractStructuredBody("<html><body><p>短</p></body></html>")).toEqual([]);

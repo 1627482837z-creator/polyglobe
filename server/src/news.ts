@@ -1,5 +1,5 @@
 import { digest, publisherLink } from "./publicationGate";
-import { hostOf, domainConsistency } from "./domainAliases";
+import { hostOf, domainConsistency, isPublisherOnly } from "./domainAliases";
 import { stage, publicChannels, HISTORY_WINDOW, channelItemCap, nextPreviewFailureExpiry } from "./publications";
 import { eq } from "drizzle-orm";
 import { existsSync, readFileSync } from "node:fs";
@@ -539,8 +539,12 @@ export async function fetchChannelPool(ch:ChannelDef, deadline:number,
   if (official.status==="rejected") console.warn("[news] 直连源暂不可用",ch.id,official.reason);
   const base = discovery.status==="fulfilled" ? filterLiveVideoItems(filterBlockedSources(discovery.value.items)).filter(item=>!excludeFromChannel(ch.id,item)) : [];
   // 新接单源频道保留完整的聚合列表，仅在聚合不可用时扩大直供占比。
-  const supplementOnly = ["ca", "ng", "ar", "ua", "mn", "za", "ke", "cl"].includes(ch.id);
-  const items = mergeSupplements(base, candidates, {
+  const supplementOnly = ["ca", "ar", "ua", "za", "ke", "cl"].includes(ch.id);
+  // Reuse the same feed requests, but prefer the locally confirmed news
+  // supply rather than using publisher-only links to fill direct slots.
+  const localBodyCandidates = ch.id === "mn" ? candidates.filter(c=>!isPublisherOnly(c.item.canonicalUrl||c.item.url)) : [];
+  const direct = ch.id === "mn" && localBodyCandidates.length>=6 ? localBodyCandidates : candidates;
+  const items = mergeSupplements(base, direct, {
     directFirst: !base.length || (hasDirectRssConfig(ch.id) && !supplementOnly),
   }).slice(0, channelItemCap(ch.id));
   if (!items.length) throw discovery.status==="rejected" ? discovery.reason : new Error("没有可用来源");

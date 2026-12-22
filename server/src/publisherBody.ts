@@ -6,6 +6,7 @@ import { parseHTML } from "linkedom";
 const layouts = new Map([
   ...editionLayouts,
   ["kbc.co.ke", ["KBC Digital", ".e-ct-outer > .entry-content.rbct"]],
+  ["tagesschau.de", ["tagesschau", "article.container.content-wrapper__group"]],
   ["sanews.gov.za", ["SAnews", "article.node-detail.node--view-mode-full > .node-content > div:not([class])"]],
   ["radio.uchile.cl", ["Diario y Radio Universidad Chile", ".post.post-single > .post-content"]],
   ["ukrinform.net", ["Ukrinform", "article.news > .newsText"]],
@@ -84,6 +85,8 @@ function preparePremiumTimes(main: Element): boolean {
 
 export function publisherBody(doc: Document, host: string): Region | undefined {
   if (host === "news.cctv.com") return cctvBody(doc);
+  // Other Tagesschau templates retain the established generic path.
+  if (host === "tagesschau.de" && !doc.querySelector("article.container.content-wrapper__group .copytext-element-wrapper .teaser-absatz")) return;
   const layout = host === "yna.co.kr" && doc.querySelector(".story-news")
     ? ["Yonhap", ".story-news"] : layouts.get(host);
   if (!layout) return;
@@ -94,6 +97,39 @@ export function publisherBody(doc: Document, host: string): Region | undefined {
   const main = regions[0];
   if (!main) return invalid;
   let lead: string | undefined;
+  if (host === "tagesschau.de") {
+    // The normal report template embeds linked teaser cards between paragraphs.
+    // Never remove a block carrying independent prose or guess at a new layout.
+    const head=main.firstElementChild;
+    const intro=head?.querySelectorAll("p.article-head__shorttext");
+    if (regions.length!==1 || !head?.matches(".article-head") || intro?.length!==1 ||
+        !text(intro[0]) || head.querySelectorAll("h1.article-head__headline").length!==1 ||
+        [...head.querySelectorAll("p")].some(p=>!p.matches(".metatextline,.article-head__shorttext")) ||
+        intro[0].closest("[hidden],[aria-hidden=true]")) return invalid;
+    const leadPara=doc.createElement("p");
+    leadPara.textContent=text(intro[0]);
+    head.replaceWith(leadPara);
+    for(const box of [...main.children]) {
+      if(box===leadPara || box.matches("p.textabsatz,h2.meldung__subhead")) continue;
+      if(box.matches("div.copytext-element-wrapper")) {
+        const cards=box.querySelectorAll(".teaser-absatz");
+        const card=cards[0], links=card?.querySelectorAll("a.teaser-absatz__link");
+        const link=links?.[0], href=link?.getAttribute("href")??"";
+        if(cards.length!==1 || links?.length!==1 ||
+            !/^\/(?:inland|ausland|wirtschaft|wissen|sport|investigativ|faktenfinder|regional)\/[^?#]+-\d+\.html$/.test(href) ||
+            text(box)!==text(card) || [...box.querySelectorAll("p,h2,h3,blockquote")].some(p=>!link.contains(p))) return invalid;
+        box.remove();continue;
+      }
+      if(box.matches("div.copytext__audio") && box.querySelector(".v-instance") &&
+          !box.querySelector("p,h2,h3,blockquote")) {box.remove();continue;}
+      if(box.matches("div.meldungsfooter") &&
+          [...box.children].every(e=>e.matches(".taglist,.sendungsbezug,.socialbuttons")) &&
+          [...box.querySelectorAll("p")].every(p=>p.closest(".sendungsbezug") && /^Dieses Thema im Programm:/.test(text(p)))) {box.remove();continue;}
+      if(box.matches("div") && box.children.length===1 && box.firstElementChild?.matches(".backlink") &&
+          !text(box)) {box.remove();continue;}
+      return invalid;
+    }
+  }
   if (host === "kbc.co.ke") {
     for (const box of [...main.children]) {
       if (box.matches("p,h2,h3")) continue;

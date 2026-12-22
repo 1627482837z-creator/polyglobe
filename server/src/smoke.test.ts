@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 /**
  * 接口冒烟测试（P1-5 最小集，功能相关）：拉起一个真实服务端进程
  * （隔离数据库 + 隔离端口），验证 globe-data（含 refreshing/pending）
@@ -184,4 +185,29 @@ describe("POST /api/mark-channel-read", () => {
     const cn = body.channels.find((c) => c.id === "cn");
     expect(cn?.hasNew).toBe(false);
   });
+});
+
+test("link-only publisher policy blocks direct body and translation endpoints without network",async()=>{
+  const url="https://news.yahoo.co.jp/pickup/1234567", source="Yahoo!ニュース", title="Yahoo original link fixture", claim="https://news.yahoo.co.jp";
+  const fp=createHash("sha256").update(JSON.stringify([url,title,source,claim])).digest("hex");
+  const conn=new Database(DB_DIR+"/app.db");
+  try {
+    const now=Date.now();
+    conn.run("INSERT INTO vf_candidates(fingerprint,url_key,title,source,claim,discovered) VALUES(?,?,?,?,?,?)",[fp,url,title,source,claim,now]);
+    conn.run("INSERT INTO vf_members(channel,fingerprint,metadata,seen) VALUES(?,?,?,?)",["jp",fp,JSON.stringify({rank:1,url,canonicalUrl:url}),now]);
+    const data=await (await fetch(BASE+"/api/globe-data")).json() as any;
+    expect(data.channels.find((c:any)=>c.id==="jp").items.find((i:any)=>i.url===url).readerState).toBe("publisher-only");
+    for(const force of ["0","1"]){
+      const r=await fetch(BASE+"/api/article?"+new URLSearchParams({url,force}));
+      expect(r.status).toBe(403);
+      expect(await r.json()).toMatchObject({code:"publisher-only"});
+    }
+    const r=await fetch(BASE+"/api/translate-article",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({url,targetLang:"zh-Hans"})});
+    expect(r.status).toBe(403);
+    expect(await r.json()).toMatchObject({code:"publisher-only"});
+    expect(conn.query("SELECT count(*) AS n FROM article_verdicts WHERE url_key=?").get(url)).toEqual({n:0});
+  } finally {
+    conn.run("DELETE FROM vf_members WHERE fingerprint=?",[fp]);
+    conn.run("DELETE FROM vf_candidates WHERE fingerprint=?",[fp]);conn.close();
+  }
 });

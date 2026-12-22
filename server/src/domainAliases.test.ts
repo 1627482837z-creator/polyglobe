@@ -1,3 +1,4 @@
+import { isPublisherOnly } from "./domainAliases";
 import { describe, expect, test } from "bun:test";
 import {
   canonicalOutletDomain,
@@ -38,4 +39,12 @@ describe("domainAliases 阶段1.5 别名登记", () => {
     expect(hostOf("not a url")).toBeNull();
     expect(normalizeHost("localhost")).toBeNull();
   });
+});
+
+
+test("Yahoo pickup is link-only, not real Yahoo articles or other publishers",()=>{
+  expect(isPublisherOnly("https://news.yahoo.co.jp/pickup/6607155")).toBe(true);
+  expect(isPublisherOnly("https://news.yahoo.co.jp/articles/84983d2c9857375bb2f31310842974d7ad96c4cb")).toBe(false);
+  expect(isPublisherOnly("https://other.example.org/pickup/6607155")).toBe(false);
+  expect(isPublisherOnly("https://ikon.mn/n/example")).toBe(true);
 });

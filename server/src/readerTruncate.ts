@@ -49,7 +49,7 @@ export function urlLooksLiveBlog(rawUrl: string): boolean {
 
 /** 段首时间戳：16:04 / 16.04 / [16:04] / Ore 16:04 等直播更新常见形态 */
 const TIMESTAMP_HEAD =
-  /^\s*(?:\[|\(|ore\s+|h\s*)?(?:[01]?\d|2[0-3])[:.][0-5]\d(?:\s*(?:am|pm))?\b/i;
+  /^\s*(?:\[|\(|ore\s+|h\s*)?(?:[01]?\d|2[0-3])[:.][0-5]\d(?:\s*(?:am|pm))?\b(?![./]\d)/i;
 
 export function countTimestampHeads(paragraphs: string[]): number {
   return paragraphs.filter((p) => TIMESTAMP_HEAD.test(p)).length;

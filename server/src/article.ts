@@ -676,6 +676,35 @@ function extractImages(contentHtml: string, baseUrl: string): { src: string; alt
  * 1) JSON-LD articleBody（NewsArticle 等结构化数据）；
  * 2) class 含 article__text / article-text 的 div 块文本。
  */
+/** A publisher may serialize the entire articleBody as one flat string.
+ * Preserve the original sentences before the cleaner's 2,000-char paragraph cap.
+ * Reject unusually large/unsplittable structured candidates rather than silently
+ * promoting their truncated prefix. No changes to the publisher/title gate. */
+function splitStructuredParagraphs(body: string): string[] | null {
+  if (body.length > 120_000) return null;
+  const blocks = htmlToTextParagraphs(body);
+  const out: string[] = [];
+  for (const raw of blocks) {
+    let text = decodeEntities(raw).replace(/\s+/g, " ").trim();
+    while (text.length > 2000) {
+      const prefix = text.slice(0, 2000);
+      // Prefer a genuine sentence end, otherwise keep the candidate as-is
+      // unavailable: splitting a non-prose blob could inflate quality scores.
+      const ends = [...prefix.matchAll(/[.!?](?:["'”’)]*)\s+|[。！？]/gu)];
+      const last = ends.at(-1);
+      if (!last || last.index === undefined || last.index < 700) return null;
+      const cut = last.index + last[0].length;
+      out.push(text.slice(0, cut).trim());
+      text = text.slice(cut).trim();
+      if (out.length >= 60) return null;
+    }
+    if (text) out.push(text);
+    if (out.length > 60) return null;
+  }
+  if (out.join("\n").length > 60_000) return null;
+  return out;
+}
+
 export function extractStructuredBody(html: string): string[] {
   for (const m of html.matchAll(
     /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi,
@@ -686,9 +715,16 @@ export function extractStructuredBody(html: string): string[] {
       for (const node of nodes) {
         const body = (node as { articleBody?: unknown })?.articleBody;
         if (typeof body === "string" && body.trim().length >= 60) {
-          const paras = cleanTextParagraphs(
-            body.split(/\n+/).map((x) => x.trim()).filter(Boolean),
-          );
+          const raw = body.split(/\n+/).map((x) => x.trim()).filter(Boolean);
+          const longFlat = raw.some(p => p.length > 2000);
+          // Some premium pages embed a full articleBody even though their
+          // visible page is only a preview. Never recover hidden premium text
+          // through the long-body improvement; leave access/preview handling intact.
+          if (longFlat && (/["']isAccessibleForFree["']\s*:\s*["']?false/i.test(html) ||
+              /\b(?:data-paywall=["']true|rel=["']next)["']/i.test(html))) continue;
+          const split = longFlat ? splitStructuredParagraphs(raw.join("\n")) : raw;
+          if (!split) continue;
+          const paras = cleanTextParagraphs(split);
           if (paras.join("").length >= 60) return paras;
         }
       }
@@ -714,6 +750,25 @@ export function extractStructuredBody(html: string): string[] {
  * 图片：Readability 内容图 + og:image 兜底（Readability 在 linkedom 下
  * 会剥掉 <img>，所以 og:image 是主要图源）。
  */
+/** Explicit access metadata attached to articleBody is not a teaser-length
+ * heuristic. Do not expose the embedded paid text even via another parser. */
+export function hasRestrictedArticleBody(html: string): boolean {
+  if (!/isAccessibleForFree/i.test(html)) return false;
+  for (const m of html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      const data = JSON.parse(m[1].trim());
+      const nodes = Array.isArray(data) ? data : [data];
+      for (const n of nodes) {
+        if (!n || typeof n !== "object") continue;
+        const items = Array.isArray(n["@graph"]) ? [n,...n["@graph"]] : [n];
+        if (items.some(node => node && typeof node.articleBody === "string" &&
+          (node.isAccessibleForFree === false || (typeof node.isAccessibleForFree === "string" && node.isAccessibleForFree.trim().toLowerCase() === "false")))) return true;
+      }
+    } catch { /* malformed structured data does not establish a paywall */ }
+  }
+  return false;
+}
+
 function extractContent(
   html: string,
   finalUrl: string,
@@ -726,6 +781,9 @@ function extractContent(
   strategy: string;
   pollutionRate: number;
 } {
+  if (hasRestrictedArticleBody(html)) {
+    throw new ArticleError(402, "原文站明确标记为付费/受限正文，仅可通过媒体原文入口阅读", "paywall");
+  }
   const publishedAt = extractPublishedAt(html);
   // 按句切段：linkedom 下 Readability 的 textContent 常常是一整块无换行文本。
   const splitSentences = (text: string): string[] => {

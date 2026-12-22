@@ -208,6 +208,32 @@ describe("标题匹配补原文链接（2026-12-10）", () => {
     expect(fallback.items.map(i=>i.url)).toEqual(primary.map(i=>i.url));
   });
 
+  test("Nigeria replaces failed channel source with existing Premium Times without extra feed requests",async()=>{
+    const ch=CHANNELS.find(c=>c.id==="ng")!;
+    const blocked={...googleItem("Blocked news","Channels Television"),canonicalUrl:"https://www.channelstv.com/news/blocked"};
+    const base=[blocked,...Array.from({length:9},(_,i)=>googleItem("Discovery news "+i,"Other Media","https://news.google.com/rss/articles/ng-"+i))];
+    const direct=Array.from({length:9},(_,i)=>candidate("Nigeria local report "+i,"https://www.premiumtimesng.com/news/fixture-"+i,"Premium Times Nigeria","premium-times-rss"));
+    let calls=0;
+    const pool=await fetchChannelPool(ch,Date.now()+5000,{fetchPrimary:async()=>base,fetchDirect:async()=>{calls++;return direct}});
+    expect(calls).toBe(1);
+    expect(pool.items).toHaveLength(10);
+    expect(pool.items.some(i=>i.source==="Channels Television")).toBe(false);
+    expect(pool.items.filter(i=>i.source==="Premium Times Nigeria")).toHaveLength(5);
+    const fallback=retainRecentLinks([], [blocked,...base.slice(1)],Date.now(),Date.now(),10,"ng");
+    expect(fallback.some(i=>i.source==="Channels Television")).toBe(false);
+  });
+  test("Mongolia fills direct slots from MNB rather than link-only iKon if enough supply exists",async()=>{
+    const ch=CHANNELS.find(c=>c.id==="mn")!;
+    const base=Array.from({length:10},(_,i)=>googleItem("Mongolia discovery "+i,"Other Media","https://news.google.com/rss/articles/mn-"+i));
+    const direct=[...Array.from({length:9},(_,i)=>candidate("Local MNB report "+i,"https://www.mnb.mn/article/fixture-"+i,"МҮОНРТ","mnb-rss")),
+      ...Array.from({length:9},(_,i)=>candidate("Original link "+i,"https://ikon.mn/n/fixture-"+i,"iKon.mn","ikon-mn-rss"))];
+    let calls=0;
+    const pool=await fetchChannelPool(ch,Date.now()+5000,{fetchPrimary:async()=>base,fetchDirect:async()=>{calls++;return direct}});
+    expect(calls).toBe(1);
+    expect(pool.items.filter(i=>i.source==="МҮОНРТ")).toHaveLength(5);
+    expect(pool.items.some(i=>i.source==="iKon.mn")).toBe(false);
+  });
+
   test("相同标题不能把其他媒体的链接挂到聚合标题下",()=>{
     const title="Same story reported by two separate publishers";
     const row={...googleItem(title,"BBC"),claimedPublisherUrl:"https://www.bbc.com"};

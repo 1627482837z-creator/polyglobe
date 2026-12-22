@@ -219,3 +219,11 @@ describe("P0.1 墨西哥直连源", () => {
 });
 
 test("Pakistan prefers Express Tribune while retaining mixed-success Dawn",()=>{ expect(DIRECT_RSS_SOURCES.pk.map(s=>s.id)).toEqual(["express-tribune-rss","dawn-rss"]); expect(DIRECT_RSS_SOURCES.pk.map(s=>s.priority)).toEqual([1,2]); });
+
+test("Thailand one-for-one feed replacement and Mongolia priority preserve request counts",()=>{
+  expect(DIRECT_RSS_SOURCES.th.map(s=>s.id)).toEqual(["matichon-rss","bangkok-post-rss"]);
+  expect(DIRECT_RSS_SOURCES.th[1].language).toBe("en");
+  expect(DIRECT_RSS_SOURCES.mn.map(s=>s.id)).toEqual(["mnb-rss","ikon-mn-rss"]);
+  expect(DIRECT_RSS_SOURCES.ng).toHaveLength(1);
+  expect(DIRECT_RSS_SOURCES.au.map(s=>s.id)).toEqual(["abc-au-rss","sbs-au-rss","smh-rss"]);
+});

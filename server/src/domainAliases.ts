@@ -57,10 +57,15 @@ export function hostOf(url: string | null | undefined): string | null {
   }
 }
 
-// This outlet's pages carry an explicit restriction on reusing article text.
+// Publisher restrictions or a proven digest landing page: provide only its
+// canonical link, not a pretend full article. Actual Yahoo article paths are
+// unaffected; the pickup page itself links explicitly to the full story.
 export function isPublisherOnly(url: string) {
   const host = hostOf(url);
-  return host === "ikon.mn" || !!host?.endsWith(".ikon.mn");
+  if (host === "ikon.mn" || !!host?.endsWith(".ikon.mn")) return true;
+  if (host !== "news.yahoo.co.jp") return false;
+  try { return /^\/pickup\/\d+\/?$/.test(new URL(url).pathname); }
+  catch { return false; }
 }
 
 function hostMatchesDomain(host: string, domain: string): boolean {

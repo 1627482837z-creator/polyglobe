@@ -630,6 +630,12 @@ export default function App() {
       // 从抽屉（全球流）直达阅读同样压层，返回先关阅读回抽屉。
       if (!readerOpenRef.current) pushLayer("reader");
       readerOpenRef.current = true;
+      if (item.readerState === "publisher-only") {
+        memory.forget(key);
+        readerRestore.current=null;
+        setReader({item,channelId,status:"preview"});
+        return;
+      }
       if (opts?.track === false && cached) {
         setReader({item,channelId,status:"ready",article:cached.article,continuity:"reconnecting"});
       } else {

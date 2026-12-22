@@ -31,5 +31,11 @@ export function isCountryChannelMismatch(channelId: string, item: ChannelEvidenc
 }
 
 export function excludeFromChannel(channelId: string, item: ChannelEvidence): boolean {
-  return isPublisherCopyrightNotice(item) || isCountryChannelMismatch(channelId, item);
+  // Two independent Channels Television articles returned fresh 403 in the
+  // Nigeria audit. Route this edition to proven alternatives without blocking
+  // any other edition or conflating foreign publishers with irrelevant news.
+  const hosts = [item.canonicalUrl,item.originalUrl,item.url].map(hostOf);
+  const blockedNigeria = channelId === "ng" && (hosts.includes("channelstv.com") ||
+    (hosts.every(h=>!h || h==="news.google.com") && /^channels television$/i.test(item.source?.trim()??"")));
+  return blockedNigeria || isPublisherCopyrightNotice(item) || isCountryChannelMismatch(channelId, item);
 }

@@ -97,3 +97,11 @@ describe("超长兜底与正常文", () => {
     expect(r).toEqual({ paragraphs: paras });
   });
 });
+
+test("dates in ordinary German reports do not count as live timestamps or truncate body",()=>{
+  const dates=["12.06.2026","21.08.2026","15.05.2026","19.08.2026","03.06.2026","12.06.2026"];
+  const paras=[...Array.from({length:43},(_,i)=>"A complete ordinary news paragraph "+i),...dates];
+  expect(countTimestampHeads(dates)).toBe(0);
+  expect(truncateForReading("https://www.tagesschau.de/ausland/europa/example-100.html",paras)).toEqual({paragraphs:paras});
+  expect(countTimestampHeads(["14.45 - update","14:45 update","[15:30] update"])).toBe(3);
+});
