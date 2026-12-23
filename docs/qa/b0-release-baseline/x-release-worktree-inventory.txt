@@ -1,0 +1,79 @@
+B0 read-only snapshot generated at 2026-12-23T23:54:21.4951568+08:00
+=== x-release HEAD/status ===
+3fcf728b009cda0c7b2224f3ee994fa47b49e896
+ M .env.example
+ M client/src/App.tsx
+ M client/src/Globe.tsx
+ M client/src/desktop.css
+ M client/src/theme.css
+ M client/src/x/XFeedPanel.tsx
+ M client/src/x/x.css
+ M server/src/x/collector.ts
+ M server/src/x/countries.ts
+ M server/src/x/index.ts
+ M server/src/x/store.ts
+ M server/src/x/xdata.ts
+?? client/src/globeFocus.ts
+?? client/src/x/countryCentroids.ts
+?? client/src/x/xGeo.ts
+?? server/src/x/analysisTypes.ts
+?? server/src/x/config.ts
+?? server/src/x/dual.test.ts
+?? server/src/x/globeFocus.test.ts
+?? server/src/x/intelligence.test.ts
+?? server/src/x/intelligence.ts
+?? server/src/x/socialdata.ts
+?? server/src/x/types.ts
+?? server/src/x/xGeo.test.ts
+
+=== x-release tracked diff numstat ===
+25	1	.env.example
+53	5	client/src/App.tsx
+18	10	client/src/Globe.tsx
+7	0	client/src/desktop.css
+16	0	client/src/theme.css
+408	76	client/src/x/XFeedPanel.tsx
+447	96	client/src/x/x.css
+616	134	server/src/x/collector.ts
+96	1	server/src/x/countries.ts
+35	4	server/src/x/index.ts
+607	123	server/src/x/store.ts
+65	0	server/src/x/xdata.ts
+
+=== origin/main changes since x-release HEAD 3fcf728 ===
+M	.env.example
+M	client/src/x/XFeedPanel.tsx
+M	server/src/index.ts
+M	server/src/x/collector.ts
+M	server/src/x/index.ts
+A	server/src/x/postAdapter.ts
+M	server/src/x/store.ts
+A	server/src/x/twexCollector.test.ts
+A	server/src/x/twexCollector.ts
+M	server/src/x/x.test.ts
+
+=== files overlapping origin/main changes since 3fcf728 ===
+.env.example
+client/src/x/XFeedPanel.tsx
+server/src/x/collector.ts
+server/src/x/index.ts
+server/src/x/store.ts
+
+=== untracked files in x-release with sizes ===
+client/src/globeFocus.ts | 1136 bytes
+client/src/x/countryCentroids.ts | 5378 bytes
+client/src/x/xGeo.ts | 945 bytes
+server/src/x/analysisTypes.ts | 3847 bytes
+server/src/x/config.ts | 3321 bytes
+server/src/x/dual.test.ts | 28738 bytes
+server/src/x/globeFocus.test.ts | 1691 bytes
+server/src/x/intelligence.test.ts | 21816 bytes
+server/src/x/intelligence.ts | 28193 bytes
+server/src/x/socialdata.ts | 9870 bytes
+server/src/x/types.ts | 2324 bytes
+server/src/x/xGeo.test.ts | 2622 bytes
+
+=== local main dirty overlap with x-release dirty ===
+client/src/App.tsx
+client/src/Globe.tsx
+client/src/theme.css

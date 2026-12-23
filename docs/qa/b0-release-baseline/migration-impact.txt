@@ -1,0 +1,84 @@
+B0 read-only snapshot generated at 2026-12-23T23:54:21.4951568+08:00
+=== origin/main drizzle files ===
+drizzle/0001_initial.sql
+drizzle/0002_live_news_tables.sql
+drizzle/0003_add_has_new_flag_to_channel_snapshots.sql
+drizzle/0004_add_translations_cache_table.sql
+drizzle/0005_add_new_urls_to_channel_snapshots.sql
+drizzle/0006_url_resolutions.sql
+drizzle/0007_add_article_translations.sql
+drizzle/0008_hot_topics_history.sql
+drizzle/0009_feed_bodies.sql
+drizzle/0010_google_news_resolution.sql
+drizzle/0011_article_verdicts.sql
+drizzle/0012_verdict_trace.sql
+drizzle/0013_summary_governance.sql
+drizzle/0014_event_explanations.sql
+drizzle/0015_reader_observation.sql
+drizzle/0016_fetch_attempts.sql
+drizzle/0017_verify_queue.sql
+drizzle/0018_currents_shadow.sql
+drizzle/0019_reader_backoff.sql
+drizzle/0020_verified_first.sql
+drizzle/0021_translation_usage.sql
+drizzle/meta/_journal.json
+
+=== local drizzle files ===
+0001_initial.sql
+0002_live_news_tables.sql
+0003_add_has_new_flag_to_channel_snapshots.sql
+0004_add_translations_cache_table.sql
+0005_add_new_urls_to_channel_snapshots.sql
+0006_url_resolutions.sql
+0007_add_article_translations.sql
+0008_hot_topics_history.sql
+0009_feed_bodies.sql
+0010_google_news_resolution.sql
+0011_article_verdicts.sql
+0012_verdict_trace.sql
+0013_summary_governance.sql
+0014_event_explanations.sql
+0015_reader_observation.sql
+0016_fetch_attempts.sql
+0017_verify_queue.sql
+0018_currents_shadow.sql
+0019_reader_backoff.sql
+0020_verified_first.sql
+0021_translation_usage.sql
+0022_ai_intel.sql
+
+=== diff drizzle trees origin/main -> local HEAD ===
+A	drizzle/0022_ai_intel.sql
+
+=== 0022_ai_intel.sql objects ===
+CREATE TABLE IF NOT EXISTS ai_calls (
+CREATE INDEX IF NOT EXISTS ai_calls_state_idx ON ai_calls (state, created_at);
+CREATE INDEX IF NOT EXISTS ai_calls_created_idx ON ai_calls (created_at);
+CREATE TABLE IF NOT EXISTS ai_cache (
+CREATE INDEX IF NOT EXISTS ai_cache_expires_idx ON ai_cache (expires_at);
+CREATE TABLE IF NOT EXISTS ai_analyses (
+CREATE INDEX IF NOT EXISTS ai_analyses_selected_idx ON ai_analyses (selected, score);
+CREATE TABLE IF NOT EXISTS ai_events (
+CREATE TABLE IF NOT EXISTS ai_briefings (
+CREATE TABLE IF NOT EXISTS ai_budgets (
+CREATE TABLE IF NOT EXISTS ai_circuit (
+INSERT OR IGNORE INTO ai_budgets (scope, per_minute, per_hour, per_day)
+
+=== AI storage wiring (local) ===
+server\src\index.ts:18: import { db, sqliteDb } from "./db";
+server\src\index.ts:440: const gen = await generateExplanation(f.eventId ?? members[0]?.url ?? "unknown", e, { sqlite: sqliteDb });
+server\src\index.ts:443: persisted = persistExplanation(sqliteDb, f.eventId ?? members[0]?.url ?? "unknown", e, gen).persisted;
+server\src\index.ts:572: return json(buildSelectionResponse(sqliteDb, { liveKeys, channel, limit }));
+server\src\index.ts:584: return json(buildHotResponse(sqliteDb, { channels, limit }));
+server\src\index.ts:593: return json(buildBriefingResponse(sqliteDb, iso, { channels }));
+server\src\ai\selection.ts:281: const sqlite = deps.sqlite ?? (await import("../db")).sqliteDb;
+server\src\ai\grouping.ts:682: const sqlite = deps.sqlite ?? (await import("../db")).sqliteDb;
+
+=== X separate DB wiring (origin/main x/store.ts) ===
+* 翻译缓存；即使 x.db 损坏或删除，主站新闻地球仍可独立运行。
+import { mkdirSync } from "node:fs";
+export function defaultXDatabasePath(): string {
+if (process.env.X_DATABASE_PATH?.trim()) return process.env.X_DATABASE_PATH.trim();
+constructor(filePath: string = defaultXDatabasePath(), readonly policy: XBudgetPolicy = { dailyCap: X_DAILY_CREDIT_CAP, balanceFloor: X_BALANCE_FLOOR, emptyLimit: X_EMPTY_POLL_LIMIT_PER_DAY }) {
+mkdirSync(dirname(filePath), { recursive: true });
+this.db = new Database(filePath, { create: true });

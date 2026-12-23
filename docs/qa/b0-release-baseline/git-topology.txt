@@ -1,0 +1,70 @@
+B0 read-only snapshot generated at 2026-12-23T23:54:21.4951568+08:00
+
+=== git ls-remote origin refs/heads/main refs/heads/release/x-live ===
+b9aa00acdb66be19182ac22213ef872a8a8dfa6d	refs/heads/main
+
+=== git branch -vv ===
+* main           32ff0a3 [origin/main: ahead 3, behind 5] feat(ai): add AI selection pipeline and insight cards
++ release/x-live 3fcf728 (D:/polyglobe-x-release) [origin/main: behind 3] fix(x): pace xdataapi requests to respect 1 rps limit
+
+=== git worktree list ===
+D:/polyglobe           32ff0a3 [main]
+D:/polyglobe-x-release 3fcf728 [release/x-live]
+
+=== merge-base HEAD origin/main ===
+56192c61b95c247e19a3595f0e12245cf76490d8
+
+=== rev-list --left-right --count HEAD...origin/main ===
+3	5
+
+=== rev-list --left-right --count release/x-live...origin/main ===
+0	3
+
+=== git log --graph --oneline --decorate --all -25 ===
+* b9aa00a (origin/main, origin/HEAD) Add official AI and technology accounts to Twex polling rotation
+* 892b7b0 feat(x): add TwexAPI collector with isolated budget and shared XPost adapters
+* 1f65d1d fix(x): limit collection to 30 minutes and persist restart cooldown
+* 3fcf728 (release/x-live) fix(x): pace xdataapi requests to respect 1 rps limit
+* 911a57a feat(x): add live X feed module with isolated collector and panel
+| * 32ff0a3 (HEAD -> main) feat(ai): add AI selection pipeline and insight cards
+| * d77c762 feat(ai): add AI intelligence infrastructure
+| * c636c94 P0: POLYGLOBE AI 源码审计与升级架构设计（基线 683 测试 680 通过/3 项环境相关既有失败；选型 Natural Earth 50m/10m + NASA GIBS + 统一 AI 服务层）
+|/  
+* 56192c6 补齐 .env.example 翻译说明：阿里云/火山保底、auto 真实链路与本地代理隧道
+* 7883666 修复抓取失败与翻译问题：代理 TLS 握手失败回退直连、原站改稿标题兜底、正文按字节切块、标题翻译提速与正文缓存清理
+* b9c7d37 本地翻译提速：境外走代理隧道、阿里云合并短块、国内保底阿里云优先
+* 095f90c 深空观景：点选可见天体直飞，增加月球和太阳观测资料与手势保护
+* 429f722 本地抓取/翻译提速+阿里云部分失败不整批作废（2026-12-22 Ethan授权今晚必须改，回滚点 b91821c，715 tests）
+* b91821c 修复抽测正文截断与受限内容识别，调整四个频道直采源（663项测试通过）
+* 2557dc8 修复全站正文硬失败预览及翻译长段分块（651 项测试通过）
+* 19aaa19 README 补齐至当前状态（Ethan 2026-12-22 批准）：线上地址、五态可读性与验证队列、翻译链含火山/阿里云兜底、直连源与拉黑换源、首访刷新与断源冻结、深空视觉、646测试口径、已知限制诚实说明
+| * d812034 (origin/docs/polyglobe-readme-update) docs: update POLYGLOBE README
+|/  
+* 1c02313 接入 Roll Call 国会垂类直连源并拉黑 Politico（整站对 Railway 出口 403，2026-12-21 线上实测两篇均 403 重试仍 403；Ethan 批准，审计正文抽样 5/5，回滚点 ce89e34）
+*   ce89e34 Release POLYGLOBE sky through S5 (742307a) with current reader translation fix
+|\  
+| * 742307a S5: warm the final canvas before the opening and avoid synchronous label layout
+| * 84c71b7 S5: integrate the catalogue sky and sunrise with reversible news and space navigation
+| * b610d99 S4: accept a single touch release when Chromium drops the click after dragging
+| * 39ed17c S4: fly between Earth, Moon and Sun with interruptible, observer-relative camera paths
+| * 35f7f73 S3: render LRO lunar terrain, libration and a time-controlled Earth–Moon observatory
+| * cffdf01 S2: render a depth-tested SDO Sun and cloud-aware VIIRS night lights
+
+=== local unique commits (origin/main..HEAD) ===
+32ff0a3 feat(ai): add AI selection pipeline and insight cards
+d77c762 feat(ai): add AI intelligence infrastructure
+c636c94 P0: POLYGLOBE AI 源码审计与升级架构设计（基线 683 测试 680 通过/3 项环境相关既有失败；选型 Natural Earth 50m/10m + NASA GIBS + 统一 AI 服务层）
+
+=== origin unique commits (HEAD..origin/main) ===
+b9aa00a Add official AI and technology accounts to Twex polling rotation
+892b7b0 feat(x): add TwexAPI collector with isolated budget and shared XPost adapters
+1f65d1d fix(x): limit collection to 30 minutes and persist restart cooldown
+3fcf728 fix(x): pace xdataapi requests to respect 1 rps limit
+911a57a feat(x): add live X feed module with isolated collector and panel
+
+=== status counts ===
+default entries=104
+uall entries=496
+tracked modified=10
+staged=0
+untracked files=486
