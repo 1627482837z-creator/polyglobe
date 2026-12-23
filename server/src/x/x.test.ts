@@ -174,7 +174,7 @@ describe("X 采集器（真实逻辑 + mock HTTP）", () => {
       }
       return jsonResponse({ error: { code: "not_found", message: "no" } }, 404);
     }) as unknown as typeof fetch;
-    const collector = new XCollector(store, { apiKey: "test-key", enabled: true, pollCount: 5, fetchFn, now: () => now });
+    const collector = new XCollector(store, { apiKey: "test-key", enabled: true, pollCount: 5, fetchFn, now: () => now, minRequestGapMs: 0 });
 
     const r1 = await collector.runOnce({ nowMs: now });
     expect(r1.status).toBe("ok");
@@ -220,7 +220,7 @@ describe("X 采集器（真实逻辑 + mock HTTP）", () => {
       calls++;
       return jsonResponse({ error: { code: "invalid_api_key", message: "unauthorized" } }, 401);
     }) as unknown as typeof fetch;
-    const collector = new XCollector(store, { apiKey: "wrong-key", enabled: true, pollCount: 5, fetchFn, now: () => now });
+    const collector = new XCollector(store, { apiKey: "wrong-key", enabled: true, pollCount: 5, fetchFn, now: () => now, minRequestGapMs: 0 });
     const r1 = await collector.runOnce({ nowMs: now });
     expect(r1.status).toBe("auth_error");
     expect(calls).toBe(1);
@@ -242,7 +242,7 @@ describe("X 采集器（真实逻辑 + mock HTTP）", () => {
       balanceRemaining: 500, cache: null, items: 0, latencyMs: 10,
     });
     const fetchFn = (async () => jsonResponse({ error: { code: "rate_limited", message: "too many" } }, 429, { "retry-after": "30" })) as unknown as typeof fetch;
-    const collector = new XCollector(store, { apiKey: "test-key", enabled: true, pollCount: 5, fetchFn, now: () => now });
+    const collector = new XCollector(store, { apiKey: "test-key", enabled: true, pollCount: 5, fetchFn, now: () => now, minRequestGapMs: 0 });
     const r = await collector.runOnce({ nowMs: now });
     expect(r.status).toBe("busy");
     expect(r.nextDelayMs).toBeGreaterThanOrEqual(60_000);
@@ -267,7 +267,7 @@ describe("X 采集器（真实逻辑 + mock HTTP）", () => {
       err.name = "TimeoutError";
       throw err;
     }) as unknown as typeof fetch;
-    const collector = new XCollector(store, { apiKey: "test-key", enabled: true, pollCount: 5, fetchFn, now: () => now });
+    const collector = new XCollector(store, { apiKey: "test-key", enabled: true, pollCount: 5, fetchFn, now: () => now, minRequestGapMs: 0 });
     const r1 = await collector.runOnce({ nowMs: now });
     expect(r1.status).toBe("paused");
     expect(r1.reason).toBe("charge_unknown_frozen");
@@ -290,7 +290,7 @@ describe("X 采集器（真实逻辑 + mock HTTP）", () => {
       balanceRemaining: 500, cache: null, items: 0, latencyMs: 10,
     });
     const fetchFn = (async () => jsonResponse({ error: { code: "server_error", message: "boom" } }, 503)) as unknown as typeof fetch;
-    const collector = new XCollector(store, { apiKey: "test-key", enabled: true, pollCount: 5, fetchFn, now: () => now });
+    const collector = new XCollector(store, { apiKey: "test-key", enabled: true, pollCount: 5, fetchFn, now: () => now, minRequestGapMs: 0 });
     const r = await collector.runOnce({ nowMs: now });
     expect(r.status).toBe("outage");
     expect(r.nextDelayMs).toBeLessThanOrEqual(5 * 60_000);

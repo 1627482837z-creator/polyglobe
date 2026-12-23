@@ -9,7 +9,7 @@
  *  - 每日 100 credits 上限 + 余额保护线 100 + 每日 100 次空结果分别计算；
  *  - 只写独立 x.db；失败不影响主站新闻/地球。
  */
-import { XDataMeta, XDataTweet, XDataUser, xdataRequest } from "./xdata";
+import { XDataMeta, XDataRequestOptions, XDataResult, XDataTweet, XDataUser, xdataRequest } from "./xdata";
 import {
   X_ACCOUNTS,
   X_BALANCE_FLOOR,
@@ -31,6 +31,7 @@ export interface XCollectorOptions {
   enabled?: boolean;
   fetchFn?: typeof fetch;
   now?: () => number;
+  minRequestGapMs?: number;
 }
 
 export interface RunOnceResult {
@@ -73,6 +74,8 @@ export class XCollector {
   readonly enabled: boolean;
   private readonly fetchFn?: typeof fetch;
   private readonly now: () => number;
+  private readonly minRequestGapMs: number;
+  private lastRequestAt = 0;
   readonly apiKey: string;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
@@ -87,6 +90,20 @@ export class XCollector {
     this.enabled = opts.enabled ?? (process.env.X_COLLECTION_ENABLED !== "false" && process.env.X_COLLECTION_ENABLED !== "0");
     this.fetchFn = opts.fetchFn;
     this.now = opts.now ?? (() => Date.now());
+    // xdataapi 未付费档限速 1 req/s：/me → profiles → tweets 连续调用必须留间隔，否则必吃 429。
+    this.minRequestGapMs = Math.max(0, Number(opts.minRequestGapMs ?? process.env.X_MIN_REQUEST_GAP_MS ?? 1_200) || 0);
+  }
+
+  /** 统一出口：所有真实 xdataapi 请求都经过这里，并保证相邻请求间隔 ≥ minRequestGapMs。 */
+  private async pacedRequest<T>(opts: Omit<XDataRequestOptions, "apiKey" | "fetchFn">): Promise<XDataResult<T>> {
+    if (this.minRequestGapMs > 0 && this.lastRequestAt > 0) {
+      const wait = this.lastRequestAt + this.minRequestGapMs - Date.now();
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    }
+    this.lastRequestAt = Date.now();
+    const result = await xdataRequest<T>({ ...opts, apiKey: this.apiKey, fetchFn: this.fetchFn });
+    this.lastRequestAt = Date.now();
+    return result;
   }
 
   start(): void {
@@ -185,8 +202,8 @@ export class XCollector {
 
     // 1) 首次启动：/v1/me 免费校准真实余额；失败则不做任何付费调用
     if (this.store.latestBalance() === null) {
-      const me = await xdataRequest<{ balance: number; rate_limit_qps?: number }>({
-        apiKey: this.apiKey, path: "/v1/me", timeoutMs: 15_000, fetchFn: this.fetchFn,
+      const me = await this.pacedRequest<{ balance: number; rate_limit_qps?: number }>({
+        path: "/v1/me", timeoutMs: 15_000,
       });
       const at = new Date(this.now()).toISOString();
       if (!me.ok) {
@@ -217,8 +234,8 @@ export class XCollector {
       const est = missingHandles.length;
       const hold = this.store.reserveHold(est, `profiles batch ${missingHandles.length} handles`, nowMs);
       if (!hold.ok) return this.handleGuardRejection("reason" in hold ? hold.reason : "budget_guard", startedAt);
-      const prof = await xdataRequest<{ data: XDataUser[]; errors?: unknown[] }>({
-        apiKey: this.apiKey, path: "/v1/users/batch", method: "POST", body: { handles: missingHandles }, timeoutMs: 25_000, fetchFn: this.fetchFn,
+      const prof = await this.pacedRequest<{ data: XDataUser[]; errors?: unknown[] }>({
+        path: "/v1/users/batch", method: "POST", body: { handles: missingHandles }, timeoutMs: 25_000,
       });
       if (!prof.ok) {
         return this.failFromResponse(startedAt, "POST /v1/users/batch", `profiles batch ${missingHandles.length} handles`, prof.meta, prof.error, hold.holdId);
@@ -286,8 +303,8 @@ export class XCollector {
 
     const body: Record<string, unknown> = { ids, count };
     if (cursor) body.since_id = cursor;
-    const res = await xdataRequest<{ data: { user_id: string; tweets?: XDataTweet[]; reason?: string | null }[]; errors?: unknown[] }>({
-      apiKey: this.apiKey, path: "/v1/users/tweets/batch", method: "POST", body, timeoutMs: 25_000, fetchFn: this.fetchFn,
+    const res = await this.pacedRequest<{ data: { user_id: string; tweets?: XDataTweet[]; reason?: string | null }[]; errors?: unknown[] }>({
+      path: "/v1/users/tweets/batch", method: "POST", body, timeoutMs: 25_000,
     });
     if (!res.ok) return this.failFromResponse(startedAt, "POST /v1/users/tweets/batch", label, res.meta, res.error, hold.holdId);
 
