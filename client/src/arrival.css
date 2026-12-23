@@ -1,6 +1,6 @@
 /* Keep UI layers rasterized below one 8-bit alpha step. Fully transparent panels
    otherwise pay their first paint during the dolly. Release layers at handoff. */
-html[data-arrival] :is(.app > :not(.main), .main > :not(.stage), .stage > :not(.globe-mount)) {
+html[data-arrival] :is(.app > :not(.main), .main > :not(.stage), .stage > :not(.globe-mount):not(.globe-stage-layer)) {
   will-change: opacity;
   opacity: max(.001,var(--arrival-nav,0)) !important;
 }
