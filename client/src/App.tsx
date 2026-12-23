@@ -56,6 +56,8 @@ import { GlassCard } from "./components/liquid-glass/index";
 // R-15：Three.js 打包 839kB 单包，首屏必须全量下载。Globe 动态加载，
 // 首屏先出列表与头条，地球加载完成后再出现；弱网移动端首屏更快。
 const Globe = lazy(() => import("./Globe"));
+// X 实时动态面板独立懒加载：不增加新闻首屏主包体积
+const XFeedPanel = lazy(() => import("./x/XFeedPanel"));
 import CountUp from "./components/CountUp";
 import { ExplanationBlock } from "./explanation";
 import { useDelayedUnmount } from "./hooks/useMotion";
@@ -2075,6 +2077,20 @@ export default function App() {
                   </ol>
                 )}
               </div>
+            </section>
+          )}
+          {showRightPanel && (
+            <section className="feed-panel" role="tabpanel" id="x-panel"
+              aria-labelledby="x-tab" hidden={feed !== "x"}>
+              {feed === "x" && (
+                <ErrorBoundary label="X 实时动态" fallback={
+                  <div className="empty" role="status">X 实时动态暂时不可用，原有新闻与地球功能不受影响。</div>
+                }>
+                  <Suspense fallback={<div className="empty">正在加载 X 实时动态…</div>}>
+                    <XFeedPanel />
+                  </Suspense>
+                </ErrorBoundary>
+              )}
             </section>
           )}
         </GlassCard>

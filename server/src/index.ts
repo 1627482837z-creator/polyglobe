@@ -32,12 +32,15 @@ import { describeProxy, resolveProxyConfig } from "./rss";
 import { getIssPosition, refreshTleCache } from "./tle";
 
 import { dbFileExists, runMigrations } from "./db";
+import { getXFeedPayload, getXStatusPayload, initXModule, startXCollector } from "./x";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const CLIENT_DIST = join(process.cwd(), "client", "dist");
 const CLIENT_DEV_URL = process.env.CLIENT_DEV_URL; // 开发模式：代理到 Vite
 
 runMigrations();
+// X 实时动态使用独立 x.db；初始化失败只影响 X 面板，不影响主站
+initXModule();
 
 // Diagnostics must not cause a refresh, add observation rows or trigger probes.
 async function readHealthSnapshot() {
@@ -530,6 +533,15 @@ const server = Bun.serve({
       if (pathname === "/api/currents-shadow" && req.method === "GET") {
         return json(await getCurrentsShadowComparison(db));
       }
+      // ---- X 实时动态（独立 x.db；只读查询，绝不在请求路径调用 xdataapi/模型）----
+      if (pathname === "/api/x/feed" && req.method === "GET") {
+        const limitRaw = Number(url.searchParams.get("limit") ?? "100");
+        const limit = Number.isFinite(limitRaw) ? Math.min(150, Math.max(1, Math.floor(limitRaw))) : 100;
+        return json(getXFeedPayload({ limit }));
+      }
+      if (pathname === "/api/x/status" && req.method === "GET") {
+        return json(getXStatusPayload());
+      }
       if (pathname === "/api/health" && req.method === "GET") {
         // 构建版本标记（2026-12-18 压测建议）：Railway 注入 commit SHA，
         // 只暴露短哈希方便对齐线上版本；本地无注入时如实 unknown。
@@ -585,6 +597,9 @@ const server = Bun.serve({
     console.log(`[boot] TLE cache ${ok ? "已更新" : "更新失败（之后按需重试）"}`),
   );
 })();
+
+// X 实时动态后台采集：15 分钟一次；只在服务启动后运行，不阻塞主站快照/地球
+startXCollector();
 
 console.log(`[server] POLYGLOBE standalone listening on http://localhost:${PORT}`);
 console.log(
