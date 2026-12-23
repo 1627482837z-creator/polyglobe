@@ -61,6 +61,10 @@ export interface StoredXPost {
   firstSeenAt: string;
 }
 
+// 所有采集器只能提交该站内统一结构，供应商字段留在适配层。
+export type XPost = StoredXPost;
+export type XBudgetPolicy = { dailyCap: number; balanceFloor: number; emptyLimit: number };
+
 export interface XLedgerEntry {
   at: string;
   endpoint: string;
@@ -117,7 +121,7 @@ export class XStore {
   readonly filePath: string;
   private db: Sqlite;
 
-  constructor(filePath: string = defaultXDatabasePath()) {
+  constructor(filePath: string = defaultXDatabasePath(), readonly policy: XBudgetPolicy = { dailyCap: X_DAILY_CREDIT_CAP, balanceFloor: X_BALANCE_FLOOR, emptyLimit: X_EMPTY_POLL_LIMIT_PER_DAY }) {
     this.filePath = filePath;
     mkdirSync(dirname(filePath), { recursive: true });
     this.db = new Database(filePath, { create: true });
@@ -388,10 +392,10 @@ export class XStore {
     if (balance === null) return { ok: false, reason: "balance_unknown" };
     const held = this.heldTotal();
     const dailySpent = this.spentSince(nowMs - 24 * 3600_000);
-    if (dailySpent + held + estimatedMax > X_DAILY_CREDIT_CAP + 1e-9) {
+    if (dailySpent + held + estimatedMax > this.policy.dailyCap + 1e-9) {
       return { ok: false, reason: `daily_cap: spent=${dailySpent} held=${held} need=${estimatedMax}` };
     }
-    if (balance - held - estimatedMax < X_BALANCE_FLOOR - 1e-9) {
+    if (balance - held - estimatedMax < this.policy.balanceFloor - 1e-9) {
       return { ok: false, reason: `balance_floor: balance=${balance} held=${held} need=${estimatedMax}` };
     }
     const id = `xh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
@@ -455,12 +459,12 @@ export class XStore {
     const dailySpent = this.spentSince(nowMs - 24 * 3600_000);
     return {
       balance,
-      balanceFloor: X_BALANCE_FLOOR,
-      dailyCap: X_DAILY_CREDIT_CAP,
+      balanceFloor: this.policy.balanceFloor,
+      dailyCap: this.policy.dailyCap,
       dailySpent,
-      dailyRemaining: round(Math.max(0, Math.min(X_DAILY_CREDIT_CAP - dailySpent - held, balance === null ? 0 : balance - X_BALANCE_FLOOR - held))),
+      dailyRemaining: round(Math.max(0, Math.min(this.policy.dailyCap - dailySpent - held, balance === null ? 0 : balance - this.policy.balanceFloor - held))),
       emptyCallsLast24h: this.emptyCountSince(nowMs - 24 * 3600_000),
-      emptyLimit: X_EMPTY_POLL_LIMIT_PER_DAY,
+      emptyLimit: this.policy.emptyLimit,
       totalSpent: this.spentTotal(),
       heldTotal: held,
       frozenHolds: this.frozenHolds().length,
@@ -534,7 +538,7 @@ export interface XFeedItem {
   flags: { isRetweet: boolean; isReply: boolean; isQuote: boolean };
 }
 
-export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?: number; configured: boolean; intervalMs: number; nextPollAt: string | null; moduleError?: string | null }) {
+export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?: number; configured: boolean; intervalMs: number; nextPollAt: string | null; moduleError?: string | null; ledgerStore?: XStore; provider?: "xdataapi" | "twexapi" }) {
   const nowMs = opts.nowMs ?? Date.now();
   const limit = Math.max(1, Math.min(150, opts.limit ?? 100));
   const items: XFeedItem[] = store.queryRecentPosts(limit, nowMs).map((p) => ({
@@ -556,12 +560,15 @@ export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?:
     metrics: { likes: p.likes, retweets: p.retweets, replies: p.replies, views: p.views },
     flags: { isRetweet: p.isRetweet, isReply: p.isReply, isQuote: p.isQuote },
   }));
-  const budget = store.budgetSummary(nowMs);
-  const lastRun = store.lastRun();
-  const lastSuccess = store.lastSuccessRun();
+  const ledger = opts.ledgerStore ?? store;
+  const provider = opts.provider ?? "xdataapi";
+  const providerLabel = provider === "twexapi" ? "TwexAPI" : "XDataAPI";
+  const budget = ledger.budgetSummary(nowMs);
+  const lastRun = ledger.lastRun();
+  const lastSuccess = ledger.lastSuccessRun();
   const frozen = budget.frozenHolds > 0;
-  const authPaused = store.isAuthPaused();
-  const pausedReason = store.getMeta("paused_reason");
+  const authPaused = ledger.isAuthPaused();
+  const pausedReason = ledger.getMeta("paused_reason");
   let status: "ok" | "degraded" | "paused" | "not_configured" | "unavailable" = "ok";
   let reason: string | null = null;
   if (opts.moduleError) {
@@ -569,30 +576,30 @@ export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?:
     reason = opts.moduleError;
   } else if (!opts.configured) {
     status = "not_configured";
-    reason = "X 采集未配置 API Key，等待 Railway Secrets 配置 XDATA_API_KEY。";
+    reason = `X 采集未配置 API Key，等待配置 ${provider === "twexapi" ? "TWEXAPI_KEY" : "XDATA_API_KEY"}。`;
   } else if (frozen) {
     status = "paused";
     reason = "检测到扣费状态未知的冻结预留：采集已自动暂停，等待人工对账。";
   } else if (authPaused) {
     status = "paused";
-    reason = "xdataapi 认证失败（401/403）：采集已暂停，等待凭证修复并重启。";
+    reason = `${providerLabel} 认证失败（401/403）：采集已暂停，等待凭证修复并重启。`;
   } else if (pausedReason === "daily_cap") {
     status = "paused";
-    reason = "每日采集额度已用尽（100 credits/24h），采集已自动暂停，滚动窗口恢复后继续。";
+    reason = `每日采集额度已用尽（${budget.dailyCap} credits/24h），采集已自动暂停，滚动窗口恢复后继续。`;
   } else if (pausedReason === "empty_limit") {
     status = "paused";
-    reason = "24 小时内空轮询次数已达 100 次上限，采集已自动暂停，等待窗口恢复。";
+    reason = `24 小时内空轮询次数已达 ${budget.emptyLimit} 次上限，采集已自动暂停，等待窗口恢复。`;
   } else if (pausedReason === "balance_floor") {
     status = "paused";
-    reason = "余额已接近保护线 100 credits，采集已自动暂停。";
-  } else if (!store.getCursor() && !lastSuccess && store.countPosts() === 0) {
+    reason = `余额已接近保护线 ${budget.balanceFloor} credits，采集已自动暂停。`;
+  } else if (!ledger.getCursor() && !lastSuccess && store.countPosts() === 0) {
     status = "ok";
     reason = lastRun && !lastRun.ok ? `首次采集尚未成功：${lastRun.errorMessage ?? lastRun.status}` : "已连接，等待首轮采集。";
     if (lastRun && !lastRun.ok) status = "degraded";
   } else if (lastRun && !lastRun.ok) {
     status = "degraded";
-    reason = lastRun.status === "busy" ? "xdataapi 限流（429），已按 Retry-After 退避，将自动重试。" :
-      lastRun.status === "outage" ? "xdataapi 暂时不可用（5xx/超时），显示上次成功结果。" :
+    reason = lastRun.status === "busy" ? `${providerLabel} 限流（429），已按 Retry-After 退避，将自动重试。` :
+      lastRun.status === "outage" ? `${providerLabel} 暂时不可用（5xx/超时），显示上次成功结果。` :
       `最近一次采集未成功：${lastRun.errorMessage ?? lastRun.reason ?? lastRun.status}`;
   }
   const accounts = X_ACCOUNTS.map((a) => {
@@ -608,6 +615,7 @@ export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?:
   });
   return {
     available: true,
+    provider,
     status,
     reason,
     generatedAt: new Date(nowMs).toISOString(),
@@ -619,7 +627,7 @@ export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?:
     budget,
     accounts,
     counts: { totalStored: store.countPosts(), recentStored: store.countRecentPosts(nowMs), shown: items.length },
-    disclaimer: "X 实时动态为独立数据源原帖，未经 POLYGLOBE 新闻核验，不进入新闻正文库与 AI 精选；点击跳转 X 查看原文。",
+    disclaimer: "X 实时动态为独立数据源原帖，未经 POLYGLOBE 新闻核验，不进入新闻正文库与 AI 精选；点击跳转 X 查看原文。" + (provider === "twexapi" ? " TwexAPI 按账号分组轮流搜索最新结果，单轮最多20条；并非完整时间线。" : ""),
     items,
   };
 }

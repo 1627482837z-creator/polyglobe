@@ -24,6 +24,7 @@ type XFeedItem = {
 
 type XFeedResponse = {
   available: boolean;
+  provider?: "xdataapi" | "twexapi";
   status: XStatus;
   reason: string | null;
   generatedAt: string;
@@ -206,8 +207,8 @@ export default function XFeedPanel() {
       <div className="x-stats" aria-label="X 采集状态摘要">
         <div><span>已存近 48h</span><b>{data.counts.recentStored} 条</b></div>
         <div><span>最近成功采集</span><b>{data.lastSuccessAt ? fmtClock(data.lastSuccessAt) : "尚未完成"}</b></div>
-        <div><span>今日额度（滚动 24h）</span><b>{data.budget.dailySpent.toFixed(1)} / {data.budget.dailyCap}</b></div>
-        <div><span>API 余额（保护线 {data.budget.balanceFloor}）</span><b>{data.budget.balance === null ? "—" : data.budget.balance.toFixed(1)}</b></div>
+        <div><span>{data.provider === "twexapi" ? "TwexAPI" : "XDataAPI"} 本站用量（24h）</span><b>{data.budget.dailySpent.toFixed(1)} / {data.budget.dailyCap}</b></div>
+        <div><span>{data.provider === "twexapi" ? "TwexAPI" : "XDataAPI"} 余额（保护线 {data.budget.balanceFloor}）</span><b>{data.budget.balance === null ? "—" : data.budget.balance.toFixed(1)}</b></div>
       </div>
 
       <div className="x-poll-meta">
@@ -245,7 +246,7 @@ export default function XFeedPanel() {
         {noItems && (
           <div className="x-empty" role="status">
             {data.status === "not_configured"
-              ? "X 采集尚未配置 API Key；配置 Railway Secret「XDATA_API_KEY」并重新部署后，后台采集会按设定间隔自动拉取。"
+              ? "X 采集尚未配置所选供应商的 API Key；配置密钥后，后台采集会按设定间隔自动拉取。"
               : data.status === "paused"
                 ? "采集当前处于暂停状态，已有原帖仍可查看；预算窗口恢复或凭证修复后会自动继续。"
                 : data.items.length > 0
@@ -288,7 +289,7 @@ export default function XFeedPanel() {
             )}
 
             <div className="x-card-foot">
-              <span className="x-metrics" title="互动数据来自 xdataapi 返回，可能随时间变化">
+              <span className="x-metrics" title="互动数据来自采集时供应商返回，可能随时间变化">
                 赞 {scoreText(it.metrics.likes)} · 转 {scoreText(it.metrics.retweets)} · 阅 {fmtCount(it.metrics.views)}
                 {it.ingestLagMs !== null && <> · {fmtLag(it.ingestLagMs)}</>}
               </span>

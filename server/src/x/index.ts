@@ -5,9 +5,12 @@
  */
 import { XCollector, xCollectorEnvSummary, resolveXPollIntervalMs } from "./collector";
 import { XStore, buildXFeedPayload } from "./store";
+import { TwexCollector, TWEX_POLICY } from "./twexCollector";
+const provider = () => process.env.X_PROVIDER === "twexapi" ? "twexapi" as const : "xdataapi" as const;
 
 let store: XStore | null = null;
-let collector: XCollector | null = null;
+let collector: XCollector | TwexCollector | null = null;
+let twexLedger: XStore | null = null;
 let initError: string | null = null;
 let initialized = false;
 
@@ -16,6 +19,7 @@ export function initXModule(): void {
   initialized = true;
   try {
     store = new XStore();
+    if(provider()==="twexapi") twexLedger=new XStore(store.filePath+".twex-ledger.db",TWEX_POLICY);
     initError = null;
   } catch (err) {
     store = null;
@@ -30,9 +34,9 @@ export function startXCollector(): void {
   if (!store) return;
   try {
     if (collector) return;
-    collector = new XCollector(store);
+    collector = provider()==="twexapi" && twexLedger ? new TwexCollector(store,twexLedger) : new XCollector(store);
     collector.start();
-    console.log(`[x] 采集器已启动：enabled=${collector.enabled} configured=${Boolean(collector.apiKey)} intervalMs=${collector.intervalMs} initialDelayMs=${collector.initialDelayMs}`);
+    console.log(`[x] 采集器已启动：provider=${provider()} enabled=${collector.enabled} configured=${Boolean(collector.apiKey)} intervalMs=${collector.intervalMs} initialDelayMs=${collector.initialDelayMs}`);
   } catch (err) {
     console.error("[x] 采集器启动失败（不影响主站）:", err instanceof Error ? err.message : String(err));
     collector = null;
@@ -73,9 +77,12 @@ export function getXFeedPayload(opts: { limit?: number; nowMs?: number } = {}) {
   if (!store) return unavailablePayload(initError ?? "X 数据库尚未初始化");
   try {
     const env = xCollectorEnvSummary();
-    const configured = env.configured && env.enabled;
+    const active=provider();
+    const configured = (active==="twexapi" ? Boolean(process.env.TWEXAPI_KEY?.trim()) : env.configured) && env.enabled;
     const payload = buildXFeedPayload(store, {
       limit: opts.limit ?? 100,
+      provider: active,
+      ledgerStore: active==="twexapi" ? twexLedger??undefined : undefined,
       nowMs: opts.nowMs,
       configured,
       intervalMs: env.intervalMs,
@@ -101,6 +108,7 @@ export function getXStatusPayload() {
 /** 测试辅助：直接注入临时 XStore，避免接触生产数据 */
 export function __setXStoreForTests(testStore: XStore | null): void {
   store = testStore;
+  twexLedger=null;
   initialized = true;
   initError = null;
   collector = null;
