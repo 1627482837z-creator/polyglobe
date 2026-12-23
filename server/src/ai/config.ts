@@ -1,0 +1,93 @@
+/**
+ * AI 精选层配置（B1）。全部从环境变量读取，未配 key 时整层关闭（off），不发请求。
+ *
+ * 模型：智谱 GLM-4.7-Flash（OpenAI 兼容接口），调用时 thinking:{type:"disabled"}。
+ * 超时、并发、最小间隔、预算、熔断参数都有保守默认值，可被环境变量覆盖。
+ */
+
+export type AiEnv = Record<string, string | undefined>;
+
+export const AI_DEFAULTS = {
+  base: "https://open.bigmodel.cn/api/paas/v4",
+  model: "glm-4.7-flash",
+  temperature: 0.2,
+  maxTokens: 1200,
+  timeoutMs: 25_000,
+  maxConcurrency: 1,
+  minIntervalMs: 1_500,
+  budgetPerMinute: 2,
+  budgetPerHour: 20,
+  budgetPerDay: 200,
+  /** 连续 429 达到该次数后进入 busy 冷却 */
+  busyThreshold: 3,
+  busyBaseMs: 60_000,
+  busyMaxMs: 900_000,
+  /** 熔断：窗口内失败次数达到上限 → 打开 openMs → 半开单探针 */
+  circuitWindowMs: 300_000,
+  circuitFailureLimit: 10,
+  circuitOpenMs: 300_000,
+  /** 半开探针的租约：期间其他调用一律拒绝 */
+  probeLeaseMs: 30_000,
+  /** pending 回执超过该时长视为 unknown 自动放行 */
+  unknownAfterMs: 30 * 60_000,
+  cacheTtlMs: 24 * 3600_000,
+} as const;
+
+export type AiConfig = {
+  enabled: boolean;
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  temperature: number;
+  maxTokens: number;
+  timeoutMs: number;
+  maxConcurrency: number;
+  minIntervalMs: number;
+  budgetPerMinute: number;
+  budgetPerHour: number;
+  budgetPerDay: number;
+  busyThreshold: number;
+  busyBaseMs: number;
+  busyMaxMs: number;
+  circuitWindowMs: number;
+  circuitFailureLimit: number;
+  circuitOpenMs: number;
+  probeLeaseMs: number;
+  unknownAfterMs: number;
+  cacheTtlMs: number;
+};
+
+function intEnv(env: AiEnv, name: string, fallback: number): number {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
+export function aiConfig(env: AiEnv = process.env): AiConfig {
+  const apiKey = env.AI_API_KEY?.trim() ?? "";
+  const disabled = env.AI_ENABLED?.trim().toLowerCase() === "false";
+  return {
+    enabled: !!apiKey && !disabled,
+    apiKey,
+    baseUrl: (env.AI_API_BASE?.trim() || AI_DEFAULTS.base).replace(/\/+$/, ""),
+    model: env.AI_MODEL?.trim() || AI_DEFAULTS.model,
+    temperature: AI_DEFAULTS.temperature,
+    maxTokens: intEnv(env, "AI_MAX_TOKENS", AI_DEFAULTS.maxTokens),
+    timeoutMs: intEnv(env, "AI_TIMEOUT_MS", AI_DEFAULTS.timeoutMs),
+    maxConcurrency: Math.max(1, intEnv(env, "AI_MAX_CONCURRENCY", AI_DEFAULTS.maxConcurrency)),
+    minIntervalMs: intEnv(env, "AI_MIN_INTERVAL_MS", AI_DEFAULTS.minIntervalMs),
+    budgetPerMinute: intEnv(env, "AI_BUDGET_PER_MINUTE", AI_DEFAULTS.budgetPerMinute),
+    budgetPerHour: intEnv(env, "AI_BUDGET_PER_HOUR", AI_DEFAULTS.budgetPerHour),
+    budgetPerDay: intEnv(env, "AI_BUDGET_PER_DAY", AI_DEFAULTS.budgetPerDay),
+    busyThreshold: AI_DEFAULTS.busyThreshold,
+    busyBaseMs: AI_DEFAULTS.busyBaseMs,
+    busyMaxMs: AI_DEFAULTS.busyMaxMs,
+    circuitWindowMs: AI_DEFAULTS.circuitWindowMs,
+    circuitFailureLimit: AI_DEFAULTS.circuitFailureLimit,
+    circuitOpenMs: AI_DEFAULTS.circuitOpenMs,
+    probeLeaseMs: AI_DEFAULTS.probeLeaseMs,
+    unknownAfterMs: AI_DEFAULTS.unknownAfterMs,
+    cacheTtlMs: intEnv(env, "AI_CACHE_TTL_MS", AI_DEFAULTS.cacheTtlMs),
+  };
+}
