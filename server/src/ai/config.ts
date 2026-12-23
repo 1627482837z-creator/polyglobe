@@ -28,6 +28,8 @@ export const AI_DEFAULTS = {
   circuitOpenMs: 300_000,
   /** 半开探针的租约：期间其他调用一律拒绝 */
   probeLeaseMs: 30_000,
+  /** 鉴权失败（401/403）后的暂停时长：期间同一 Key 不再发请求，换 Key 立即解除 */
+  authBlockMs: 30 * 60_000,
   /** pending 回执超过该时长视为 unknown 自动放行 */
   unknownAfterMs: 30 * 60_000,
   cacheTtlMs: 24 * 3600_000,
@@ -53,6 +55,7 @@ export type AiConfig = {
   circuitFailureLimit: number;
   circuitOpenMs: number;
   probeLeaseMs: number;
+  authBlockMs: number;
   unknownAfterMs: number;
   cacheTtlMs: number;
 };
@@ -87,6 +90,7 @@ export function aiConfig(env: AiEnv = process.env): AiConfig {
     circuitFailureLimit: AI_DEFAULTS.circuitFailureLimit,
     circuitOpenMs: AI_DEFAULTS.circuitOpenMs,
     probeLeaseMs: AI_DEFAULTS.probeLeaseMs,
+    authBlockMs: intEnv(env, "AI_AUTH_BLOCK_MS", AI_DEFAULTS.authBlockMs),
     unknownAfterMs: AI_DEFAULTS.unknownAfterMs,
     cacheTtlMs: intEnv(env, "AI_CACHE_TTL_MS", AI_DEFAULTS.cacheTtlMs),
   };

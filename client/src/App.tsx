@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { regions } from "./channelRegions";
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
+  fetchAiSelection,
   fetchArticle,
   fetchGlobeData,
   fetchHotTopics,
@@ -12,6 +13,7 @@ import {
   trackView,
   translateArticle,
   translateTitles,
+  type AiSelectionItem,
   type Article,
   type Channel,
   type GlobeData,
@@ -52,6 +54,8 @@ import {
 import { FeedTabs, type Feed } from "./components/FeedTabs";
 import { LayerPanel, SnapshotStatus, useDesktopLayout } from "./components/ObservationBar";
 import { GlassCard } from "./components/liquid-glass/index";
+import { AiSelectionPanel } from "./ai/AiInsightCard";
+import "./ai/ai.css";
 
 // R-15：Three.js 打包 839kB 单包，首屏必须全量下载。Globe 动态加载，
 // 首屏先出列表与头条，地球加载完成后再出现；弱网移动端首屏更快。
@@ -450,6 +454,16 @@ export default function App() {
     retry: 1,
   });
   const hotTopics: HotTopic[] = hotQuery.data ?? [];
+  // ---------- AI 精选（B2）：只读接口，服务端不在此路径调用模型；不可用时诚实展示原因并回退原列表 ----------
+  const aiSelectionQuery = useQuery({
+    queryKey: ["ai-selection", data?.version],
+    queryFn: () => fetchAiSelection({ limit: 30 }),
+    enabled: !!data,
+    // 生成是刷新后的后台任务：不可用时轮询等结果，可用时低频刷新即可
+    refetchInterval: (q) => (q.state.data && !q.state.data.available ? 20_000 : 120_000),
+    retry: 1,
+  });
+
 
   // 两个页签分别恢复位置。写入时只更新滚动的那一栏，隐藏页签的 scrollTop 可能为零。
   const scroll = useRef({ left: 0, right: 0, topics: 0 });
@@ -1351,6 +1365,23 @@ export default function App() {
     },
     [channels, openArticle],
   );
+  // ---------- AI 精选点击：按 channelId + 原文链接在当前快照定位原条目打开；找不到则回退打开该频道 ----------
+  const openAiSelectionItem = useCallback(
+    (it: AiSelectionItem) => {
+      const ch = channels.find((c) => c.id === it.channelId) ?? channels.find((c) => c.id === "global");
+      const target =
+        ch?.items.find((x) => (x.canonicalUrl || x.originalUrl || x.url) === it.url) ??
+        ch?.items.find((x) => normalizeUrl(x.url) === normalizeUrl(it.url));
+      if (target) {
+        openArticle(target, { channelId: ch!.id });
+        return;
+      }
+      showToast("该条已不在当前列表中，已打开所属频道", "info");
+      void openDetail(it.channelId);
+    },
+    [channels, openArticle, openDetail, showToast],
+  );
+
   // ---------- 热点点击：直达代表文章，无法回连明确降级开频道 ----------
   const openHotTopic = useCallback(
     (t: HotTopic) => {
@@ -1965,7 +1996,8 @@ export default function App() {
           <div className="sidebar-head">
             {showRightPanel && (
               <FeedTabs current={feed} onSelect={setFeed} visibleCount={globalItems.length}
-                totalCount={globalChannel?.items.length ?? 0} topicCount={hotQuery.data?.length} />
+                totalCount={globalChannel?.items.length ?? 0} topicCount={hotQuery.data?.length}
+                aiCount={aiSelectionQuery.data?.available ? aiSelectionQuery.data.items.length : undefined} />
             )}
             <button
               className="icon-btn"
@@ -2080,18 +2112,32 @@ export default function App() {
             </section>
           )}
           {showRightPanel && (
-            <section className="feed-panel" role="tabpanel" id="x-panel"
-              aria-labelledby="x-tab" hidden={feed !== "x"}>
-              {feed === "x" && (
-                <ErrorBoundary label="X 实时动态" fallback={
-                  <div className="empty" role="status">X 实时动态暂时不可用，原有新闻与地球功能不受影响。</div>
-                }>
-                  <Suspense fallback={<div className="empty">正在加载 X 实时动态…</div>}>
-                    <XFeedPanel />
-                  </Suspense>
-                </ErrorBoundary>
-              )}
-            </section>
+            <>
+              <section className="feed-panel" role="tabpanel" id="x-panel"
+                aria-labelledby="x-tab" hidden={feed !== "x"}>
+                {feed === "x" && (
+                  <ErrorBoundary label="X 实时动态" fallback={
+                    <div className="empty" role="status">X 实时动态暂时不可用，原有新闻与地球功能不受影响。</div>
+                  }>
+                    <Suspense fallback={<div className="empty">正在加载 X 实时动态…</div>}>
+                      <XFeedPanel />
+                    </Suspense>
+                  </ErrorBoundary>
+                )}
+              </section>
+              <section className="feed-panel" role="tabpanel" id="ai-panel"
+                aria-labelledby="ai-tab" hidden={feed !== "ai"}>
+                <div className="ai-scroll">
+                  <AiSelectionPanel
+                    data={aiSelectionQuery.data}
+                    isLoading={aiSelectionQuery.isLoading}
+                    isError={aiSelectionQuery.isError}
+                    onRetry={() => void aiSelectionQuery.refetch()}
+                    onOpen={openAiSelectionItem}
+                  />
+                </div>
+              </section>
+            </>
           )}
         </GlassCard>
       </div>
