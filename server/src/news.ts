@@ -25,7 +25,7 @@ import {
 import { pruneHotData, recordSnapshotHistory } from "./hot";
 import { fetchChannelTop10, normalizeUrl } from "./rss";
 import { channelSnapshots, translations, type NewsItem } from "./schema";
-import { itemKey } from "./translate";
+import { itemKey, pruneArticleTranslations } from "./translate";
 import { prunePublisherBodies, storePublisherFeeds } from "./publisherFeed";
 import { summarySourcesConsistent } from "./summaryGovernance";
 import { clusterChannels } from "./events";
@@ -770,6 +770,15 @@ async function refreshNewsInner(startedAt: number,retryIds?:ReadonlySet<string>)
 
   // Google News 解析缓存剪枝：删 7 天前的 GN 缓存行。
   await pruneGoogleNewsCache(Date.now());
+
+  // 正文译文缓存剪枝（2026-12-23 加）：删 14 天前的 article_translations 行，
+  // 此前只写不删会无限膨胀；失败只告警，不挡刷新。
+  try {
+    const pruned = await pruneArticleTranslations(14 * 24 * 60 * 60 * 1000, Date.now());
+    if (pruned > 0) console.log(`[news] pruned ${pruned} stale article translations`);
+  } catch (err) {
+    console.warn("[news] 正文译文缓存剪枝失败：", (err as Error).message);
+  }
 
   // 剪枝：删除已不在任何快照中的标题对应的翻译缓存
   try {

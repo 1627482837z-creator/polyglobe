@@ -1,5 +1,5 @@
 import { createHash, createHmac } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, lt } from "drizzle-orm";
 import { db, sqliteDb } from "./db";
 import { normalizeUrl } from "./rss";
 import { decodeEntities } from "./decodeEntities";
@@ -1430,6 +1430,7 @@ export async function translateTitles(
   items = items.map(it => ({ ...it, sourceLang: translationSource(it.title, it.sourceLang ?? "en", it.channelId) }));
   const results: TranslateResult[] = [];
   const missed: (TranslateItem & { key: string })[] = [];
+  const candidates: (TranslateItem & { key: string })[] = [];
   for (const item of items) {
     const key = itemKey(item.channelId, item.url, item.title, item.sourceLang);
     item.title = decodeEntities(item.title);
@@ -1447,47 +1448,80 @@ export async function translateTitles(
       });
       continue;
     }
-    const rows = await db
-      .select()
-      .from(translations)
+    candidates.push({ ...item, key });
+  }
+  // 缓存一次批量查回（2026-12-23 优化）：旧实现逐条 db.select 是 N+1，
+  // 一次刷新 50 条标题就是 50 次 SQLite 查询；改为 inArray 单次查回。
+  const cacheRows = candidates.length === 0
+    ? []
+    : await db
+        .select()
+        .from(translations)
+        .where(
+          and(
+            inArray(translations.itemKey, [...new Set(candidates.map((c) => c.key))]),
+            eq(translations.lang, targetLang),
+          ),
+        );
+  const cachedByKey = new Map(cacheRows.map((r) => [r.itemKey, r.translatedText]));
+  const staleKeys: string[] = [];
+  for (const item of candidates) {
+    const cachedText = cachedByKey.get(item.key);
+    if (cachedText === undefined) {
+      missed.push(item);
+      continue;
+    }
+    // 旧缓存可能存有错误文案或垃圾译文（质量校验上线前写入的）：
+    // 读取时按当前原文复检，不过就删掉并当作未命中重新翻译，
+    // 不用整表清空，合法缓存不受影响。
+    if (!isPlausibleTranslation(item.title, cachedText, targetLang)) {
+      staleKeys.push(item.key);
+      missed.push(item);
+      continue;
+    }
+    results.push({
+      channelId: item.channelId,
+      url: item.url,
+      key: item.key,
+      title: item.title,
+      translated: decodeEntities(cachedText),
+      fromCache: true,
+      ok: true,
+    });
+  }
+  if (staleKeys.length > 0) {
+    await db
+      .delete(translations)
       .where(
         and(
-          eq(translations.itemKey, key),
+          inArray(translations.itemKey, [...new Set(staleKeys)]),
           eq(translations.lang, targetLang),
         ),
       );
-    if (rows[0]) {
-      // 旧缓存可能存有错误文案或垃圾译文（质量校验上线前写入的）：
-      // 读取时按当前原文复检，不过就删掉并当作未命中重新翻译，
-      // 不用整表清空，合法缓存不受影响。
-      if (!isPlausibleTranslation(item.title, rows[0].translatedText, targetLang)) {
-        await db
-          .delete(translations)
-          .where(
-            and(
-              eq(translations.itemKey, key),
-              eq(translations.lang, targetLang),
-            ),
-          );
-        missed.push({ ...item, key });
-        continue;
-      }
-      results.push({
-        channelId: item.channelId,
-        url: item.url,
-        key,
-        title: item.title,
-        translated: decodeEntities(rows[0].translatedText),
-        fromCache: true,
-        ok: true,
-      });
-    } else {
-      missed.push({ ...item, key });
-    }
   }
 
+  // 同批去重（2026-12-23 优化）：同一 (sourceLang, title) 只送提供方翻一次。
+  // 同一条新闻常同时出现在多个频道/多个推荐位，标题一模一样只是 itemKey
+  // 不同；旧实现重复送翻既费额度又拖慢整批。去重后只翻组内第一条（代表项），
+  // 成功/失败再回填到组内每个成员（缓存仍逐条写，失败仍逐条回原文）。
+  const contentGroups = new Map<string, (TranslateItem & { key: string })[]>();
+  for (const item of missed) {
+    const g = `${item.sourceLang ?? "en"}\u0000${item.title}`;
+    const list = contentGroups.get(g);
+    if (list) list.push(item);
+    else contentGroups.set(g, [item]);
+  }
+  let remaining: (TranslateItem & { key: string })[] = [];
+  const membersByKey = new Map<string, (TranslateItem & { key: string })[]>();
+  for (const list of contentGroups.values()) {
+    const rep = list[0];
+    remaining.push(rep);
+    membersByKey.set(rep.key, list);
+  }
+  const expandGroup = (list: (TranslateItem & { key: string })[]) =>
+    list.flatMap((it) => membersByKey.get(it.key) ?? [it]);
+
   const chain = resolveChain();
-  let remaining = [...missed];
   const attempted: string[] = [];
   // 至少一条拿到过提供方返回的译文、却被质量校验拦下：失败原因不是
   // 额度/服务不可用，warning 要分开写（与正文 translateArticle 同理）。
@@ -1495,23 +1529,28 @@ export async function translateTitles(
 
   async function saveSuccess(item: TranslateItem & { key: string }, rawTranslated: string) {
     const translated = decodeEntities(rawTranslated);
-    results.push({
-      channelId: item.channelId,
-      url: item.url,
-      key: item.key,
-      title: item.title,
-      translated,
-      fromCache: false,
-      ok: true,
-    });
+    const group = membersByKey.get(item.key) ?? [item];
+    for (const m of group) {
+      results.push({
+        channelId: m.channelId,
+        url: m.url,
+        key: m.key,
+        title: m.title,
+        translated,
+        fromCache: false,
+        ok: true,
+      });
+    }
     await db
       .insert(translations)
-      .values({
-        itemKey: item.key,
-        lang: targetLang,
-        translatedText: translated,
-        createdAt: now,
-      })
+      .values(
+        group.map((m) => ({
+          itemKey: m.key,
+          lang: targetLang,
+          translatedText: translated,
+          createdAt: now,
+        })),
+      )
       .onConflictDoUpdate({
         target: [translations.itemKey, translations.lang],
         set: { translatedText: translated, createdAt: now },
@@ -1588,13 +1627,72 @@ export async function translateTitles(
     remaining = remaining.filter((it) => !succeeded.has(it.key));
   }
 
+  /**
+   * Google 标题合并翻译（2026-12-23 加）：同正文的合并口径——一行一条标题，
+   * 同源语言、≤6 行且编码后 GET ≤3800 字节，4 worker 并发，把 N 次单条请求
+   * 压成 N/6 次。组内任何失败、行数对不上或译文不过质量校验都不在此重试，
+   * 留给紧随其后的 tryPerItem 逐条兜底（服务端 5xx 时停止继续发合并请求，
+   * 别把整批耗在故障接口上）。
+   */
+  async function tryBatchGoogle() {
+    if (remaining.length < 2) return;
+    const groups: (typeof remaining)[] = [];
+    for (const it of remaining) {
+      const last = groups.at(-1);
+      const lang = it.sourceLang ?? "en";
+      const joined = last && [...last, it].map((x) => x.title).join("\n");
+      if (
+        last && (last[0].sourceLang ?? "en") === lang && last.length < 6 && joined &&
+        joined.split("\n").length === last.length + 1 &&
+        new URLSearchParams({ q: joined }).toString().length <= 3800
+      ) {
+        last.push(it);
+      } else {
+        groups.push([it]);
+      }
+    }
+    const queue = groups.filter((g) => g.length > 1);
+    if (queue.length === 0) return;
+    const succeeded = new Set<string>();
+    let aborted = false;
+    async function worker() {
+      while (queue.length > 0 && !aborted) {
+        const group = queue.shift()!;
+        const input = group.map((x) => x.title).join("\n");
+        let reason = "";
+        const res = await translateViaGoogle(
+          input, group[0].sourceLang ?? "en", targetLang, (r) => { reason = r; },
+        ).catch(() => null);
+        if (!res) {
+          if (/^HTTP 5\d\d$/.test(reason)) aborted = true;
+          continue;
+        }
+        const lines = res.split(/\r?\n/);
+        if (lines.length !== group.length) continue;
+        for (let n = 0; n < group.length; n++) {
+          const t = lines[n].trim();
+          if (!t) continue;
+          if (isPlausibleTranslation(group[n].title, t, targetLang)) {
+            succeeded.add(group[n].key);
+            await saveSuccess(group[n], t);
+          } else {
+            validationRejected = true;
+          }
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
+    if (succeeded.size > 0) remaining = remaining.filter((it) => !succeeded.has(it.key));
+  }
+
   for (const prov of chain) {
     if (remaining.length === 0 || prov === "none") break;
     attempted.push(prov);
     if (prov === "llm") {
       await tryBatch(translateBatchViaLlm, 50);
     } else if (prov === "google") {
-      await tryPerItem(translateViaGoogle);
+      await tryBatchGoogle();
+      if (remaining.length > 0) await tryPerItem(translateViaGoogle);
     } else if (prov === "mymemory") {
       await tryPerItem(translateViaMyMemory);
     } else if (prov === "volcengine") {
@@ -1608,7 +1706,7 @@ export async function translateTitles(
 
   let warning: string | undefined;
   if (remaining.length > 0) {
-    for (const item of remaining) {
+    for (const item of expandGroup(remaining)) {
       results.push({
         channelId: item.channelId,
         url: item.url,
@@ -1638,8 +1736,10 @@ export async function translateTitles(
       (order.get(`${a.channelId}|${a.url}`) ?? 0) -
       (order.get(`${b.channelId}|${b.url}`) ?? 0),
   );
-  // 计数：missed 是本批真正尝试的条数，remaining 是全部提供方都失败的条数
-  recordStats(missed.length, missed.length - remaining.length, now);
+  // 计数：missed 是本批真正尝试的条数（去重前，按成员计），失败数也按成员
+  // 展开计，去重不影响成功率口径。
+  const failedCount = expandGroup(remaining).length;
+  recordStats(missed.length, missed.length - failedCount, now);
   return {
     results,
     provider: chain.join(" > ") || "none",
@@ -1730,25 +1830,144 @@ export function splitIntoChunks(
   return { chunks, paraOfChunk };
 }
 
-/**
- * Keep a near-limit paragraph intact when its UTF-8 length still fits the
- * smallest provider's 500-byte input cap (20-byte margin). Splitting at the
- * former 400-character boundary can orphan a list of names with no sentence
- * context and correctly trigger the unchanged language-quality guard.
- * Longer paragraphs retain the existing chunking and provider behavior.
- */
-export function splitArticleTranslationChunks(paragraphs:string[]) {
-  const chunks:string[] = [], paraOfChunk:number[] = [];
-  const encoder = new TextEncoder();
-  for(const [pi,p] of paragraphs.entries()) {
-    if (!p) continue;
-    const parts = encoder.encode(p).length <= 480
-      ? [p] : splitIntoChunks([p]).chunks;
-    for (const part of parts) { chunks.push(part); paraOfChunk.push(pi); }
-  }
-  return {chunks,paraOfChunk};
+/** 正文块 UTF-8 字节上限：MyMemory 匿名接口限的是 500 字节（不是 500 字符），
+ *  留 20 字节余量。中文 400 字≈1200 字节，旧逻辑按字符切块会把超限块喂给
+ *  MyMemory 被整块拒收。 */
+const MAX_ARTICLE_CHUNK_BYTES = 480;
+const utf8Encoder = new TextEncoder();
+function utf8Bytes(s: string): number {
+  return utf8Encoder.encode(s).length;
 }
 
+/** 不超过 maxBytes 的最长前缀（按码点边界，不劈开多字节字符/代理对）。 */
+function prefixWithinBytes(s: string, maxBytes: number): string {
+  let bytes = 0;
+  let end = 0;
+  for (const ch of s) {
+    const b = utf8Bytes(ch);
+    if (bytes + b > maxBytes) break;
+    bytes += b;
+    end += ch.length;
+  }
+  return s.slice(0, end);
+}
+
+/**
+ * 断句但保留原文空白：切点紧跟句末标点（。！？；.!?؟؛۔），标点后的空白
+ * 留在前一句尾部，out.join("") === 原文。旧写法的正则切分会把英文/法文
+ * 等句间空格吞掉，块内多句粘成 "…dog.The…"；字节切块不再沿用。
+ */
+function splitSentencesKeepSpace(s: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  const re = /[。！？；.!?؟؛۔]+\s*/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(s))) {
+    const end = m.index + m[0].length;
+    if (end > start) {
+      out.push(s.slice(start, end));
+      start = end;
+    }
+  }
+  if (start < s.length) out.push(s.slice(start));
+  return out;
+}
+
+/**
+ * 按 UTF-8 字节上限切块（2026-12-23 加）：与 splitIntoChunks 同一套断句标点
+ * 与词边界规则，只是度量从"字符"换成"字节"。用于正文翻译：英文/波斯语等
+ * 拉丁/阿拉伯文字 1 字符≈1 字节，结果与旧口径基本一致；中文/日文/韩文
+ * 1 字 3–4 字节，旧逻辑 400 字符的块会被免费接口按 500 字节上限拒掉。
+ * 返回 chunks 与每块所属段落下标；同段块的译文重组时按目标语言补空格。
+ */
+export function splitIntoChunksByBytes(
+  paragraphs: string[],
+  maxBytes = MAX_ARTICLE_CHUNK_BYTES,
+): { chunks: string[]; paraOfChunk: number[] } {
+  const chunks: string[] = [];
+  const paraOfChunk: number[] = [];
+  for (let pi = 0; pi < paragraphs.length; pi++) {
+    const para = paragraphs[pi];
+    if (!para) continue;
+    if (utf8Bytes(para) <= maxBytes) {
+      chunks.push(para);
+      paraOfChunk.push(pi);
+      continue;
+    }
+    const sentences = splitSentencesKeepSpace(para);
+    let cur = "";
+    const flush = () => {
+      if (cur) {
+        chunks.push(cur);
+        paraOfChunk.push(pi);
+        cur = "";
+      }
+    };
+    for (const s of sentences) {
+      if (utf8Bytes(s) > maxBytes) {
+        flush();
+        // 超长单句：先在字节窗口内找空格/逗号/顿号/阿拉伯逗号等词边界，
+        // 边界落在窗口 60% 之后才采用，否则在窗口末尾硬切（码点完整）。
+        let rest = s;
+        while (utf8Bytes(rest) > maxBytes) {
+          const window = prefixWithinBytes(rest, maxBytes);
+          if (!window) {
+            // 理论上不会发生（maxBytes 远大于单字符字节数），防御死循环
+            chunks.push(rest);
+            paraOfChunk.push(pi);
+            rest = "";
+            break;
+          }
+          const cut = Math.max(
+            window.lastIndexOf(" "),
+            window.lastIndexOf("،"),
+            window.lastIndexOf(","),
+            window.lastIndexOf("、"),
+          );
+          const at =
+            cut > 0 && utf8Bytes(window.slice(0, cut + 1)) >= maxBytes * 0.6
+              ? cut + 1
+              : window.length;
+          chunks.push(rest.slice(0, at));
+          paraOfChunk.push(pi);
+          rest = rest.slice(at);
+        }
+        if (rest) {
+          chunks.push(rest);
+          paraOfChunk.push(pi);
+        }
+        continue;
+      }
+      if (utf8Bytes(cur) + utf8Bytes(s) > maxBytes) flush();
+      cur += s;
+    }
+    flush();
+  }
+  return { chunks, paraOfChunk };
+}
+
+/**
+ * 正文翻译切块入口：UTF-8 字节 ≤480 的段整段保留（短段不切，保留上下文，
+ * 也避免把名字列表切碎后误触发语种质量校验）；更长的段按字节上限切块
+ * （splitIntoChunksByBytes，2026-12-23 起由"400 字符"改为"480 字节"，
+ * 与提供方真实的字节上限对齐）。
+ */
+export function splitArticleTranslationChunks(paragraphs: string[]) {
+  const chunks: string[] = [];
+  const paraOfChunk: number[] = [];
+  for (const [pi, p] of paragraphs.entries()) {
+    if (!p) continue;
+    const parts =
+      utf8Bytes(p) <= MAX_ARTICLE_CHUNK_BYTES ? [p] : splitIntoChunksByBytes([p]).chunks;
+    for (const part of parts) {
+      chunks.push(part);
+      paraOfChunk.push(pi);
+    }
+  }
+  return { chunks, paraOfChunk };
+}
+
+/** 正文翻译结果。 */
 export type TranslateArticleResult = {
   translated: string[];
   fromCache: boolean;
@@ -1994,12 +2213,16 @@ export async function translateArticle(
         : `正文翻译失败（已试：${attempted.join(" > ") || "无"}；${googleFailure ? "Google " + googleFailure : "未取得完整译文"}），已显示原文`,
     };
   }
+  // 同段多块按目标语言拼接：英文等以空格分词的语言块间补一个空格，否则
+  // 块尾句号与下一块首词会粘在一起（"...dog.The..."）；中文无需分隔符。
+  const chunkJoiner = targetLang === "en" ? " " : "";
   const translatedWork = workParas.map((_, pi) =>
     normalizeParagraphs([
       decodeEntities(
         translatedChunks
           .filter((_, ci) => paraOfChunk[ci] === pi)
-          .join(""),
+          .map((c) => c.trim())
+          .join(chunkJoiner),
       ),
     ]).map(stripTemplateMarkers).join(" "),
   );
@@ -2036,4 +2259,21 @@ export async function translateArticle(
       set: { translatedJson: JSON.stringify(translated), createdAt: now },
     });
   return { translated, fromCache: false, ok: true, provider: chainLabel };
+}
+
+/**
+ * 清理过期的正文译文缓存（2026-12-23 加）：article_translations 此前只写
+ * 不删（标题缓存在 news.ts 刷新剪枝里清，正文没有任何清理），长跑后表会
+ * 无限膨胀。按 createdAt 删掉超过 maxAgeMs 的行；刷新任务（news.ts）每轮
+ * 调用一次，删除失败不影响刷新主流程。
+ */
+export async function pruneArticleTranslations(
+  maxAgeMs = 14 * 24 * 60 * 60 * 1000,
+  now = Date.now(),
+): Promise<number> {
+  const old = await db
+    .delete(articleTranslations)
+    .where(lt(articleTranslations.createdAt, now - maxAgeMs))
+    .returning({ articleKey: articleTranslations.articleKey });
+  return old.length;
 }

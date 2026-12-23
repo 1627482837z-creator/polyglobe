@@ -30,6 +30,7 @@ import {
   extractPageTitle,
   titleMatchScore,
   titlesMatch,
+  titlesRenamedSameStory,
   validateArticleUrl,
   UrlResolveError,
   type UrlFailureCode,
@@ -1495,14 +1496,20 @@ async function finalizeOutcome(
   const { resolved, recordKey, finalUrl } = outcome;
   // 逐请求标题校验：页面标题先行（与原 resolve 层校验同口径），
   // 提取标题其次；任一请求方不匹配只拒绝该请求方，不张冠李戴。
+  // 原站改稿兜底（2026-12-23）：标题对不上但新旧标题字面有重叠、且正文
+  // 确实在讲快照标题那件事（titlesRenamedSameStory）→ 视为同一篇被原站
+  // 改了标题，放行，不误报 title-mismatch；任一条件不满足照旧拒绝。
+  const pageText = outcome.kind === "ok" ? outcome.content.paragraphs.join(" ") : "";
   const resolvedMismatch =
-    expected?.title && resolved.title && !titlesMatch(expected.title, resolved.title)
+    expected?.title && resolved.title && !titlesMatch(expected.title, resolved.title) &&
+    !titlesRenamedSameStory(expected.title, resolved.title, pageText)
       ? resolved.title
       : null;
   const contentMismatch =
     !resolvedMismatch && outcome.kind === "ok" &&
     expected?.title && outcome.content.title &&
-    !titlesMatch(expected.title, outcome.content.title)
+    !titlesMatch(expected.title, outcome.content.title) &&
+    !titlesRenamedSameStory(expected.title, outcome.content.title, pageText)
       ? outcome.content.title
       : null;
   const mismatchTitle = resolvedMismatch ?? contentMismatch;
@@ -1691,10 +1698,12 @@ export async function fetchArticle(
   const cacheKey = `parser-v${ARTICLE_PARSER_VERSION}:${key}`;
   const cached = opts?.requirePage ? null : getCached(cacheKey);
   if (cached) {
-    // 缓存命中同样逐请求校验标题，缓存不成为张冠李戴通道
+    // 缓存命中同样逐请求校验标题，缓存不成为张冠李戴通道；
+    // 原站改稿兜底与线上路径同口径（用缓存正文核验旧标题是否仍是本文内容）。
     if (
       expected?.title && cached.title && cached.title !== "（无标题）" &&
-      !titlesMatch(expected.title, cached.title)
+      !titlesMatch(expected.title, cached.title) &&
+      !titlesRenamedSameStory(expected.title, cached.title, (cached.paragraphs ?? []).join(" "))
     ) {
       throw new ArticleError(
         502,

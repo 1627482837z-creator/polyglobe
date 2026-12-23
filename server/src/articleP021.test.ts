@@ -84,6 +84,34 @@ describe("P0.2-1 fetchAttempts 留痕与 Singleflight", () => {
     } finally { m.restore(); }
   });
 
+  test("原站改稿：页面标题与快照标题不同但正文仍在讲旧标题 → 放行，不误报 title-mismatch", async () => {
+    // Hankyoreh 线上案例（2026-12-23）：发稿 14 分钟后原站改了标题，快照还是旧标题。
+    const url = "https://www.hani.co.kr/arti/economy/marketing/rename-check.html";
+    const oldTitle = "아틀라스 다음은 로보택시…CES서 데뷔 예고";
+    const newTitle = "아틀라스 배웅 받으며 출발 ‘로보택시’…현대차, CES 2027 주역 공개";
+    const renamedHtml =
+      `<html><head><title>${newTitle}</title></head><body><article><h1>${newTitle}</h1>` +
+      "<p>현대차는 23일 아틀라스 다음은 로보택시라며 CES 2027에서 로보택시를 공개하겠다고 밝혔다. 아틀라스 배웅을 받으며 출발한 로보택시는 CES서 데뷔 예고를 마쳤고, 현대차는 이번 전시에서 로보택시 주역 공개를 예고했다.</p>" +
+      "<p>업계에 따르면 아틀라스 다음은 로보택시…CES서 데뷔 예고라는 발표는 자율주행 사업의 다음 단계를 알리는 신호로 풀이된다. 회사 측은 로보택시가 CES 2027 주역 공개를 통해 새로운 이동 수단의 청사진을 보여줄 것이라고 설명했다.</p>" +
+      "<p>한편 현대차 관계자는 아틀라스 배웅 받으며 출발한 로보택시가 실제 도로에서 안전하게 운행되는 모습을 선보일 계획이라고 덧붙였다. 구체적인 공개 일정은 다음 달 CES 현장에서 확인할 수 있다.</p>" +
+      "</article></body></html>";
+    const m = mockFetch(() => html200(renamedHtml));
+    try {
+      const r = await fetchArticle(url, { title: oldTitle, source: "Hankyoreh" }, { force: true });
+      expect(r.contentStatus).toBe("SUCCESS_FULL");
+      expect(r.title).toBe(newTitle);
+      // 缓存命中路径同口径：旧标题 + 缓存正文仍判为同一篇被改稿
+      const cached = await fetchArticle(url, { title: oldTitle, source: "Hankyoreh" });
+      expect(cached.fetchAttempts).toEqual(["cache"]);
+      // 兜底不放水：完全无关的标题照样拒绝，不张冠李戴
+      const err = await catchErr(fetchArticle(
+        url, { title: "Completely different story about football results", source: "Hankyoreh" },
+      ));
+      expect(err.code).toBe("title-mismatch");
+      expect(m.calls).toEqual([url]);
+    } finally { m.restore(); }
+  });
+
   test("失败：403 错误与判定表都记 primary，不编造替代路径", async () => {
     const url = "https://www.jornada.com.mx/noticia/2026/12/14/p021-fail";
     const m = mockFetch(blocked);

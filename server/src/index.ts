@@ -1,6 +1,6 @@
 import { isPublisherOnly } from "./domainAliases";
 import { auditBodies, readPublished, exposure, publicationStats, restorePool, prunePublications, queueChannels, markPublishedRead, recordUserVerification } from "./publications";
-import { SUPPORTED_LANGS, UnsupportedLanguageError, translateArticle, translateTitles } from "./translate";
+import { SUPPORTED_LANGS, UnsupportedLanguageError, translateArticle, translateTitles, validateArticleTranslateInput } from "./translate";
 import { getSourceHealth } from "./directSources";
 import { fetchArticle, ArticleError } from "./article";
 import { truncateForReading } from "./readerTruncate";
@@ -317,6 +317,11 @@ const server = Bun.serve({
         try {
           // 翻译只翻阅读显示部分：直播/超长截断与 /api/article 同口径
           const reading = truncateForReading(article.finalUrl, article.paragraphs);
+          // 输入上限守卫（2026-12-23 接入）：validateArticleTranslateInput 之前
+          // 只在测试里调用、路由从未校验，超 60 段或 60000 字仍会放行去烧额度；
+          // 超限直接 400 并透传真实原因，不截断假装翻完。
+          const invalidInput = validateArticleTranslateInput(reading.paragraphs);
+          if (invalidInput) return json({ error: invalidInput, code: "translate-input-too-large" }, 400);
           const result = await translateArticle(article.finalUrl,reading.paragraphs,body.targetLang,body.sourceLang ?? "en");
           return json(result);
         } catch (err) {

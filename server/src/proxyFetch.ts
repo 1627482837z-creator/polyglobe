@@ -184,6 +184,18 @@ export function describeProxy(
 /** 隧道本身没建立（代理连不上、拒绝 CONNECT、代理要求认证等）。调用方可回退直连。 */
 export class ProxyTunnelError extends Error {}
 
+/**
+ * 隧道已建立（代理 CONNECT 成功），但隧道上的 TLS 握手失败/超时（代理出口到
+ * 目标站的 TLS 被重置、握手被中途掐断等，截图里 The Hindu 的
+ * "The operation was aborted" 即此类）。代理本身没坏，调用方应回退直连再试，
+ * 但不要因此把代理判死（invalidateProxyCache）。
+ */
+export class ProxyTlsError extends Error {}
+
+/** 隧道 TLS 握手单独的时间上限：整段 remaining() 可能还剩十几秒，握手卡死
+ *  会把抓取时间预算全吃光、没余量回退直连；8 秒内握不上就交给直连。 */
+export const PROXY_TLS_HANDSHAKE_TIMEOUT_MS = 8_000;
+
 /** 超时错误：与直连路径的 AbortController 保持同一文案，便于日志对照。 */
 function abortError(): Error {
   return new Error("The operation was aborted");
@@ -531,12 +543,12 @@ export async function fetchTextViaProxyDetailed(
           secure.once("secureConnect", resolve);
           secure.once("error", reject);
         }),
-        remaining(),
+        Math.min(remaining(), PROXY_TLS_HANDSHAKE_TIMEOUT_MS),
         () => secure.destroy(),
       );
     } catch (err) {
       sock.destroy();
-      throw new Error(
+      throw new ProxyTlsError(
         `经代理到 ${targetHost} 的 TLS 握手失败（${(err as Error).message}）`,
       );
     }

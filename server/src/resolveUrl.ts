@@ -27,6 +27,7 @@
 import net from "node:net";
 import {
 ProxyTunnelError,
+ProxyTlsError,
 ProxyHttpError,
 parseRetryAfterMs,
 fetchTextViaProxyDetailed,
@@ -342,6 +343,37 @@ return false;
 }
 
 /**
+* 原站改稿兜底（2026-12-23）：同一篇文章发布后被原站改了标题——RSS 快照里
+* 拿到的还是旧标题、页面已是新标题，两串字面相似度会掉到阈值以下
+* （Hankyoreh 实测 bigram Dice 0.375 < 0.45），被 titlesMatch 误判成
+* "张冠李戴"。判定"其实是同一篇"须同时满足：
+* 1) 新旧标题本身有一定字面重叠（归一化后 Dice ≥ 0.30）：同一事件改稿，
+*    主语/核心词通常保留，完全无关的两篇新闻 Dice 接近 0；
+* 2) 正文（或摘要/描述）确实在讲快照标题那件事：旧标题的字符二元组有
+*    ≥50% 出现在正文文本里（Hankyoreh 实测 10/19 = 0.526）。
+* 两条都满足才放行，否则照旧按 title-mismatch 拒绝，不张冠李戴。
+*/
+export function titlesRenamedSameStory(
+  expected: string,
+  actual: string,
+  pageText: string | null | undefined,
+): boolean {
+  const e = normalizeTitle(expected);
+  const a = normalizeTitle(actual);
+  if (e.length < 8 || a.length < 6) return false;
+  if (bigramDice(e, a) < 0.3) return false;
+  const body = normalizeTitle(pageText ?? "");
+  // 正文太短（摘要缺失、验证页等）无从核验，不兜底
+  if (body.length < 40) return false;
+  const grams = new Set<string>();
+  for (let i = 0; i + 1 < e.length; i++) grams.add(e.slice(i, i + 2));
+  if (grams.size === 0) return false;
+  let hit = 0;
+  for (const g of grams) if (body.includes(g)) hit++;
+  return hit / grams.size >= 0.5;
+}
+
+/**
 * 直连抓取：手动跟随重定向，每跳都校验；超时 15 秒。
 * V2：文章页有界流式读取，解压后硬上限 6MB、压缩上限 2MB（双上限
 * 见 limits.ts），读到上限即停并标记 truncated，不再因超 2MB 整页
@@ -618,6 +650,13 @@ if (err instanceof ProxyTunnelError) {
 invalidateProxyCache();
 console.warn(`[resolve] 代理不可用（${err.message}），回退直连`);
 ({ html, finalUrl, contentType, truncated, bodyBytes} = await fetchDirectWithRetry(target));
+} else if (err instanceof ProxyTlsError) {
+// 代理隧道本身通（CONNECT 200），只是隧道上到目标站的 TLS 握手失败/超时
+// （截图里 The Hindu 的 "The operation was aborted"）：多为代理出口到该站
+// TLS 被重置，本地代理没坏，不清代理缓存；回退直连再试一次，直连也失败
+// 就如实报直连的错（下面外层 catch / UrlResolveError 照旧处理）。
+console.warn(`[resolve] ${err.message}，回退直连`);
+({ html, finalUrl, contentType, truncated, bodyBytes} = await fetchDirectWithRetry(target));
 } else {
 const msg = (err as Error).message;
 const httpStatus = Number(msg.match(/HTTP (\d{3})/)?.[1]) || undefined;
@@ -639,6 +678,8 @@ retryAfterMs: err instanceof ProxyHttpError ? err.retryAfterMs ?? undefined : un
 failureReason:
 failureCode === "blocked"
 ? `原文站拒绝访问（${msg}，可能需 JS 验证或有反爬）`
+: failureCode === "rate-limited"
+? `原文站限流（${msg}），稍后重试`
 : `抓取原文失败（${msg}）`,
 };
 }
@@ -693,7 +734,8 @@ failureReason:
 "该页面依赖 JavaScript 或需通过浏览器验证，服务端纯抓取拿不到正文（需无头浏览器方案，见部署成本评估）",
 };
 }
-if (expected?.title && title &&!titlesMatch(expected.title, title)) {
+if (expected?.title && title &&!titlesMatch(expected.title, title) &&
+!titlesRenamedSameStory(expected.title, title, stripTags(html))) {
 return {
 status: "failed",
 url: target,

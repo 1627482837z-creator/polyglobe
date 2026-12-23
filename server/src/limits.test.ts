@@ -11,7 +11,7 @@ import {
 } from "./limits";
 import { decompressCapped } from "./proxyFetch";
 import { extractArticleRegex, truncatedContentIsReadable } from "./article";
-import { extractPageTitle, titleMatchScore, titlesMatch } from "./resolveUrl";
+import { extractPageTitle, titleMatchScore, titlesMatch, titlesRenamedSameStory } from "./resolveUrl";
 
 // V2（2026-12-12）：默认 2MB 不变，文章页有界流式续读至解压 6MB。
 // 覆盖：流式上限、解压炸弹、超时、截断正文质量、超限恢复、普通页面不受影响。
@@ -206,5 +206,40 @@ describe("titleMatchScore 留痕分数（阶段1.3第二批，只记录不判定
     const a = "菲律宾发生运钞车劫案 央视网";
     expect(titlesMatch(e, a)).toBe(true);
     expect(titleMatchScore(e, a)!).toBeGreaterThanOrEqual(0.45);
+  });
+});
+
+describe("titlesRenamedSameStory 原站改稿兜底（2026-12-23 Hankyoreh 修复）", () => {
+  // 线上真实案例：快照旧标题、页面 14 分钟后被原站改成新标题，bigram Dice 0.375
+  // 跌破 titlesMatch 的 0.45 阈值，被误判“张冠李戴”；正文仍覆盖旧标题二元组 52.6%。
+  const OLD = "아틀라스 다음은 로보택시…CES서 데뷔 예고";
+  const NEW = "아틀라스 배웅 받으며 출발 ‘로보택시’…현대차, CES 2027 주역 공개";
+  const BODY =
+    "현대차는 23일 아틀라스 다음은 로보택시라며 CES 2027에서 로보택시를 공개하겠다고 밝혔다. " +
+    "아틀라스 배웅을 받으며 출발한 로보택시는 CES서 데뷔 예고를 마쳤고, 현대차는 이번 전시에서 로보택시 주역 공개를 예고했다. " +
+    "업계에 따르면 이번 발표는 자율주행 사업의 다음 단계를 알리는 신호로 풀이된다.";
+
+  test("真实改稿案例：titlesMatch 判不匹配，兜底放行", () => {
+    expect(titlesMatch(OLD, NEW)).toBe(false);
+    expect(titlesRenamedSameStory(OLD, NEW, BODY)).toBe(true);
+  });
+
+  test("正文与旧标题无关 / 正文过短 / 标题完全没有重叠 → 不放行", () => {
+    // 正文没讲旧标题那件事（张冠李戴仍要拦）
+    expect(
+      titlesRenamedSameStory(OLD, NEW, "This is an unrelated article about football results and stock market movements in London today, nothing to do with the snapshot title at all."),
+    ).toBe(false);
+    // 摘要缺失/验证页：正文太短无从核验，不兜底
+    expect(titlesRenamedSameStory(OLD, NEW, "짧은 본문")).toBe(false);
+    // 字面重叠不够（Dice < 0.30）：即便正文碰巧提到旧标题也不放行
+    expect(titlesRenamedSameStory(OLD, "전혀 다른 분야의 새 기사 제목입니다", BODY)).toBe(false);
+    // 英文无关标题对：Dice 低，拒绝
+    expect(
+      titlesRenamedSameStory(
+        "Completely different story about football results",
+        "Kenya hospital patients flee after ward incident report",
+        "Kenya hospital patients flee after ward incident report Four patients fled from the hospital ward on Monday morning, officials confirmed, prompting a search.",
+      ),
+    ).toBe(false);
   });
 });

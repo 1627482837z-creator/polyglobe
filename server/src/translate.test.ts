@@ -27,6 +27,7 @@ import {
   resetGoogleGatewayForTests,
   resolveChain,
   splitIntoChunks,
+  splitIntoChunksByBytes,
   splitArticleTranslationChunks,
   stripInlineCodeJunk,
   translateArticle,
@@ -1212,16 +1213,30 @@ describe("段内广告 JS 剥离（2026-12-12 PPTV 正文翻译失败修复）",
 
   test("正文：PPTV 混排段整篇 ok=true，送翻译的块不含广告代码，译文不带代码", async () => {
     const sent: string[] = [];
+    // 2026-12-23 按字节切块后泰文长段的块数变多（泰文 1 字 3 字节，480 字节
+    // 上限≈160 字），桩不能再对每块都回同一段固定中文：同一段译文重复多次
+    // 会被整篇复读校验（三元组/二元组多样性）如实拦下。这里按请求顺序从
+    // zhPara 轮流取不同片段，模拟真实接口“逐块给不同译文”。
+    let translatedSeq = 0;
+    const nextZh = () => {
+      const i = translatedSeq++;
+      const span = Math.max(1, zhPara.length - 46);
+      const start = (i * 7) % span;
+      return zhPara.slice(start, start + 44) + "。";
+    };
+    const linesFor = (q: string) => q.split("\n").map(() => nextZh()).join("\n");
     globalThis.fetch = (async (input: unknown) => {
       const url = String(input);
       if (url.includes("translate.googleapis.com")) {
-        sent.push(new URL(url).searchParams.get("q") ?? "");
-        return new Response(JSON.stringify([[[zhPara, "orig"]]]), { status: 200 });
+        const q = new URL(url).searchParams.get("q") ?? "";
+        sent.push(q);
+        return new Response(JSON.stringify([[[linesFor(q), "orig"]]]), { status: 200 });
       }
       if (url.includes("api.mymemory.translated.net")) {
-        sent.push(new URL(url).searchParams.get("q") ?? "");
+        const q = new URL(url).searchParams.get("q") ?? "";
+        sent.push(q);
         return new Response(
-          JSON.stringify({ responseData: { translatedText: zhPara }, responseStatus: 200 }),
+          JSON.stringify({ responseData: { translatedText: linesFor(q) }, responseStatus: 200 }),
           { status: 200 },
         );
       }
@@ -1605,8 +1620,34 @@ test("near-limit named-entity list retains sentence context without relaxing val
     chunks:["First.",paragraph,"Last."],paraOfChunk:[0,1,2]
   });
   const enormous=paragraph.repeat(3);
-  expect(splitArticleTranslationChunks([enormous]).chunks).toEqual(splitIntoChunks([enormous]).chunks);
+  // 2026-12-23 起正文按 UTF-8 字节（≤480）切块，不再按 400 字符：
+  // 纯 ASCII 的 enormous 每段 ≤480 字节，整句保留 3 块，拼回去与原文一致，
+  // 每块字节数都在 MyMemory 的 500 字节上限内。
+  const byBytes = splitIntoChunksByBytes([enormous]);
+  expect(splitArticleTranslationChunks([enormous]).chunks).toEqual(byBytes.chunks);
+  expect(byBytes.chunks.length).toBe(3);
+  expect(byBytes.chunks.join("")).toBe(enormous);
+  for (const c of byBytes.chunks) expect(new TextEncoder().encode(c).length).toBeLessThanOrEqual(480);
   expect(isPlausibleTranslation(paragraph,paragraph,"zh-Hans")).toBe(false);
+});
+
+test("splitIntoChunksByBytes：中文按字节切，每块 ≤480 字节且拼回原文", () => {
+  const zh = "今天天气很好，我们一起去公园散步。".repeat(12); // 204 字 ≈ 612 字节
+  expect(new TextEncoder().encode(zh).length).toBeGreaterThan(480);
+  const { chunks, paraOfChunk } = splitIntoChunksByBytes([zh]);
+  expect(chunks.length).toBeGreaterThan(1);
+  expect(chunks.join("")).toBe(zh);
+  for (const c of chunks) {
+    expect(new TextEncoder().encode(c).length).toBeLessThanOrEqual(480);
+    // 不能把多字节字符劈成乱码：解码后不应出现替换符
+    expect(c).not.toContain("\uFFFD");
+  }
+  expect(paraOfChunk.every((p) => p === 0)).toBe(true);
+  // 超长单句（无标点可断）：硬切也不劈开汉字
+  const noStop = "春".repeat(400); // 1200 字节
+  const hard = splitIntoChunksByBytes([noStop]);
+  expect(hard.chunks.join("")).toBe(noStop);
+  for (const c of hard.chunks) expect(new TextEncoder().encode(c).length).toBeLessThanOrEqual(480);
 });
 
 describe("本地翻译提速与隧道（2026-12-23）", () => {
