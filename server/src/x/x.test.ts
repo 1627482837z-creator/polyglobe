@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { detectCountriesInText } from "./countries";
-import { XStore, buildXFeedPayload, X_ACCOUNTS, type StoredXPost } from "./store";
+import { XStore, buildXFeedPayload, X_LEGACY_ACCOUNTS, type StoredXPost } from "./store";
 import { XCollector, X_MIN_POLL_INTERVAL_MS, resolveXPollIntervalMs } from "./collector";
 
 const tempDirs: string[] = [];
@@ -22,7 +22,7 @@ function jsonResponse(body: unknown, status = 200, headers: Record<string, strin
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
 }
 
-const USERS = X_ACCOUNTS.map((a, i) => ({
+const USERS = X_LEGACY_ACCOUNTS.map((a, i) => ({
   id: String(1000 + i), handle: a.handle, name: a.name, verified: true, followers: 100000 + i,
 }));
 

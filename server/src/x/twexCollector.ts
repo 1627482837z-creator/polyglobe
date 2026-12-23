@@ -1,12 +1,14 @@
 import { resolveXPollIntervalMs } from "./collector";
-import { XStore, X_STALE_WINDOW_MS, type XRunRecord } from "./store";
+import { XStore, X_TECH_ACCOUNTS, X_STALE_WINDOW_MS, type XRunRecord } from "./store";
 import { adaptPublicPost } from "./postAdapter";
 
 export const TWEX_POLICY = { dailyCap: 9000, balanceFloor: 2000, emptyLimit: 100 };
 const MAX_PAGE_CREDITS = 20 * 15; // 搜索 15 credits/条，空成功也按一条计费
-const GROUPS = [
+export const TWEX_GROUPS: readonly (readonly string[])[] = [
   ["Reuters","BBCBreaking","AJEnglish","UN","USGS_Quakes"],
   ["AP","BBCWorld","AFP","WHO","NASA"],
+  X_TECH_ACCOUNTS.slice(0,5).map(a=>a.handle),
+  X_TECH_ACCOUNTS.slice(5).map(a=>a.handle),
 ] as const;
 const NEXT = "next_poll_not_before";
 type Reply = { http: number; body: Record<string, unknown>; retryAfter: number; ms: number };
@@ -90,12 +92,13 @@ export class TwexCollector {
       return this.intervalMs;
     }
     this.ledger.deleteMeta("paused_reason");
-    const group=Number(this.ledger.getMeta("next_group"))===1?1:0;
-    const handles=GROUPS[group];
-    // 每组独立时间窗，保留2分钟重叠去重；首轮仅1小时，避免历史回填消耗。
+    const savedGroup=Number(this.ledger.getMeta("next_group"));
+    const group=Number.isInteger(savedGroup)&&savedGroup>=0&&savedGroup<TWEX_GROUPS.length?savedGroup:0;
+    const handles=TWEX_GROUPS[group]!;
+    // 每组独立时间窗，保留2分钟重叠去重；原组首轮1小时，新科技组首轮2小时，避免历史回填消耗。
     const last=Number(this.ledger.getMeta("group_time_"+group));
     const floor=now-X_STALE_WINDOW_MS;
-    const since=Math.max(floor,last>0?last-120000:now-3600000);
+    const since=Math.max(floor,last>0?last-120000:now-(group>=2?2:1)*3600000);
     const query="("+handles.map(h=>"from:"+h).join(" OR ")+") -filter:replies -filter:retweets since_time:"+Math.floor(since/1000);
     await this.sleep(6000); // free API 0.2 QPS
     const result=await this.call("/twitter/advanced_search/page",{searchTerms:[query],sortBy:"Latest",next_cursor:""});
@@ -131,7 +134,7 @@ export class TwexCollector {
       if(this.posts.insertPost(a.post))added++;
     }
     // 只保证最新结果抽样而非全量；有下一页时不假装完整抓取。
-    this.ledger.setMeta("next_group",String(1-group));
+    this.ledger.setMeta("next_group",String((group+1)%TWEX_GROUPS.length));
     this.ledger.setMeta("group_time_"+group,String(now));
     this.record(startedAt,{ok:rejected===0,status:rejected===0?"ok":"degraded",reason:rejected?"identity_or_schema_rejected":null,items:rows.length,newPosts:added,creditsCharged:charge,balanceRemaining:end,httpStatus:result.http,latencyMs:result.ms});
     console.log(`[x] Twex poll group=${group} items=${rows.length} new=${added} rejected=${rejected} credits=${charge} balance=${end} sampled=${Boolean(result.body.has_next_page)}`);

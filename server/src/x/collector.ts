@@ -11,7 +11,7 @@
  */
 import { XDataMeta, XDataRequestOptions, XDataResult, XDataTweet, XDataUser, xdataRequest } from "./xdata";
 import {
-  X_ACCOUNTS,
+  X_LEGACY_ACCOUNTS,
   X_BALANCE_FLOOR,
   X_DAILY_CREDIT_CAP,
   X_EMPTY_POLL_LIMIT_PER_DAY,
@@ -258,7 +258,7 @@ export class XCollector {
     }
 
     // 2) 账号 profile（只在缺 user_id 时调用一次；10 handles ≤ 10 credits）
-    const handles = X_ACCOUNTS.map((a) => a.handle);
+    const handles = X_LEGACY_ACCOUNTS.map((a) => a.handle);
     let missingHandles = handles.filter((h) => !this.store.getAccount(h)?.userId);
     if (missingHandles.length > 0) {
       const est = missingHandles.length;

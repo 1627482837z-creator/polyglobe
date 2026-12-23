@@ -9,7 +9,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { countryNames } from "./countries";
 
-export const X_ACCOUNTS = [
+export const X_LEGACY_ACCOUNTS = [
   { handle: "Reuters", name: "Reuters", tier: 1, note: "通讯社" },
   { handle: "AP", name: "Associated Press", tier: 1, note: "通讯社" },
   { handle: "BBCBreaking", name: "BBC Breaking News", tier: 1, note: "突发新闻" },
@@ -21,6 +21,21 @@ export const X_ACCOUNTS = [
   { handle: "USGS_Quakes", name: "USGS Earthquakes", tier: 1, note: "地震与地质灾害" },
   { handle: "NASA", name: "NASA", tier: 1, note: "地球与空间科学" },
 ] as const;
+
+// TwexAPI 扩展官方科技来源，保留原十个账号及 XDataAPI 备用采集范围。
+export const X_TECH_ACCOUNTS = [
+  { handle: "OpenAI", name: "OpenAI", tier: 1, note: "AI 模型与产品" },
+  { handle: "AnthropicAI", name: "Anthropic", tier: 1, note: "Claude 与 AI 研究" },
+  { handle: "NVIDIA", name: "NVIDIA", tier: 1, note: "芯片与算力" },
+  { handle: "GoogleDeepMind", name: "Google DeepMind", tier: 1, note: "Gemini 与前沿研究" },
+  { handle: "xai", name: "xAI", tier: 1, note: "Grok 与 AI 研究" },
+  { handle: "AIatMeta", name: "AI at Meta", tier: 1, note: "开源模型与研究" },
+  { handle: "GoogleAI", name: "Google AI", tier: 1, note: "AI 技术与产品" },
+  { handle: "MicrosoftAI", name: "Microsoft AI", tier: 1, note: "AI 产品与应用" },
+  { handle: "huggingface", name: "Hugging Face", tier: 1, note: "开源模型与开发工具" },
+  { handle: "deepseek_ai", name: "DeepSeek", tier: 1, note: "AI 模型与研究" },
+] as const;
+export const X_ACCOUNTS = [...X_LEGACY_ACCOUNTS, ...X_TECH_ACCOUNTS] as const;
 
 export const X_DAILY_CREDIT_CAP = 100;
 export const X_BALANCE_FLOOR = 100;
@@ -602,7 +617,7 @@ export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?:
       lastRun.status === "outage" ? `${providerLabel} 暂时不可用（5xx/超时），显示上次成功结果。` :
       `最近一次采集未成功：${lastRun.errorMessage ?? lastRun.reason ?? lastRun.status}`;
   }
-  const accounts = X_ACCOUNTS.map((a) => {
+  const accounts = (provider === "twexapi" ? X_ACCOUNTS : X_LEGACY_ACCOUNTS).map((a) => {
     const stored = store.getAccount(a.handle);
     return {
       handle: a.handle,
@@ -627,7 +642,7 @@ export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?:
     budget,
     accounts,
     counts: { totalStored: store.countPosts(), recentStored: store.countRecentPosts(nowMs), shown: items.length },
-    disclaimer: "X 实时动态为独立数据源原帖，未经 POLYGLOBE 新闻核验，不进入新闻正文库与 AI 精选；点击跳转 X 查看原文。" + (provider === "twexapi" ? " TwexAPI 按账号分组轮流搜索最新结果，单轮最多20条；并非完整时间线。" : ""),
+    disclaimer: "X 实时动态为独立数据源原帖，未经 POLYGLOBE 新闻核验，不进入新闻正文库与 AI 精选；点击跳转 X 查看原文。" + (provider === "twexapi" ? " TwexAPI 将国际新闻与 AI 科技账号分为四组轮询；每30分钟（或配置的更长间隔）搜索一组，单轮最多20条，不保证完整时间线。" : ""),
     items,
   };
 }
