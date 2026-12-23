@@ -8,6 +8,13 @@ import { cleanReaderParagraphs, stripTemplateMarkers } from "./readerText";
 import { ARTICLE_PARSER_VERSION, isCodeJunk } from "./article";
 import { articleTranslations, translations } from "./schema";
 import { googleGateway } from "./translateGateway";
+import {
+  fetchTextViaProxyDetailed,
+  invalidateProxyCache,
+  ProxyHttpError,
+  resolveProxyConfig,
+  type ProxyConfig,
+} from "./proxyFetch";
 
 export { resetGoogleGatewayForTests } from "./translateGateway";
 
@@ -15,7 +22,13 @@ export { resetGoogleGatewayForTests } from "./translateGateway";
  * 翻译提供方抽象（链式 fallback）。
  *
  * 标题链路（auto 时，按顺序逐个尝试，成功即停，失败留给下一家）：
- *   LLM（有 TRANSLATION_API_KEY 时） > Google 免费 > MyMemory 免费 > 火山官方（保底） > 阿里云官方（保底） > Azure 官方（保底） > 回原文
+ *   LLM（有 TRANSLATION_API_KEY 时） > Google 免费 > MyMemory 免费 > 阿里云官方（保底） > 火山官方（保底） > Azure 官方（保底） > 回原文
+ *   国内保底顺序 2026-12-23 调整：阿里云本地实测通过排前；火山至今用量
+ *   为 0、从未实测通过，排后且短超时+失败冷却，不挡阿里云兜底。
+ *   境外提供方（LLM/Google/MyMemory/Azure）本地有代理时走 proxyFetch
+ *   CONNECT 隧道（与新闻抓取同一代理识别与缓存），无代理（线上）直连
+ *   不变；国内提供方（阿里云/火山）始终直连。隧道失败进入冷却，
+ *   境外提供方快速失败落到国内保底，不等长超时。
  * - Google：免 key 非官方接口 translate.googleapis.com/translate_a/single?client=gtx，
  *   无 SLA、可能被反爬拦（本机实测：即使带浏览器 UA 也回 Sorry 页面）。
  *   失败不抛错，只返回 null，交给下一家。
@@ -529,6 +542,93 @@ function sameLang(a: string, b: string): boolean {
   return norm(a) === norm(b);
 }
 
+/**
+ * 境外翻译提供方统一传输（2026-12-23 本地翻译走隧道）：
+ * - 本地识别到代理（显式 RSS_PROXY_URL/HTTPS_PROXY 或自动识别，与新闻
+ *   抓取共用 resolveProxyConfig 的缓存）时，经 CONNECT 隧道发送，
+ *   method/body/headers 原样透传（含 Authorization，不落任何日志）。
+ * - 无代理（线上 Railway）走直连 fetch，行为与改前一致；代理识别结果
+ *   带缓存，不逐请求探测。
+ * - 隧道本身失败（连不上代理/CONNECT 被拒/TLS/超时）：进入 60 秒冷却，
+ *   冷却期内境外提供方直接快速失败，链路落到阿里云/火山直连保底，
+ *   不像旧直连那样每家等 15-60 秒超时；同时失效代理缓存，冷却后
+ *   重新识别（代理软件可能刚打开/换端口）。目标站返回的 HTTP 错误
+ *   （429/403/5xx 等）不是隧道故障，原样返回状态码，不触发冷却。
+ * - 隧道超时比直连短：本地代理节点不稳时快速降级优先于等结果。
+ */
+export type OverseasFetchResult = { status: number; text: string };
+type TranslateTransportDeps = {
+  resolveProxy: () => Promise<ProxyConfig | null>;
+  tunnelFetch: (
+    url: string,
+    proxy: ProxyConfig,
+    timeoutMs: number,
+    opts: { method: "GET" | "POST"; body?: string; headers?: Record<string, string> },
+  ) => Promise<{ text: string }>;
+};
+const realTransportDeps: TranslateTransportDeps = {
+  resolveProxy: resolveProxyConfig,
+  tunnelFetch: (url, proxy, timeoutMs, opts) =>
+    fetchTextViaProxyDetailed(url, proxy, timeoutMs, opts),
+};
+let transportDeps: TranslateTransportDeps = realTransportDeps;
+let tunnelDownUntil = 0;
+/** 火山失败冷却截止时刻（见 translateBatchViaVolc）。 */
+let volcDownUntil = 0;
+const TUNNEL_DOWN_COOLDOWN_MS = 60_000;
+
+/** 测试注入隧道传输与重置提供方冷却状态；传 null 恢复真实传输。 */
+export function setTranslateTransportForTests(
+  deps: TranslateTransportDeps | null,
+): void {
+  transportDeps = deps ?? realTransportDeps;
+  tunnelDownUntil = 0;
+  volcDownUntil = 0;
+}
+
+async function overseasFetch(
+  url: string,
+  opts: {
+    method?: "GET" | "POST";
+    headers?: Record<string, string>;
+    body?: string;
+    /** 直连超时（线上口径，保持改前数值） */
+    timeoutMs: number;
+    /** 隧道超时（本地口径，更短，快速降级） */
+    tunnelTimeoutMs: number;
+  },
+): Promise<OverseasFetchResult | null> {
+  if (Date.now() < tunnelDownUntil) return null; // 隧道冷却中：快速失败
+  const proxy = await transportDeps.resolveProxy().catch(() => null);
+  if (proxy) {
+    try {
+      const { text } = await transportDeps.tunnelFetch(
+        url,
+        proxy,
+        opts.tunnelTimeoutMs,
+        { method: opts.method ?? "GET", body: opts.body, headers: opts.headers },
+      );
+      return { status: 200, text };
+    } catch (err) {
+      if (err instanceof ProxyHttpError) {
+        return { status: err.status, text: err.responsePrefix };
+      }
+      tunnelDownUntil = Date.now() + TUNNEL_DOWN_COOLDOWN_MS;
+      invalidateProxyCache();
+      return null;
+    }
+  }
+  const res = await fetch(url, {
+    method: opts.method ?? "GET",
+    headers: opts.headers,
+    body: opts.body,
+    signal: AbortSignal.timeout(opts.timeoutMs),
+  }).catch(() => null);
+  if (!res) return null;
+  const text = await res.text().catch(() => "");
+  return { status: res.status, text };
+}
+
 async function translateViaMyMemory(
   title: string,
   sourceLang: string,
@@ -541,16 +641,21 @@ async function translateViaMyMemory(
   const email = process.env.TRANSLATION_EMAIL;
   // MyMemory 认的参数名是 de（不是 email）：带邮箱才从匿名 5000 升到约 50000 字符/天
   if (email) params.set("de", email);
-  const res = await fetch(
+  const res = await overseasFetch(
     `https://api.mymemory.translated.net/get?${params}`,
-    { signal: AbortSignal.timeout(15_000) },
+    { timeoutMs: 15_000, tunnelTimeoutMs: 10_000 },
   );
-  if (!res.ok) return null;
-  const json = (await res.json()) as {
+  if (!res || res.status < 200 || res.status >= 300) return null;
+  let json: {
     responseData?: { translatedText?: string };
     quotaFinished?: boolean;
     responseStatus?: number;
   };
+  try {
+    json = JSON.parse(res.text) as typeof json;
+  } catch {
+    return null;
+  }
   const text = json.responseData?.translatedText?.trim();
   if (!text) return null;
   if (json.responseStatus && json.responseStatus !== 200) return null;
@@ -595,16 +700,17 @@ async function translateViaGoogle(
       dt: "t",
       q: title,
     });
-    const res = await fetch(
+    const res = await overseasFetch(
       `https://translate.googleapis.com/translate_a/single?${params}`,
       {
         headers: { "User-Agent": BROWSER_UA, Accept: "*/*" },
-        signal: AbortSignal.timeout(15_000),
+        timeoutMs: 15_000,
+        tunnelTimeoutMs: 12_000,
       },
-    ).catch(() => null);
+    );
     if (!res) { failure?.("网络错误"); return { text: null, status: 0 }; }
-    if (!res.ok) { failure?.("HTTP " + res.status); return { text: null, status: res.status }; }
-    const text = await res.text().catch(() => "");
+    if (res.status < 200 || res.status >= 300) { failure?.("HTTP " + res.status); return { text: null, status: res.status }; }
+    const text = res.text;
     // 被反爬时返回 Sorry HTML 页，不是 JSON：按 blocked 熔断处理
     if (!text.trimStart().startsWith("[")) {
       failure?.("响应格式异常");
@@ -629,7 +735,7 @@ async function translateBatchViaLlm(
   const model = process.env.TRANSLATION_MODEL ?? "gpt-4o-mini";
   if (!apiKey) return null;
   const numbered = titles.map((t, i) => `${i + 1}. ${t}`).join("\n");
-  const res = await fetch(`${base}/chat/completions`, {
+  const res = await overseasFetch(`${base}/chat/completions`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${apiKey}`,
@@ -650,12 +756,16 @@ async function translateBatchViaLlm(
         },
       ],
     }),
-    signal: AbortSignal.timeout(60_000),
+    timeoutMs: 60_000,
+    tunnelTimeoutMs: 25_000,
   });
-  if (!res.ok) return null;
-  const json = (await res.json()) as {
-    choices?: { message?: { content?: string } }[];
-  };
+  if (!res || res.status < 200 || res.status >= 300) return null;
+  let json: { choices?: { message?: { content?: string } }[] };
+  try {
+    json = JSON.parse(res.text) as typeof json;
+  } catch {
+    return null;
+  }
   const content = json.choices?.[0]?.message?.content?.trim();
   if (!content) return null;
   try {
@@ -700,7 +810,7 @@ async function translateBatchViaAzure(
     from: azureLang(sourceLang),
     to: azureLang(targetLang),
   });
-  const res = await fetch(`${endpoint}/translate?${params}`, {
+  const res = await overseasFetch(`${endpoint}/translate?${params}`, {
     method: "POST",
     headers: {
       "Ocp-Apim-Subscription-Key": key,
@@ -708,12 +818,16 @@ async function translateBatchViaAzure(
       "Content-Type": "application/json",
     },
     body: JSON.stringify(titles.map((t) => ({ Text: t }))),
-    signal: AbortSignal.timeout(30_000),
-  }).catch(() => null);
-  if (!res || !res.ok) return null;
-  const json = (await res.json().catch(() => null)) as
-    | { translations?: { text?: string }[] }[]
-    | null;
+    timeoutMs: 30_000,
+    tunnelTimeoutMs: 15_000,
+  });
+  if (!res || res.status < 200 || res.status >= 300) return null;
+  let json: { translations?: { text?: string }[] }[] | null;
+  try {
+    json = JSON.parse(res.text) as typeof json;
+  } catch {
+    return null;
+  }
   if (!Array.isArray(json) || json.length !== titles.length) return null;
   const out: string[] = [];
   for (const item of json) {
@@ -865,9 +979,13 @@ export function signVolcRequest(opts: {
 }
 
 /**
- * 火山机器翻译批量翻译（保底）。官方限制：单批 ≤16 条、总长 ≤5000 字符，
- * 内部按双限分批；任一批失败整批返回 null 留给下一家（已记账字符不退，
- * 见 reserveVolcChars）。错误响应（ResponseMetadata.Error）不当译文。
+ * 火山机器翻译批量翻译（保底，直连不走隧道）。官方限制：单批 ≤16 条、
+ * 总长 ≤5000 字符，内部按双限分批；任一批失败整批返回 null 留给下一家
+ * （已记账字符不退，见 reserveVolcChars）。错误响应
+ * （ResponseMetadata.Error）不当译文。
+ * 2026-12-23：火山至今用量为 0、从未实测通过，超时 30s→8s 且失败后
+ * 冷却 10 分钟直接跳过，不让未验证的保底反复拖慢链路；阿里云已排到
+ * 火山前面先行兜底。月度硬上限 180 万与记账不变。
  */
 async function translateBatchViaVolc(
   texts: string[],
@@ -877,6 +995,11 @@ async function translateBatchViaVolc(
   const accessKeyId = process.env.TRANSLATION_VOLC_ACCESS_KEY_ID?.trim();
   const secretAccessKey = process.env.TRANSLATION_VOLC_SECRET_ACCESS_KEY?.trim();
   if (!accessKeyId || !secretAccessKey) return null;
+  if (Date.now() < volcDownUntil) return null; // 失败冷却中：快速跳过
+  const fail = (): null => {
+    volcDownUntil = Date.now() + 10 * 60_000;
+    return null;
+  };
   const src = volcLang(sourceLang);
   const tgt = volcLang(targetLang);
   if (!src || !tgt) return null;
@@ -921,19 +1044,19 @@ async function translateBatchViaVolc(
         Authorization: authorization,
       },
       body,
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(8_000),
     }).catch(() => null);
-    if (!res || !res.ok) return null;
+    if (!res || !res.ok) return fail();
     const json = (await res.json().catch(() => null)) as {
       TranslationList?: { Translation?: string }[];
       ResponseMetadata?: { Error?: { Code?: string; Message?: string } | null };
     } | null;
-    if (!json || json.ResponseMetadata?.Error) return null;
+    if (!json || json.ResponseMetadata?.Error) return fail();
     const list = json.TranslationList;
-    if (!Array.isArray(list) || list.length !== b.length) return null;
+    if (!Array.isArray(list) || list.length !== b.length) return fail();
     for (const item of list) {
       const text = item?.Translation?.trim();
-      if (!text || isTranslationErrorText(text)) return null;
+      if (!text || isTranslationErrorText(text)) return fail();
       out.push(text);
     }
   }
@@ -1022,17 +1145,48 @@ export function signAliyunRequest(opts: {
 }
 
 /**
- * 阿里云机器翻译通用版批量翻译（保底）。官方 TranslateGeneral 单条文本
- * 一次请求、SourceText ≤5000 字符、QPS 上限 50；内部 10 并发逐条调用
- * （2026-12-22 本地演示提速：4→10）。
- * 部分失败不整批作废（2026-12-22）：单条失败先自动重试一次，仍失败只让
- * 该条返回空字符串，其余成功照常返回；调用方 tryBatch/tryBatchArticle
- * 的质量校验会把空字符串留作失败项（不缓存、不计成功、留给下一家）。
- * 记账：每条只在首次尝试前 reserveAliyunChars 一次，重试不重复记账——
- * 月度硬上限是内部护栏，重试同文本的少量低估有界（每条至多一次），
- * 不会突破数量级；已记账字符不退（见 reserveProviderChars）。
+ * 阿里云机器翻译通用版批量翻译（保底，直连不走隧道）。官方
+ * TranslateGeneral 单条文本一次请求、SourceText ≤5000 字符、QPS 上限 50。
+ *
+ * 2026-12-23 本地提速：
+ * - 合并短块：多个文本以换行拼成一个请求（总长封顶 4000 字符留余量），
+ *   返回后按换行拆回逐条；拆分数量对不上/有空段时回退逐条请求，
+ *   绝不让译文错位。含换行的文本不参与合并（单条请求）。
+ * - 全局并发封顶 10（信号量，跨调用共享）：官方 QPS 50，封顶 10 给
+ *   重试与其它调用留余量，也避免多频道同时翻译叠加冲击。
+ * - 超时 30s→10s；只对网络错误/HTTP 5xx 重试一次，4xx 与业务错误码
+ *   不重试（重试也不会变好，只拖时间）。
+ * - 部分失败不整批作废：单条最终失败只让该条返回空字符串，其余照常
+ *   返回；调用方质量校验把空字符串留作失败项（不缓存、不计成功）。
+ * 记账：每条只在首次尝试前 reserveAliyunChars 一次，合并分隔符与
+ * 回退/重试的重发不重复记账——月度硬上限是内部护栏，少量低估有界；
+ * 已记账字符不退。月度硬上限 90 万不变。
  * 错误响应（Code 非 200）不当译文。未配 key/语种不支持仍整批 null。
  */
+const ALIYUN_MERGE_MAX_CHARS = 4000;
+const ALIYUN_MAX_CONCURRENCY = 10;
+const ALIYUN_TIMEOUT_MS = 10_000;
+let aliyunInflight = 0;
+const aliyunWaiters: Array<() => void> = [];
+async function withAliyunSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (aliyunInflight >= ALIYUN_MAX_CONCURRENCY) {
+    await new Promise<void>((resolve) => aliyunWaiters.push(resolve));
+  } else {
+    aliyunInflight++;
+  }
+  try {
+    return await fn();
+  } finally {
+    const next = aliyunWaiters.shift();
+    if (next) next(); // 名额直接转交等待者，inflight 不变
+    else aliyunInflight--;
+  }
+}
+
+type AliyunAttempt =
+  | { ok: true; text: string }
+  | { ok: false; retryable: boolean; isolate: boolean };
+
 async function translateBatchViaAliyun(
   texts: string[],
   sourceLang: string,
@@ -1046,9 +1200,8 @@ async function translateBatchViaAliyun(
   const tgt = aliyunLang(targetLang);
   if (!src || !tgt) return null;
   const out: string[] = texts.map(() => "");
-  const queue = texts.map((_, i) => i);
 
-  async function attempt(i: number, text: string): Promise<string | null> {
+  async function attemptOnce(text: string): Promise<AliyunAttempt> {
     const { body } = signAliyunRequest({
       accessKeyId: accessKeyId!,
       accessKeySecret: accessKeySecret!,
@@ -1062,18 +1215,26 @@ async function translateBatchViaAliyun(
       },
       date: new Date(),
       nonce: createHash("sha256")
-        .update(`${Date.now()}-${i}-${Math.random()}`)
+        .update(`${Date.now()}-${Math.random()}`)
         .digest("hex"),
     });
-    const res = await fetch("https://mt.cn-hangzhou.aliyuncs.com/", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body,
-      signal: AbortSignal.timeout(30_000),
-    }).catch(() => null);
-    if (!res || !res.ok) return null;
+    const res = await withAliyunSlot(() =>
+      fetch("https://mt.cn-hangzhou.aliyuncs.com/", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body,
+        signal: AbortSignal.timeout(ALIYUN_TIMEOUT_MS),
+      }).catch(() => null),
+    );
+    // 网络错误/超时：可重试；合并请求时不回退逐条（逐条大概率同样失败）
+    if (!res) return { ok: false, retryable: true, isolate: false };
+    if (!res.ok) {
+      return {
+        ok: false,
+        retryable: res.status >= 500,
+        isolate: res.status < 500,
+      };
+    }
     const json = (await res.json().catch(() => null)) as {
       Code?: number | string;
       Data?: { Translated?: string };
@@ -1085,22 +1246,80 @@ async function translateBatchViaAliyun(
       !translated ||
       isTranslationErrorText(translated)
     ) {
-      return null;
+      // 业务错误码/无效响应：不重试；合并时回退逐条隔离问题文本
+      return { ok: false, retryable: false, isolate: true };
     }
-    return translated;
+    return { ok: true, text: translated };
   }
 
+  async function attemptWithRetry(text: string): Promise<AliyunAttempt> {
+    const first = await attemptOnce(text);
+    if (first.ok || !first.retryable) return first;
+    return attemptOnce(text);
+  }
+
+  // 记账与资格筛选：超限/空文本/额度到顶只废该条
+  const eligible: number[] = [];
+  for (let i = 0; i < texts.length; i++) {
+    const text = texts[i];
+    if (!text.trim() || text.length > 5000) continue;
+    if (!reserveAliyunChars(text.length)) continue;
+    eligible.push(i);
+  }
+
+  // 分组：连续文本拼到封顶为止；含换行或本身超封顶的单条成组
+  const groups: number[][] = [];
+  let cur: number[] = [];
+  let curChars = 0;
+  const flush = () => {
+    if (cur.length > 0) groups.push(cur);
+    cur = [];
+    curChars = 0;
+  };
+  for (const i of eligible) {
+    const len = texts[i].length;
+    if (texts[i].includes("\n") || len > ALIYUN_MERGE_MAX_CHARS) {
+      flush();
+      groups.push([i]);
+      continue;
+    }
+    const added = cur.length === 0 ? len : len + 1; // +1 换行分隔符
+    if (curChars + added > ALIYUN_MERGE_MAX_CHARS) flush();
+    cur.push(i);
+    curChars += cur.length === 1 ? len : len + 1;
+  }
+  flush();
+
+  async function translateOne(i: number): Promise<void> {
+    const r = await attemptWithRetry(texts[i]);
+    if (r.ok) out[i] = r.text;
+  }
+
+  async function translateGroup(group: number[]): Promise<void> {
+    if (group.length === 1) return translateOne(group[0]);
+    const joined = group.map((i) => texts[i]).join("\n");
+    const r = await attemptWithRetry(joined);
+    if (r.ok) {
+      const parts = r.text.split(/\r?\n/).map((p) => p.trim());
+      if (parts.length === group.length && parts.every((p) => p.length > 0)) {
+        group.forEach((idx, n) => {
+          out[idx] = parts[n];
+        });
+        return;
+      }
+      // 拆分对不上：回退逐条，绝不让译文错位
+    } else if (!r.isolate) {
+      return; // 网络/5xx 已重试仍失败：整组失败，不逐条放大请求
+    }
+    await Promise.all(group.map(translateOne));
+  }
+
+  const queue = [...groups];
   const workers = Array.from(
-    { length: Math.min(10, queue.length) },
+    { length: Math.min(ALIYUN_MAX_CONCURRENCY, queue.length) },
     async () => {
       while (queue.length > 0) {
-        const i = queue.shift()!;
-        const text = texts[i];
-        if (text.length > 5000) continue; // 单条超限只废该条
-        if (!reserveAliyunChars(text.length)) continue; // 额度到顶只废该条
-        const translated =
-          (await attempt(i, text)) ?? (await attempt(i, text));
-        if (translated) out[i] = translated;
+        await translateGroup(queue.shift()!);
       }
     },
   );
@@ -1141,13 +1360,14 @@ export function resolveChain(): Provider[] {
   if (p === "volcengine") return isVolcConfigured() ? ["volcengine"] : ["none"];
   if (p === "aliyun") return isAliyunConfigured() ? ["aliyun"] : ["none"];
   if (p === "azure") return isAzureConfigured() ? ["azure"] : ["none"];
-  // auto：LLM（有 key）> Google 免费 > MyMemory 免费 > 火山保底 > 阿里云保底 > Azure 保底
-  // （官方保底配了 key 才进链；火山免费额最大排最前，阿里云次之，Azure 最后）
+  // auto：LLM（有 key）> Google 免费 > MyMemory 免费 > 阿里云保底 > 火山保底 > Azure 保底
+  // （官方保底配了 key 才进链；2026-12-23 阿里云实测通过排火山前，
+  // 火山未实测通过排后短超时+冷却，Azure 最后）
   const chain: Provider[] = [];
   if (process.env.TRANSLATION_API_KEY) chain.push("llm");
   chain.push("google", "mymemory");
-  if (isVolcConfigured()) chain.push("volcengine");
   if (isAliyunConfigured()) chain.push("aliyun");
+  if (isVolcConfigured()) chain.push("volcengine");
   if (isAzureConfigured()) chain.push("azure");
   return chain;
 }
@@ -1329,6 +1549,7 @@ export async function translateTitles(
   async function tryBatch(
     fn: (titles: string[], sourceLang: string, targetLang: string) => Promise<string[] | null>,
     chunkSize = 50,
+    parallelChunks = false,
   ) {
     const succeeded = new Set<string>();
     const groups = new Map<string, typeof remaining>();
@@ -1337,8 +1558,13 @@ export async function translateTitles(
       if (!groups.has(lang)) groups.set(lang, []);
       groups.get(lang)!.push(item);
     }
-    for (const group of groups.values()) for (let i = 0; i < group.length; i += chunkSize) {
-      const chunk = group.slice(i, i + chunkSize);
+    const chunks: (typeof remaining)[] = [];
+    for (const group of groups.values()) {
+      for (let i = 0; i < group.length; i += chunkSize) {
+        chunks.push(group.slice(i, i + chunkSize));
+      }
+    }
+    async function runChunk(chunk: typeof remaining) {
       const batch = await fn(
         chunk.map((m) => m.title),
         chunk[0].sourceLang ?? "en",
@@ -1355,6 +1581,10 @@ export async function translateTitles(
         }
       }
     }
+    // 阿里云批次并行：内部合并请求 + 全局并发封顶 10，不会叠加冲击；
+    // 其余提供方保持串行批次语义不变。
+    if (parallelChunks) await Promise.all(chunks.map(runChunk));
+    else for (const chunk of chunks) await runChunk(chunk);
     remaining = remaining.filter((it) => !succeeded.has(it.key));
   }
 
@@ -1370,7 +1600,7 @@ export async function translateTitles(
     } else if (prov === "volcengine") {
       await tryBatch(translateBatchViaVolc, 16);
     } else if (prov === "aliyun") {
-      await tryBatch(translateBatchViaAliyun, 16);
+      await tryBatch(translateBatchViaAliyun, 50, true);
     } else if (prov === "azure") {
       await tryBatch(translateBatchViaAzure, 20);
     }
@@ -1716,20 +1946,26 @@ export async function translateArticle(
   async function tryBatchArticle(
     fn: (texts: string[], sourceLang: string, targetLang: string) => Promise<string[] | null>,
     chunkSize: number,
+    parallelChunks = false,
   ) {
     const idx = remainingIdx();
+    const groups: number[][] = [];
     for (let s = 0; s < idx.length; s += chunkSize) {
-      const group = idx.slice(s, s + chunkSize);
+      groups.push(idx.slice(s, s + chunkSize));
+    }
+    async function runGroup(group: number[]) {
       const batch = await fn(
         group.map((i) => chunks[i]),
         sourceLang,
         targetLang,
       ).catch(() => null);
-      if (!batch || batch.length !== group.length) continue;
+      if (!batch || batch.length !== group.length) return;
       group.forEach((ci, j) => {
         if (validChunk(batch[j], chunks[ci])) out[ci] = batch[j];
       });
     }
+    if (parallelChunks) await Promise.all(groups.map(runGroup));
+    else for (const group of groups) await runGroup(group);
   }
 
   for (const prov of chain) {
@@ -1739,7 +1975,7 @@ export async function translateArticle(
     else if (prov === "google") await tryGoogleArticle();
     else if (prov === "mymemory") await tryPerItemArticle(translateViaMyMemory);
     else if (prov === "volcengine") await tryBatchArticle(translateBatchViaVolc, 16);
-    else if (prov === "aliyun") await tryBatchArticle(translateBatchViaAliyun, 16);
+    else if (prov === "aliyun") await tryBatchArticle(translateBatchViaAliyun, 50, true);
     else if (prov === "azure") await tryBatchArticle(translateBatchViaAzure, 20);
   }
   const chainLabel = attempted.join(" > ") || "none";

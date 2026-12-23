@@ -44,6 +44,7 @@ import {
   reserveAliyunChars,
   signAliyunRequest,
   ALIYUN_MONTHLY_CHAR_CAP,
+  setTranslateTransportForTests,
 } from "./translate";
 import { sqliteDb } from "./db";
 
@@ -1363,19 +1364,24 @@ describe("火山机器翻译保底（2026-12-19 接入）", () => {
     expect(r.results[0].translated).toBe("Some headline here");
   });
 
-  test("部分失败不整批作废：失败条重试一次，仍失败只废该条、记账不重复", async () => {
+  test("部分失败不整批作废：合并失败回退逐条、网络错误重试、业务错误不重试、记账不重复", async () => {
     process.env.TRANSLATION_ALIYUN_ACCESS_KEY_ID = "test-ak";
     process.env.TRANSLATION_ALIYUN_ACCESS_KEY_SECRET = "test-secret";
     process.env.TRANSLATION_PROVIDER = "aliyun";
     const calls = new Map<string, number>();
+    let mergedCalls = 0;
     globalThis.fetch = (async (_url: string, init?: RequestInit) => {
       const text = new URLSearchParams(String(init?.body ?? "")).get("SourceText") ?? "";
+      if (text.includes("\n")) {
+        mergedCalls++;
+        return Response.json({ Code: 10010, Message: "merged rejected" });
+      }
       calls.set(text, (calls.get(text) ?? 0) + 1);
       if (text.includes("Flaky") && calls.get(text) === 1) {
-        return Response.json({ Code: 10010, Message: "transient" });
+        throw new Error("network down"); // 网络错误：重试一次
       }
       if (text.includes("Broken")) {
-        return Response.json({ Code: 10010, Message: "always fails" });
+        return Response.json({ Code: 10010, Message: "always fails" }); // 业务错误：不重试
       }
       return Response.json({
         Code: 200,
@@ -1383,7 +1389,7 @@ describe("火山机器翻译保底（2026-12-19 接入）", () => {
         Data: { Translated: "译文：" + text },
       });
     }) as typeof fetch;
-    const uniq = Date.now().toString(36);
+    const uniq = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const titles = [
       `Good headline alpha ${uniq}`,
       `Flaky headline beta ${uniq}`,
@@ -1399,17 +1405,18 @@ describe("火山机器翻译保底（2026-12-19 接入）", () => {
       "zh-Hans",
     );
     const byTitle = new Map(r.results.map((x) => [x.title, x]));
+    expect(mergedCalls).toBe(1); // 先合并请求，业务失败后回退逐条隔离
     expect(byTitle.get(titles[0])?.ok).toBe(true);
-    expect(byTitle.get(titles[1])?.ok).toBe(true); // 重试后成功
+    expect(byTitle.get(titles[1])?.ok).toBe(true); // 网络错误重试后成功
     expect(byTitle.get(titles[2])?.ok).toBe(false); // 只废该条
     expect(byTitle.get(titles[2])?.translated).toBe(titles[2]);
     expect(calls.get(titles[0])).toBe(1);
     expect(calls.get(titles[1])).toBe(2);
-    expect(calls.get(titles[2])).toBe(2);
+    expect(calls.get(titles[2])).toBe(1); // 业务错误不重试
     const row = sqliteDb
       .query("SELECT chars FROM translation_usage WHERE provider = 'aliyun' AND month = ?")
       .get(volcMonthKey()) as { chars: number };
-    // 每条只记账一次，重试不重复记账
+    // 每条只记账一次，合并/回退/重试不重复记账
     expect(row.chars).toBe(titles.reduce((n, t) => n + t.length, 0));
   });
 });
@@ -1531,19 +1538,24 @@ describe("阿里云机器翻译保底（2026-12-19 接入）", () => {
     expect(r.results[0].translated).toBe("Some headline here");
   });
 
-  test("部分失败不整批作废：失败条重试一次，仍失败只废该条、记账不重复", async () => {
+  test("部分失败不整批作废：合并失败回退逐条、网络错误重试、业务错误不重试、记账不重复", async () => {
     process.env.TRANSLATION_ALIYUN_ACCESS_KEY_ID = "test-ak";
     process.env.TRANSLATION_ALIYUN_ACCESS_KEY_SECRET = "test-secret";
     process.env.TRANSLATION_PROVIDER = "aliyun";
     const calls = new Map<string, number>();
+    let mergedCalls = 0;
     globalThis.fetch = (async (_url: string, init?: RequestInit) => {
       const text = new URLSearchParams(String(init?.body ?? "")).get("SourceText") ?? "";
+      if (text.includes("\n")) {
+        mergedCalls++;
+        return Response.json({ Code: 10010, Message: "merged rejected" });
+      }
       calls.set(text, (calls.get(text) ?? 0) + 1);
       if (text.includes("Flaky") && calls.get(text) === 1) {
-        return Response.json({ Code: 10010, Message: "transient" });
+        throw new Error("network down"); // 网络错误：重试一次
       }
       if (text.includes("Broken")) {
-        return Response.json({ Code: 10010, Message: "always fails" });
+        return Response.json({ Code: 10010, Message: "always fails" }); // 业务错误：不重试
       }
       return Response.json({
         Code: 200,
@@ -1551,7 +1563,7 @@ describe("阿里云机器翻译保底（2026-12-19 接入）", () => {
         Data: { Translated: "译文：" + text },
       });
     }) as typeof fetch;
-    const uniq = Date.now().toString(36);
+    const uniq = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const titles = [
       `Good headline alpha ${uniq}`,
       `Flaky headline beta ${uniq}`,
@@ -1567,17 +1579,18 @@ describe("阿里云机器翻译保底（2026-12-19 接入）", () => {
       "zh-Hans",
     );
     const byTitle = new Map(r.results.map((x) => [x.title, x]));
+    expect(mergedCalls).toBe(1); // 先合并请求，业务失败后回退逐条隔离
     expect(byTitle.get(titles[0])?.ok).toBe(true);
-    expect(byTitle.get(titles[1])?.ok).toBe(true); // 重试后成功
+    expect(byTitle.get(titles[1])?.ok).toBe(true); // 网络错误重试后成功
     expect(byTitle.get(titles[2])?.ok).toBe(false); // 只废该条
     expect(byTitle.get(titles[2])?.translated).toBe(titles[2]);
     expect(calls.get(titles[0])).toBe(1);
     expect(calls.get(titles[1])).toBe(2);
-    expect(calls.get(titles[2])).toBe(2);
+    expect(calls.get(titles[2])).toBe(1); // 业务错误不重试
     const row = sqliteDb
       .query("SELECT chars FROM translation_usage WHERE provider = 'aliyun' AND month = ?")
       .get(volcMonthKey()) as { chars: number };
-    // 每条只记账一次，重试不重复记账
+    // 每条只记账一次，合并/回退/重试不重复记账
     expect(row.chars).toBe(titles.reduce((n, t) => n + t.length, 0));
   });
 });
@@ -1594,4 +1607,304 @@ test("near-limit named-entity list retains sentence context without relaxing val
   const enormous=paragraph.repeat(3);
   expect(splitArticleTranslationChunks([enormous]).chunks).toEqual(splitIntoChunks([enormous]).chunks);
   expect(isPlausibleTranslation(paragraph,paragraph,"zh-Hans")).toBe(false);
+});
+
+describe("本地翻译提速与隧道（2026-12-23）", () => {
+  const realFetch = globalThis.fetch;
+  const saved: Record<string, string | undefined> = {};
+  const keys = [
+    "TRANSLATION_PROVIDER",
+    "TRANSLATION_API_KEY",
+    "TRANSLATION_API_BASE",
+    "TRANSLATION_MODEL",
+    "TRANSLATION_ALIYUN_ACCESS_KEY_ID",
+    "TRANSLATION_ALIYUN_ACCESS_KEY_SECRET",
+    "TRANSLATION_VOLC_ACCESS_KEY_ID",
+    "TRANSLATION_VOLC_SECRET_ACCESS_KEY",
+  ];
+  beforeEach(() => {
+    for (const k of keys) saved[k] = process.env[k];
+    sqliteDb.exec("DELETE FROM translation_usage WHERE provider IN ('aliyun','volcengine')");
+    resetGoogleGatewayForTests();
+    setTranslateTransportForTests(null);
+  });
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    setTranslateTransportForTests(null);
+    resetGoogleGatewayForTests();
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+    sqliteDb.exec("DELETE FROM translation_usage WHERE provider IN ('aliyun','volcengine')");
+  });
+
+  // 确定性伪译文：长度约为原文一半的汉字串，逐行可复算以核对映射不错位
+  function fakeLine(line: string): string {
+    const target = Math.max(12, Math.floor(line.length / 2));
+    let seed = 0;
+    for (const c of line) seed = (seed * 31 + c.charCodeAt(0)) >>> 0;
+    let out = "";
+    for (let i = 0; i < target; i++) {
+      seed = (seed * 1103515245 + 12345) >>> 0;
+      out += String.fromCharCode(0x4e00 + (seed % 0x5200));
+    }
+    return out;
+  }
+  function aliyunMock(onText: (text: string) => Response | Promise<Response>) {
+    let requests = 0;
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      requests++;
+      const text = new URLSearchParams(String(init?.body ?? "")).get("SourceText") ?? "";
+      return onText(text);
+    }) as typeof fetch;
+    return () => requests;
+  }
+  function okAliyun(text: string): Response {
+    return Response.json({
+      Code: 200,
+      Message: "success",
+      Data: { Translated: text.split("\n").map(fakeLine).join("\n") },
+    });
+  }
+  function setAliyunOnly() {
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_ID = "test-ak";
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_SECRET = "test-secret";
+    delete process.env.TRANSLATION_VOLC_ACCESS_KEY_ID;
+    delete process.env.TRANSLATION_VOLC_SECRET_ACCESS_KEY;
+    process.env.TRANSLATION_PROVIDER = "aliyun";
+  }
+
+  test("阿里云合并短块：20 条标题一个请求，拆回映射不错位", async () => {
+    setAliyunOnly();
+    const count = aliyunMock(okAliyun);
+    const uniq = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const titles = Array.from({ length: 20 }, (_, i) =>
+      `Technology headline number ${i} about global markets and policy ${uniq}`);
+    const r = await translateTitles(
+      titles.map((title, i) => ({
+        channelId: "us",
+        url: `https://example.com/merge-${uniq}-${i}`,
+        title,
+        sourceLang: "en",
+      })),
+      "zh-Hans",
+    );
+    expect(count()).toBe(1);
+    expect(r.results.every((x) => x.ok)).toBe(true);
+    for (const x of r.results) expect(x.translated).toBe(fakeLine(x.title));
+  });
+
+  test("合并拆分对不上回退逐条，不错位", async () => {
+    setAliyunOnly();
+    const count = aliyunMock((text) => {
+      if (text.includes("\n")) {
+        // 只回一行：拆分数量对不上
+        return Response.json({ Code: 200, Data: { Translated: fakeLine(text) } });
+      }
+      return okAliyun(text);
+    });
+    const uniq = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const titles = [0, 1, 2].map((i) => `Split fallback headline ${i} for testing ${uniq}`);
+    const r = await translateTitles(
+      titles.map((title, i) => ({
+        channelId: "us",
+        url: `https://example.com/split-${uniq}-${i}`,
+        title,
+        sourceLang: "en",
+      })),
+      "zh-Hans",
+    );
+    expect(count()).toBe(1 + 3);
+    expect(r.results.every((x) => x.ok)).toBe(true);
+    for (const x of r.results) expect(x.translated).toBe(fakeLine(x.title));
+  });
+
+  test("重试分类：HTTP 5xx 重试、4xx 不重试", async () => {
+    setAliyunOnly();
+    const uniq = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    let calls500 = 0;
+    aliyunMock(() => {
+      calls500++;
+      return calls500 === 1
+        ? new Response("err", { status: 503 })
+        : okAliyun(`Retry five hundred headline ${uniq}`);
+    });
+    const r1 = await translateTitles(
+      [{ channelId: "us", url: `https://example.com/retry500-${uniq}`, title: `Retry five hundred headline ${uniq}`, sourceLang: "en" }],
+      "zh-Hans",
+    );
+    expect(r1.results[0].ok).toBe(true);
+    expect(calls500).toBe(2);
+
+    let calls400 = 0;
+    aliyunMock(() => {
+      calls400++;
+      return new Response("bad", { status: 400 });
+    });
+    const r2 = await translateTitles(
+      [{ channelId: "us", url: `https://example.com/retry400-${uniq}`, title: `Retry four hundred headline ${uniq}`, sourceLang: "en" }],
+      "zh-Hans",
+    );
+    expect(r2.results[0].ok).toBe(false);
+    expect(calls400).toBe(1);
+  });
+
+  test("合并译文仍过质量校验：回原文英文被拦截不缓存", async () => {
+    setAliyunOnly();
+    aliyunMock((text) =>
+      Response.json({ Code: 200, Data: { Translated: text } }));
+    const uniq = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const title = `Quality guard headline that must not pass untranslated ${uniq}`;
+    const r = await translateTitles(
+      [{ channelId: "us", url: `https://example.com/quality-${uniq}`, title, sourceLang: "en" }],
+      "zh-Hans",
+    );
+    expect(r.results[0].ok).toBe(false);
+    expect(r.results[0].translated).toBe(title);
+  });
+
+  test("隧道成功：LLM 请求经隧道，POST body/header/超时透传", async () => {
+    process.env.TRANSLATION_PROVIDER = "auto";
+    process.env.TRANSLATION_API_KEY = "test-llm-key";
+    process.env.TRANSLATION_API_BASE = "https://api.groq.com/openai/v1";
+    process.env.TRANSLATION_MODEL = "test-model";
+    delete process.env.TRANSLATION_ALIYUN_ACCESS_KEY_ID;
+    delete process.env.TRANSLATION_ALIYUN_ACCESS_KEY_SECRET;
+    delete process.env.TRANSLATION_VOLC_ACCESS_KEY_ID;
+    delete process.env.TRANSLATION_VOLC_SECRET_ACCESS_KEY;
+    const uniq = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const title = `Tunnel headline about artificial intelligence ${uniq}`;
+    let seen: { url: string; timeoutMs: number; method: string; body?: string; headers?: Record<string, string> } | null = null;
+    let directCalls = 0;
+    globalThis.fetch = (async () => {
+      directCalls++;
+      throw new Error("direct fetch must not be used when proxy present");
+    }) as typeof fetch;
+    setTranslateTransportForTests({
+      resolveProxy: async () => ({ host: "127.0.0.1", port: 65533 }),
+      tunnelFetch: async (url, _proxy, timeoutMs, opts) => {
+        seen = { url, timeoutMs, method: opts.method, body: opts.body, headers: opts.headers };
+        return {
+          text: JSON.stringify({
+            choices: [{ message: { content: JSON.stringify([fakeLine(title)]) } }],
+          }),
+        };
+      },
+    });
+    const r = await translateTitles(
+      [{ channelId: "us", url: `https://example.com/tunnel-${uniq}`, title, sourceLang: "en" }],
+      "zh-Hans",
+    );
+    expect(r.results[0].ok).toBe(true);
+    expect(r.results[0].translated).toBe(fakeLine(title));
+    expect(directCalls).toBe(0);
+    expect(seen!.url).toBe("https://api.groq.com/openai/v1/chat/completions");
+    expect(seen!.method).toBe("POST");
+    expect(seen!.timeoutMs).toBe(25_000);
+    expect(seen!.headers?.Authorization).toBe("Bearer test-llm-key");
+    expect(seen!.headers?.["Content-Type"]).toBe("application/json");
+    expect(seen!.body).toContain("test-model");
+  });
+
+  test("隧道失败快速落阿里云，冷却期内境外不再逐家等超时", async () => {
+    process.env.TRANSLATION_PROVIDER = "auto";
+    process.env.TRANSLATION_API_KEY = "test-llm-key";
+    process.env.TRANSLATION_API_BASE = "https://api.groq.com/openai/v1";
+    process.env.TRANSLATION_MODEL = "test-model";
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_ID = "test-ak";
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_SECRET = "test-secret";
+    delete process.env.TRANSLATION_VOLC_ACCESS_KEY_ID;
+    delete process.env.TRANSLATION_VOLC_SECRET_ACCESS_KEY;
+    let tunnelCalls = 0;
+    setTranslateTransportForTests({
+      resolveProxy: async () => ({ host: "127.0.0.1", port: 65533 }),
+      tunnelFetch: async () => {
+        tunnelCalls++;
+        throw new Error("connect proxy failed");
+      },
+    });
+    aliyunMock(okAliyun);
+    const uniq = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const t0 = Date.now();
+    const r1 = await translateTitles(
+      [{ channelId: "us", url: `https://example.com/tunnelfail-${uniq}-1`, title: `Tunnel failure fallback headline one ${uniq}`, sourceLang: "en" }],
+      "zh-Hans",
+    );
+    const r2 = await translateTitles(
+      [{ channelId: "us", url: `https://example.com/tunnelfail-${uniq}-2`, title: `Tunnel failure fallback headline two ${uniq}`, sourceLang: "en" }],
+      "zh-Hans",
+    );
+    const elapsed = Date.now() - t0;
+    expect(r1.results[0].ok).toBe(true);
+    expect(r2.results[0].ok).toBe(true);
+    expect(r1.provider).toContain("aliyun");
+    // 第一次隧道失败后进入冷却：LLM/Google/MyMemory 与第二次调用都不再试隧道
+    expect(tunnelCalls).toBe(1);
+    expect(elapsed).toBeLessThan(2_000);
+  });
+
+  test("无代理直连不变：不走隧道、直连 fetch 照常", async () => {
+    process.env.TRANSLATION_PROVIDER = "auto";
+    process.env.TRANSLATION_API_KEY = "test-llm-key";
+    process.env.TRANSLATION_API_BASE = "https://api.groq.com/openai/v1";
+    process.env.TRANSLATION_MODEL = "test-model";
+    delete process.env.TRANSLATION_ALIYUN_ACCESS_KEY_ID;
+    delete process.env.TRANSLATION_ALIYUN_ACCESS_KEY_SECRET;
+    delete process.env.TRANSLATION_VOLC_ACCESS_KEY_ID;
+    delete process.env.TRANSLATION_VOLC_SECRET_ACCESS_KEY;
+    const uniq = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const title = `Direct connection headline without proxy ${uniq}`;
+    let tunnelCalls = 0;
+    setTranslateTransportForTests({
+      resolveProxy: async () => null,
+      tunnelFetch: async () => {
+        tunnelCalls++;
+        throw new Error("tunnel must not be used without proxy");
+      },
+    });
+    globalThis.fetch = (async () =>
+      Response.json({
+        choices: [{ message: { content: JSON.stringify([fakeLine(title)]) } }],
+      })) as unknown as typeof fetch;
+    const r = await translateTitles(
+      [{ channelId: "us", url: `https://example.com/direct-${uniq}`, title, sourceLang: "en" }],
+      "zh-Hans",
+    );
+    expect(r.results[0].ok).toBe(true);
+    expect(tunnelCalls).toBe(0);
+  });
+
+  test("国内保底顺序阿里云在火山前；火山失败冷却跳过", async () => {
+    process.env.TRANSLATION_PROVIDER = "auto";
+    delete process.env.TRANSLATION_API_KEY;
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_ID = "test-ak";
+    process.env.TRANSLATION_ALIYUN_ACCESS_KEY_SECRET = "test-secret";
+    process.env.TRANSLATION_VOLC_ACCESS_KEY_ID = "test-ak";
+    process.env.TRANSLATION_VOLC_SECRET_ACCESS_KEY = "test-secret";
+    const chain = resolveChain();
+    expect(chain.indexOf("aliyun")).toBeGreaterThan(-1);
+    expect(chain.indexOf("aliyun")).toBeLessThan(chain.indexOf("volcengine"));
+
+    process.env.TRANSLATION_PROVIDER = "volcengine";
+    let volcCalls = 0;
+    globalThis.fetch = (async () => {
+      volcCalls++;
+      return Response.json({
+        ResponseMetadata: { Error: { Code: "-415", Message: "unsupported" } },
+      });
+    }) as unknown as typeof fetch;
+    const uniq = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const r1 = await translateTitles(
+      [{ channelId: "us", url: `https://example.com/volcdown-${uniq}-1`, title: `Volcengine cooldown headline one ${uniq}`, sourceLang: "en" }],
+      "zh-Hans",
+    );
+    const r2 = await translateTitles(
+      [{ channelId: "us", url: `https://example.com/volcdown-${uniq}-2`, title: `Volcengine cooldown headline two ${uniq}`, sourceLang: "en" }],
+      "zh-Hans",
+    );
+    expect(r1.results[0].ok).toBe(false);
+    expect(r2.results[0].ok).toBe(false);
+    expect(volcCalls).toBe(1); // 第二次冷却跳过，不再发请求
+  });
 });
