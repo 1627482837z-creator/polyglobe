@@ -1,0 +1,354 @@
+B0 read-only snapshot generated at 2026-12-23T23:54:21.4951568+08:00
+=== tracked modified (numstat) ===
+54	0	bun.lock
+357	37	client/src/App.tsx
+258	30	client/src/Globe.tsx
+120	0	client/src/ai/ai.css
+100	0	client/src/api.ts
+1	1	client/src/arrival.css
+15	6	client/src/components/FeedTabs.tsx
+40	0	client/src/theme.css
+2	0	package.json
+51	1	server/src/index.ts
+
+=== untracked category counts/sizes ===
+server/geo/admin1 | files=251 | bytes=5086724
+docs/qa/production-audit | files=59 | bytes=22330581
+docs/qa/map-engine | files=27 | bytes=62163146
+docs/qa/x-intelligence | files=18 | bytes=0
+docs/qa/x-validation | files=16 | bytes=685034
+scripts/qa/x-validation | files=11 | bytes=119634
+client/src/map-engine | files=9 | bytes=160291
+docs/qa/defense | files=5 | bytes=42020
+server/src/ai | files=5 | bytes=67915
+docs/POLYGLOBE-X-/345 | files=4 | bytes=0
+client/src/ai | files=3 | bytes=13453
+docs/qa/x-production | files=3 | bytes=0
+docs/qa/ai-intel | files=2 | bytes=0
+scripts/qa/debug-admin1.mjs | files=1 | bytes=1006
+docs/qa/debug-mosaic.png | files=1 | bytes=74983
+scripts/qa/sample-tones.mjs | files=1 | bytes=2080
+scripts/qa/audit-data-supplement.mjs | files=1 | bytes=4412
+docs/qa/p1-click-singapore.png | files=1 | bytes=412647
+docs/qa/dbg-H-hideSel.png | files=1 | bytes=168506
+docs/POLYGLOBE-X-Intelligence-/345 | files=1 | bytes=0
+scripts/qa/e2e-p1.mjs | files=1 | bytes=5898
+docs/qa/p1-egypt-day.png | files=1 | bytes=713760
+docs/qa/map-smoke-egypt.png | files=1 | bytes=1094526
+docs/qa/debug-mosaic.jpg | files=1 | bytes=101632
+docs/POLYGLOBE-X-Intelligence-B2B3/346 | files=1 | bytes=0
+scripts/qa/debug-russia2.mjs | files=1 | bytes=1426
+docs/POLYGLOBE-AI-/347 | files=1 | bytes=0
+docs/qa/b0-release-baseline | files=1 | bytes=4622
+docs/qa/debug-red-headful.png | files=1 | bytes=3440
+scripts/qa/provider-probe.mjs | files=1 | bytes=5125
+scripts/prepare-geo-data.mjs | files=1 | bytes=11414
+server/src/geo.test.ts | files=1 | bytes=4749
+scripts/qa/measure-geo.mjs | files=1 | bytes=2772
+docs/qa/debug-detail-only.png | files=1 | bytes=230215
+docs/qa/debug-after-wait.png | files=1 | bytes=831377
+docs/qa/p1-click-algeria.png | files=1 | bytes=853250
+scripts/qa/record-map-demo.mjs | files=1 | bytes=6535
+docs/qa/debug-screenshot-out.txt | files=1 | bytes=3637
+docs/qa/p1-japan-focus.png | files=1 | bytes=500200
+scripts/qa/debug-russia3.mjs | files=1 | bytes=1687
+server/src/geo.ts | files=1 | bytes=7766
+scripts/qa/audit-recheck.mjs | files=1 | bytes=13889
+scripts/qa/measure-news.mjs | files=1 | bytes=947
+docs/qa/debug-detail-only2.png | files=1 | bytes=212981
+scripts/qa/shot.mjs | files=1 | bytes=937
+client/src/geo | files=1 | bytes=8635
+scripts/qa/render-defense.mjs | files=1 | bytes=1281
+client/src/assets | files=1 | bytes=13287234
+scripts/qa/batch-probe.ts | files=1 | bytes=5298
+scripts/qa/glm-smoke.mjs | files=1 | bytes=1878
+docs/POLYGLOBE-/345 | files=1 | bytes=0
+scripts/qa/debug-russia.mjs | files=1 | bytes=1854
+scripts/qa/debug-detail.mjs | files=1 | bytes=1034
+docs/qa/debug-red-headless.png | files=1 | bytes=3280
+scripts/qa/perf-geo.mjs | files=1 | bytes=2727
+scripts/qa/browser.mjs | files=1 | bytes=1166
+docs/qa/dbg-crop.jpg | files=1 | bytes=28899
+scripts/qa/e2e-map-engine.mjs | files=1 | bytes=31303
+docs/POLYGLOBE-PRODUCTION-AUDIT.md | files=1 | bytes=98449
+docs/qa/map-smoke-entering.png | files=1 | bytes=889252
+client/src/globeGeoLayer.ts | files=1 | bytes=20892
+docs/POLYGLOBE-X-Intelligence-B4/346 | files=1 | bytes=0
+docs/qa/dbg-B-noG7.png | files=1 | bytes=168515
+docs/qa/debug-no-detail.png | files=1 | bytes=245198
+docs/qa/p1-global-before-map.png | files=1 | bytes=896397
+docs/qa/dbg-G-frozen.png | files=1 | bytes=174237
+docs/qa/debug-default.png | files=1 | bytes=5852
+docs/qa/debug-with-detail.png | files=1 | bytes=227009
+docs/qa/debug-app.png | files=1 | bytes=5852
+scripts/qa/debug-screenshot.mjs | files=1 | bytes=2180
+scripts/qa/preview-server.mjs | files=1 | bytes=2165
+scripts/qa/audit-context-loss.mjs | files=1 | bytes=4094
+scripts/qa/audit-production.mjs | files=1 | bytes=34879
+scripts/qa/audit-compat.mjs | files=1 | bytes=8689
+server/geo/countries.json | files=1 | bytes=998073
+docs/qa/p1-click-china.png | files=1 | bytes=333084
+docs/qa/dbg-E-noMarkerSize.png | files=1 | bytes=173974
+scripts/qa/debug-arrival.mjs | files=1 | bytes=1142
+scripts/qa/debug-render.mjs | files=1 | bytes=1203
+scripts/qa/smoke-dist-map.mjs | files=1 | bytes=3819
+scripts/qa/smoke-map.mjs | files=1 | bytes=1422
+docs/qa/dbg-A-noG8.png | files=1 | bytes=172366
+docs/qa/debug-swiftshader.png | files=1 | bytes=5852
+docs/qa/dbg-F-noDetail.png | files=1 | bytes=173974
+scripts/qa/audit-solar.ts | files=1 | bytes=2402
+docs/qa/dbg-C-noCity.png | files=1 | bytes=174787
+docs/qa/dbg-D-noSelMarker.png | files=1 | bytes=173643
+
+=== key untracked paths ===
+client/src/ai/AiBriefing.tsx
+client/src/ai/AiHotBoard.tsx
+client/src/ai/GeoCountryPanel.tsx
+client/src/assets/geo/ne_10m_admin_0_countries.geojson
+client/src/geo/index.ts
+client/src/globeGeoLayer.ts
+client/src/map-engine/MapEngine.tsx
+client/src/map-engine/geo.ts
+client/src/map-engine/geojson.ts
+client/src/map-engine/lighting.ts
+client/src/map-engine/map-engine.css
+client/src/map-engine/map-engine.test.ts
+client/src/map-engine/news.ts
+client/src/map-engine/state.ts
+client/src/map-engine/style.ts
+"docs/POLYGLOBE-AI-\347\262\276\351\200\211\345\261\202\345\256\241\350\256\241.md"
+docs/POLYGLOBE-PRODUCTION-AUDIT.md
+"docs/POLYGLOBE-X-Intelligence-B2B3\346\234\254\345\234\260\351\252\214\346\224\266\346\212\245\345\221\212.md"
+"docs/POLYGLOBE-X-Intelligence-B4\346\234\254\345\234\260\351\252\214\346\224\266\346\212\245\345\221\212.md"
+"docs/POLYGLOBE-X-Intelligence-\345\215\241\347\211\207\351\207\215\346\236\204\351\252\214\346\224\266\346\212\245\345\221\212.md"
+"docs/POLYGLOBE-X-\345\217\214\344\276\233\345\272\224\345\225\206-B1\346\234\254\345\234\260\346\216\245\345\205\245\346\212\245\345\221\212.md"
+"docs/POLYGLOBE-X-\345\256\236\346\227\266\345\212\250\346\200\201-B1\347\254\254\344\272\214\350\275\256\347\234\237\345\256\236\351\252\214\350\257\201\346\212\245\345\221\212.md"
+"docs/POLYGLOBE-X-\345\256\236\346\227\266\345\212\250\346\200\201-\347\224\237\344\272\247\344\270\212\347\272\277\351\252\214\346\224\266\346\212\245\345\221\212.md"
+"docs/POLYGLOBE-X-\345\256\236\346\227\266\345\212\250\346\200\201-\351\233\266\346\210\220\346\234\254\351\252\214\350\257\201\346\212\245\345\221\212.md"
+"docs/POLYGLOBE-\345\217\214\345\274\225\346\223\216\345\234\260\345\233\276\345\215\207\347\272\247\346\212\245\345\221\212.md"
+"docs/qa/ai-intel/B3-01-\346\241\214\351\235\242-AI\347\203\255\347\202\271\346\246\234.png"
+"docs/qa/ai-intel/B3-02-\346\241\214\351\235\242-\345\261\225\345\274\200\346\235\245\346\272\220\345\216\237\346\226\207.png"
+docs/qa/b0-release-baseline/git-topology.txt
+docs/qa/dbg-A-noG8.png
+docs/qa/dbg-B-noG7.png
+docs/qa/dbg-C-noCity.png
+docs/qa/dbg-D-noSelMarker.png
+docs/qa/dbg-E-noMarkerSize.png
+docs/qa/dbg-F-noDetail.png
+docs/qa/dbg-G-frozen.png
+docs/qa/dbg-H-hideSel.png
+docs/qa/dbg-crop.jpg
+docs/qa/debug-after-wait.png
+docs/qa/debug-app.png
+docs/qa/debug-default.png
+docs/qa/debug-detail-only.png
+docs/qa/debug-detail-only2.png
+docs/qa/debug-mosaic.jpg
+docs/qa/debug-mosaic.png
+docs/qa/debug-no-detail.png
+docs/qa/debug-red-headful.png
+docs/qa/debug-red-headless.png
+docs/qa/debug-screenshot-out.txt
+docs/qa/debug-swiftshader.png
+docs/qa/debug-with-detail.png
+"docs/qa/defense/01-\347\234\237\345\256\236\351\207\207\351\233\206\346\210\220\346\236\234.png"
+"docs/qa/defense/02-\346\212\200\346\234\257\346\236\266\346\236\204.png"
+"docs/qa/defense/03-\345\234\260\347\220\203\350\201\224\345\212\250\344\273\267\345\200\274.png"
+"docs/qa/defense/04-\345\256\211\345\205\250\344\270\216\345\217\257\351\235\240\346\200\247.png"
+docs/qa/defense/defense-slides.html
+docs/qa/map-engine/01-global-threejs.png
+docs/qa/map-engine/02-egypt-map-active.png
+docs/qa/map-engine/03-back-to-global.png
+docs/qa/map-engine/04-japan-map-active.png
+docs/qa/map-engine/04b-japan-prefectures.png
+docs/qa/map-engine/05-japan-vector-basemap.png
+docs/qa/map-engine/06-japan-vector-terrain.png
+docs/qa/map-engine/06b-alps-terrain-daylight.png
+docs/qa/map-engine/07-china-province-guangdong.png
+docs/qa/map-engine/08-usa-states.png
+docs/qa/map-engine/08b-usa-california-state.png
+docs/qa/map-engine/09-indonesia-archipelago.png
+docs/qa/map-engine/10-russia-wide.png
+docs/qa/map-engine/11-fiji-antimeridian.png
+docs/qa/map-engine/12-singapore-small-country.png
+docs/qa/map-engine/13-singapore-street-level.png
+docs/qa/map-engine/13b-singapore-3d-buildings.png
+docs/qa/map-engine/14-japan-after-roundtrip.png
+docs/qa/map-engine/15-satellite-failure-fallback.png
+docs/qa/map-engine/16-network-offline-alert.png
+docs/qa/map-engine/17-mobile-japan.png
+docs/qa/map-engine/18-dist-build-map.png
+docs/qa/map-engine/19-maplibre-globe-atmosphere.png
+docs/qa/map-engine/debug-russia-wait.png
+docs/qa/map-engine/debug-russia.png
+docs/qa/map-engine/metrics.json
+docs/qa/map-engine/polyglobe-dual-engine-demo.webm
+docs/qa/map-smoke-egypt.png
+docs/qa/map-smoke-entering.png
+docs/qa/p1-click-algeria.png
+docs/qa/p1-click-china.png
+docs/qa/p1-click-singapore.png
+docs/qa/p1-egypt-day.png
+docs/qa/p1-global-before-map.png
+docs/qa/p1-japan-focus.png
+docs/qa/production-audit/README.md
+docs/qa/production-audit/api/endpoint-probe.json
+docs/qa/production-audit/api/security-headers.json
+docs/qa/production-audit/api/tile-headers.json
+docs/qa/production-audit/compat/building-labels.json
+docs/qa/production-audit/compat/compat-ui.json
+docs/qa/production-audit/compat/context-lost-detail.json
+docs/qa/production-audit/compat/context-lost.json
+docs/qa/production-audit/compat/mobile-emulated.json
+docs/qa/production-audit/git/git-state-refreshed.txt
+docs/qa/production-audit/git/git-state.txt
+docs/qa/production-audit/git/working-tree-porcelain.txt
+docs/qa/production-audit/perf/desktop-real-chrome.json
+docs/qa/production-audit/perf/long-run-recheck.json
+docs/qa/production-audit/perf/long-run.json
+docs/qa/production-audit/perf/recheck.json
+docs/qa/production-audit/prod/health-latest.json
+docs/qa/production-audit/prod/index-latest.html
+docs/qa/production-audit/prod/index-latest.js
+docs/qa/production-audit/prod/index-prod.js
+docs/qa/production-audit/prod/index.html
+docs/qa/production-audit/prod/local-dist-bundle-scan.txt
+docs/qa/production-audit/prod/prod-browser.json
+docs/qa/production-audit/prod/prod-bundle-scan-latest.txt
+docs/qa/production-audit/prod/prod-bundle-scan.txt
+docs/qa/production-audit/prod/prod-mobile.json
+docs/qa/production-audit/prod/x-feed-sample.json
+docs/qa/production-audit/prod/x-status-latest.json
+docs/qa/production-audit/prod/x-status.json
+docs/qa/production-audit/solar/solar-check.err
+docs/qa/production-audit/solar/solar-check.json
+docs/qa/production-audit/visual/context-after.png
+docs/qa/production-audit/visual/context-before.png
+docs/qa/production-audit/visual/context-during.png
+docs/qa/production-audit/visual/context-lost-globe.png
+docs/qa/production-audit/visual/context-map-after.png
+docs/qa/production-audit/visual/context-map-during.png
+docs/qa/production-audit/visual/local-ai-hot-tab.png
+docs/qa/production-audit/visual/local-desktop-after-online.png
+docs/qa/production-audit/visual/local-desktop-after-zoom-pan.png
+docs/qa/production-audit/visual/local-desktop-back-global.png
+docs/qa/production-audit/visual/local-desktop-dem-terrain-live.png
+docs/qa/production-audit/visual/local-desktop-egypt.png
+docs/qa/production-audit/visual/local-desktop-global.png
+docs/qa/production-audit/visual/local-desktop-japan-prefecture.png
+docs/qa/production-audit/visual/local-desktop-japan-vector.png
+docs/qa/production-audit/visual/local-desktop-japan.png
+docs/qa/production-audit/visual/local-desktop-offline.png
+docs/qa/production-audit/visual/local-desktop-singapore-3d.png
+docs/qa/production-audit/visual/local-mobile-channels.png
+docs/qa/production-audit/visual/local-mobile-global.png
+docs/qa/production-audit/visual/local-mobile-japan-panel-collapsed.png
+docs/qa/production-audit/visual/local-mobile-japan.png
+docs/qa/production-audit/visual/local-mobile-news-drawer.png
+docs/qa/production-audit/visual/local-theme-toggled.png
+docs/qa/production-audit/visual/prod-desktop.png
+docs/qa/production-audit/visual/prod-mobile.png
+docs/qa/production-audit/visual/prod-x-panel.png
+docs/qa/production-audit/visual/recheck-terrain.png
+"docs/qa/x-intelligence/01-\346\234\254\345\234\260\346\241\214\351\235\242-X-Intelligence\351\235\242\346\235\277.png"
+"docs/qa/x-intelligence/02-\351\235\242\346\235\277\346\200\273\350\247\210-\346\221\230\350\246\201\344\270\216\351\246\226\345\215\241.png"
+"docs/qa/x-intelligence/03-\344\273\205\346\217\220\345\217\212\344\270\215\345\256\232\344\275\215\345\215\241\347\211\207.png"
+"docs/qa/x-intelligence/04-\347\277\273\350\257\221-\345\234\260\347\220\206-\350\257\201\346\215\256-\346\227\266\351\227\264.png"
+"docs/qa/x-intelligence/05-\345\276\205\345\210\206\346\236\220\344\270\216\345\244\261\350\264\245\351\231\215\347\272\247.png"
+"docs/qa/x-intelligence/06-\346\267\261\350\211\262\344\270\273\351\242\230\351\200\202\351\205\215.png"
+"docs/qa/x-intelligence/B4-01-\346\241\214\351\235\242-\347\202\271\345\207\273\346\227\245\346\234\254\344\272\213\344\273\266\345\234\260\347\202\271\350\201\232\347\204\246\345\234\260\347\220\203.png"
+"docs/qa/x-intelligence/B4-02-\344\272\213\344\273\266\345\234\260\347\202\271\345\256\232\344\275\215\346\240\207\347\255\276\345\261\200\351\203\250.png"
+"docs/qa/x-intelligence/B4-03-\345\256\232\344\275\215\346\217\220\347\244\272HUD\345\261\200\351\203\250.png"
+"docs/qa/x-intelligence/B4-04-\346\267\261\350\211\262\344\270\273\351\242\230-\346\227\245\346\234\254\345\256\232\344\275\215.png"
+"docs/qa/x-intelligence/B4-05-\347\247\273\345\212\250\347\253\257-\347\202\271\345\207\273\345\220\216\346\212\275\345\261\211\346\224\266\350\265\267\345\271\266\345\256\232\344\275\215\346\227\245\346\234\254.png"
+"docs/qa/x-intelligence/X\345\215\241\347\211\207\351\207\215\346\236\204-01-\346\241\214\351\235\242\345\256\214\346\225\264\345\215\241\347\211\207.png"
+"docs/qa/x-intelligence/X\345\215\241\347\211\207\351\207\215\346\236\204-02-\346\267\261\350\211\262\344\270\273\351\242\230\345\215\241\347\211\207.png"
+"docs/qa/x-intelligence/X\345\215\241\347\211\207\351\207\215\346\236\204-03-\347\247\273\345\212\250\347\253\257\345\256\214\346\225\264\345\215\241\347\211\207.png"
+"docs/qa/x-intelligence/X\345\215\241\347\211\207\351\207\215\346\236\204-04-\344\273\205\346\217\220\345\217\212\345\233\275\345\256\266\344\270\215\345\256\232\344\275\215.png"
+"docs/qa/x-intelligence/X\345\215\241\347\211\207\351\207\215\346\236\204-05-\347\255\211\345\276\205AI\345\210\206\346\236\220.png"
+"docs/qa/x-intelligence/X\345\215\241\347\211\207\351\207\215\346\236\204-06-\345\216\237\346\226\207\350\257\201\346\215\256\345\261\225\345\274\200.png"
+"docs/qa/x-intelligence/X\345\215\241\347\211\207\351\207\215\346\236\204-07-\351\235\242\346\235\277\346\225\264\344\275\223\346\225\210\346\236\234.png"
+"docs/qa/x-production/01-\347\272\277\344\270\212\345\216\237\346\226\260\351\227\273\351\241\265\347\255\276.png"
+"docs/qa/x-production/02-\347\272\277\344\270\212X\345\256\236\346\227\266\345\212\250\346\200\201\351\235\242\346\235\277.png"
+"docs/qa/x-production/03-\347\272\277\344\270\212X\351\235\242\346\235\277\345\261\200\351\203\250.png"
+docs/qa/x-validation/aihot-hot-topics.json
+docs/qa/x-validation/aihot-items-all-24h-p2.json
+docs/qa/x-validation/aihot-items-all-24h.json
+docs/qa/x-validation/aihot-items-all-7d.json
+docs/qa/x-validation/aihot-openapi-v1.json
+docs/qa/x-validation/aihot-validation-result.json
+docs/qa/x-validation/xdataapi-budget-check.json
+docs/qa/x-validation/xdataapi-keyless-401.txt
+docs/qa/x-validation/xdataapi-ledger.json
+docs/qa/x-validation/xdataapi-openapi.yaml
+docs/qa/x-validation/xdataapi-plan.json
+docs/qa/x-validation/xdataapi-poll-last.json
+docs/qa/x-validation/xdataapi-poll-state.json
+docs/qa/x-validation/xdataapi-sinceid-probe.json
+docs/qa/x-validation/xdataapi-status.json
+docs/qa/x-validation/xdataapi-validation-result.json
+scripts/prepare-geo-data.mjs
+scripts/qa/audit-compat.mjs
+scripts/qa/audit-context-loss.mjs
+scripts/qa/audit-data-supplement.mjs
+scripts/qa/audit-production.mjs
+scripts/qa/audit-recheck.mjs
+scripts/qa/audit-solar.ts
+scripts/qa/batch-probe.ts
+scripts/qa/browser.mjs
+scripts/qa/debug-admin1.mjs
+scripts/qa/debug-arrival.mjs
+scripts/qa/debug-detail.mjs
+scripts/qa/debug-render.mjs
+scripts/qa/debug-russia.mjs
+scripts/qa/debug-russia2.mjs
+scripts/qa/debug-russia3.mjs
+scripts/qa/debug-screenshot.mjs
+scripts/qa/e2e-map-engine.mjs
+scripts/qa/e2e-p1.mjs
+scripts/qa/glm-smoke.mjs
+scripts/qa/measure-geo.mjs
+scripts/qa/measure-news.mjs
+scripts/qa/perf-geo.mjs
+scripts/qa/preview-server.mjs
+scripts/qa/provider-probe.mjs
+scripts/qa/record-map-demo.mjs
+scripts/qa/render-defense.mjs
+scripts/qa/sample-tones.mjs
+scripts/qa/shot.mjs
+scripts/qa/smoke-dist-map.mjs
+scripts/qa/smoke-map.mjs
+scripts/qa/x-validation/README.md
+scripts/qa/x-validation/accounts.ts
+scripts/qa/x-validation/adapters.ts
+scripts/qa/x-validation/ledger.ts
+scripts/qa/x-validation/pipeline.test.ts
+scripts/qa/x-validation/pipeline.ts
+scripts/qa/x-validation/probe-sinceid.ts
+scripts/qa/x-validation/quick-poll.ts
+scripts/qa/x-validation/run-aihot-validation.ts
+scripts/qa/x-validation/run-xdataapi-validation.ts
+scripts/qa/x-validation/types.ts
+server/geo/countries.json
+server/src/ai/briefing.test.ts
+server/src/ai/briefing.ts
+server/src/ai/grouping.test.ts
+server/src/ai/grouping.ts
+server/src/ai/iso.ts
+server/src/geo.test.ts
+server/src/geo.ts
+
+=== filesystem sizes ===
+client/src/map-engine | files=9 | bytes=160291
+client/src/geo | files=3 | bytes=1077731
+client/src/assets/geo | files=1 | bytes=13287234
+client/src/globeGeoLayer.ts | bytes=20892
+server/geo | files=252 | bytes=6084797
+server/src/geo.ts | bytes=7766
+server/src/geo.test.ts | bytes=4749
+client/src/ai | files=5 | bytes=32962
+server/src/ai | files=20 | bytes=219697
+docs/qa | files=175 | bytes=105977511
+docs/qa/map-engine | files=32 | bytes=62181633
+docs/qa/production-audit | files=66 | bytes=22345822
+scripts/qa | files=43 | bytes=280469
