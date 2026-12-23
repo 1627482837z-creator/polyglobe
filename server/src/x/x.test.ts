@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { detectCountriesInText } from "./countries";
 import { XStore, buildXFeedPayload, X_ACCOUNTS, type StoredXPost } from "./store";
-import { XCollector } from "./collector";
+import { XCollector, X_MIN_POLL_INTERVAL_MS, resolveXPollIntervalMs } from "./collector";
 
 const tempDirs: string[] = [];
 function tempStore(): { store: XStore; dir: string } {
@@ -296,6 +296,83 @@ describe("X 采集器（真实逻辑 + mock HTTP）", () => {
     expect(r.nextDelayMs).toBeLessThanOrEqual(5 * 60_000);
     expect(store.frozenHolds()).toHaveLength(0);
     expect(store.budgetSummary(now).heldTotal).toBe(0);
+  });
+});
+
+describe("X 后台采集节奏（跨重启）", () => {
+  test("旧的 15 分钟变量也不能突破 30 分钟下限", () => {
+    expect(resolveXPollIntervalMs("900000")).toBe(1800000);
+    expect(resolveXPollIntervalMs("1800000")).toBe(1800000);
+    expect(resolveXPollIntervalMs("3600000")).toBe(3600000);
+    expect(resolveXPollIntervalMs("bad")).toBe(1800000);
+  });
+
+  test("已有旧版运行记录时重启不触发首轮，30 分钟到期才采集", async () => {
+    const { store } = tempStore();
+    let now = Date.parse("2026-12-23T12:00:00Z");
+    store.recordRun({
+      startedAt: new Date(now - 60_000).toISOString(), finishedAt: new Date(now).toISOString(),
+      ok: true, status: "ok", reason: null, items: 0, newPosts: 0, creditsCharged: 0,
+      balanceRemaining: 500, httpStatus: 200, latencyMs: 1, cache: null, errorCode: null, errorMessage: null,
+    });
+    seedProfiles(store);
+    store.recordZeroCreditCall({ at: new Date(now).toISOString(), endpoint: "GET /v1/me", httpStatus: 200, creditsCharged: 0, balanceRemaining: 500, cache: null, items: 0, latencyMs: 1 });
+    let calls = 0;
+    const fetchFn = (async () => {
+      calls++;
+      return jsonResponse({ data: USERS.map(u => ({ user_id: u.id, tweets: [], reason: null })), errors: [], credits_charged: 0, balance_remaining: 500, items: 0 });
+    }) as unknown as typeof fetch;
+    const due = now + X_MIN_POLL_INTERVAL_MS;
+    const first = new XCollector(store, { apiKey: "test-key", intervalMs: 900000, minRequestGapMs: 0, now: () => now, fetchFn });
+    first.start();
+    expect(first.nextPollAt).toBe(new Date(due).toISOString());
+    await first.tick();
+    expect(calls).toBe(0);
+    first.stop();
+    now += 10 * 60_000;
+    const second = new XCollector(store, { apiKey: "test-key", minRequestGapMs: 0, now: () => now, fetchFn });
+    await second.tick();
+    expect(calls).toBe(0);
+    now = due;
+    await second.tick();
+    expect(calls).toBe(1);
+    expect(second.nextPollAt).toBe(new Date(due + X_MIN_POLL_INTERVAL_MS).toISOString());
+    await second.tick();
+    expect(calls).toBe(1);
+    expect(store.budgetSummary(now).dailySpent).toBe(0);
+    second.stop();
+  });
+
+  test("429 较长 Retry-After 和 5xx 均不会被重启或短间隔绕过", async () => {
+    const { store, dir } = tempStore();
+    let now = Date.parse("2026-12-23T12:00:00Z");
+    seedProfiles(store);
+    store.recordZeroCreditCall({ at: new Date(now).toISOString(), endpoint: "GET /v1/me", httpStatus: 200, creditsCharged: 0, balanceRemaining: 500, cache: null, items: 0, latencyMs: 1 });
+    let calls = 0;
+    const fetchFn = (async () => {
+      calls++;
+      return calls === 1
+        ? jsonResponse({ error: { code: "rate_limited" } }, 429, { "retry-after": "2400" })
+        : jsonResponse({ error: { code: "server_error" } }, 503);
+    }) as unknown as typeof fetch;
+    const first = new XCollector(store, { apiKey: "test-key", minRequestGapMs: 0, now: () => now, fetchFn });
+    await first.tick();
+    const due = now + 40 * 60_000;
+    expect(first.nextPollAt).toBe(new Date(due).toISOString());
+    first.stop();
+    store.close();
+    const reopened = new XStore(join(dir, "x.db"));
+    now += 30 * 60_000;
+    const second = new XCollector(reopened, { apiKey: "test-key", minRequestGapMs: 0, now: () => now, fetchFn });
+    await second.tick();
+    expect(calls).toBe(1);
+    expect(second.nextPollAt).toBe(new Date(due).toISOString());
+    now = due;
+    await second.tick();
+    expect(calls).toBe(2);
+    expect(second.nextPollAt).toBe(new Date(now + X_MIN_POLL_INTERVAL_MS).toISOString());
+    second.stop();
+    reopened.close();
   });
 });
 

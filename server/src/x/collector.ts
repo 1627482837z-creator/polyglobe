@@ -45,6 +45,14 @@ export interface RunOnceResult {
   cursorAdvanced: boolean;
 }
 
+export const X_MIN_POLL_INTERVAL_MS = 30 * 60_000;
+const X_NEXT_POLL_META = "next_poll_not_before";
+
+export function resolveXPollIntervalMs(value: unknown = process.env.X_POLL_INTERVAL_MS): number {
+  const n = Number(value ?? X_MIN_POLL_INTERVAL_MS);
+  return Number.isFinite(n) ? Math.max(X_MIN_POLL_INTERVAL_MS, n) : X_MIN_POLL_INTERVAL_MS;
+}
+
 const BUSINESS_TZ_OFFSET_MS = 0; // 账本按 UTC ISO 记录；滚动 24h 窗口不依赖时区
 
 function clampInt(v: unknown, min: number, max: number, fallback: number): number {
@@ -84,7 +92,7 @@ export class XCollector {
   constructor(store: XStore, opts: XCollectorOptions = {}) {
     this.store = store;
     this.apiKey = (opts.apiKey ?? process.env.XDATA_API_KEY ?? "").trim();
-    this.intervalMs = Math.max(60_000, Number(opts.intervalMs ?? process.env.X_POLL_INTERVAL_MS ?? 15 * 60_000) || 15 * 60_000);
+    this.intervalMs = resolveXPollIntervalMs(opts.intervalMs ?? process.env.X_POLL_INTERVAL_MS);
     this.initialDelayMs = Math.max(0, Number(opts.initialDelayMs ?? process.env.X_INITIAL_DELAY_MS ?? 5_000) || 0);
     this.pollCount = clampInt(opts.pollCount ?? process.env.X_POLL_COUNT ?? 5, 1, 20, 5);
     this.enabled = opts.enabled ?? (process.env.X_COLLECTION_ENABLED !== "false" && process.env.X_COLLECTION_ENABLED !== "0");
@@ -111,7 +119,7 @@ export class XCollector {
       this.nextPollAt = null;
       return;
     }
-    this.schedule(this.initialDelayMs);
+    this.schedule(Math.max(this.initialDelayMs, this.cooldownRemaining()));
   }
 
   stop(): void {
@@ -130,15 +138,37 @@ export class XCollector {
     (this.timer as unknown as { unref?: () => void }).unref?.();
   }
 
+  // 上一版本的运行记录也参与冷却；新版本在发请求前持久化下次允许时间，
+  // 即使进程在请求过程中被重启，也不能立刻开启另一轮。
+  private cooldownRemaining(): number {
+    const saved = Date.parse(this.store.getMeta(X_NEXT_POLL_META) ?? "");
+    const lastFinished = Date.parse(this.store.lastRun()?.finishedAt ?? "");
+    const fromLastRun = Number.isFinite(lastFinished) ? lastFinished + this.intervalMs : 0;
+    return Math.max(0, (Number.isFinite(saved) ? saved : 0) - this.now(), fromLastRun - this.now());
+  }
+
+  private scheduleNext(delayMs: number): void {
+    const delay = Math.max(this.intervalMs, delayMs);
+    this.store.setMeta(X_NEXT_POLL_META, new Date(this.now() + delay).toISOString());
+    if (this.enabled && this.apiKey) this.schedule(delay);
+  }
+
   async tick(): Promise<void> {
-    if (this.running) return;
+    if (this.running || !this.enabled || !this.apiKey) return;
+    const waiting = this.cooldownRemaining();
+    if (waiting > 0) {
+      this.schedule(waiting);
+      return;
+    }
     this.running = true;
     try {
+      // 在任何外部请求前落盘，失败时也不会触发短间隔重试。
+      this.store.setMeta(X_NEXT_POLL_META, new Date(this.now() + this.intervalMs).toISOString());
       const result = await this.runOnce();
-      if (this.enabled && this.apiKey) this.schedule(result.nextDelayMs);
+      this.scheduleNext(result.nextDelayMs);
     } catch (err) {
       console.error("[x] collector tick failed:", err instanceof Error ? err.message : String(err));
-      if (this.enabled && this.apiKey) this.schedule(this.intervalMs);
+      this.scheduleNext(this.intervalMs);
     } finally {
       this.running = false;
     }
@@ -414,7 +444,7 @@ export function xCollectorEnvSummary() {
   return {
     enabled: isXCollectionEnabled(),
     configured: Boolean((process.env.XDATA_API_KEY ?? "").trim()),
-    intervalMs: Math.max(60_000, Number(process.env.X_POLL_INTERVAL_MS ?? 15 * 60_000) || 15 * 60_000),
+    intervalMs: resolveXPollIntervalMs(),
     initialDelayMs: Math.max(0, Number(process.env.X_INITIAL_DELAY_MS ?? 5_000) || 0),
     pollCount: clampInt(process.env.X_POLL_COUNT ?? 5, 1, 20, 5),
     businessTzOffsetMs: BUSINESS_TZ_OFFSET_MS,

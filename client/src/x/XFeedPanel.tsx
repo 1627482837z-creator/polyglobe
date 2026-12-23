@@ -245,12 +245,12 @@ export default function XFeedPanel() {
         {noItems && (
           <div className="x-empty" role="status">
             {data.status === "not_configured"
-              ? "X 采集尚未配置 API Key；配置 Railway Secret「XDATA_API_KEY」并重新部署后，后台采集会按 15 分钟自动拉取。"
+              ? "X 采集尚未配置 API Key；配置 Railway Secret「XDATA_API_KEY」并重新部署后，后台采集会按设定间隔自动拉取。"
               : data.status === "paused"
                 ? "采集当前处于暂停状态，已有原帖仍可查看；预算窗口恢复或凭证修复后会自动继续。"
                 : data.items.length > 0
                   ? "该账号近 48 小时暂无已采集帖文。"
-                  : "已连接 X，等待后台首轮采集完成（每 15 分钟自动运行，不在页面请求中调用 API）。"}
+                  : "已连接 X，等待后台首轮采集完成（自动定时运行，不在页面请求中调用 API）。"}
           </div>
         )}
         {filtered.map((it) => (

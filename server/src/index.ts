@@ -598,7 +598,7 @@ const server = Bun.serve({
   );
 })();
 
-// X 实时动态后台采集：15 分钟一次；只在服务启动后运行，不阻塞主站快照/地球
+// X 实时动态后台采集：至少 30 分钟一次；只在服务启动后运行，不阻塞主站快照/地球
 startXCollector();
 
 console.log(`[server] POLYGLOBE standalone listening on http://localhost:${PORT}`);

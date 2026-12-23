@@ -3,7 +3,7 @@
  *
  * 任何初始化/采集异常都被封装在模块内部，绝不抛出到主站路由或启动流程。
  */
-import { XCollector, xCollectorEnvSummary } from "./collector";
+import { XCollector, xCollectorEnvSummary, resolveXPollIntervalMs } from "./collector";
 import { XStore, buildXFeedPayload } from "./store";
 
 let store: XStore | null = null;
@@ -55,7 +55,7 @@ function unavailablePayload(reason: string) {
     lastSuccessAt: null,
     lastAttemptAt: null,
     lastError: null,
-    intervalMs: Math.max(60_000, Number(process.env.X_POLL_INTERVAL_MS ?? 15 * 60_000) || 15 * 60_000),
+    intervalMs: resolveXPollIntervalMs(),
     nextPollAt: null,
     budget: {
       balance: null, balanceFloor: 100, dailyCap: 100, dailySpent: 0, dailyRemaining: 0,
