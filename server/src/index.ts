@@ -33,6 +33,7 @@ import { getIssPosition, refreshTleCache } from "./tle";
 
 import { dbFileExists, runMigrations } from "./db";
 import { getXFeedPayload, getXStatusPayload, initXModule, startXCollector } from "./x";
+import { buildSelectionResponse, kickSelectionJob, liveKeysOf } from "./ai/selection";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const CLIENT_DIST = join(process.cwd(), "client", "dist");
@@ -136,6 +137,8 @@ function afterRefresh(result: Awaited<ReturnType<typeof refreshNews>>, attempt=0
   if (result.shared) return;
   clearTimeout(recoveryTimer);
   void scanVerifyQueue().catch(console.error);
+  // B2：刷新完成后在后台跑 AI 精选（不 await、不阻塞刷新响应；测试/关刷新时不触发）
+  kickSelectionJob();
   const plan = recoveryPlan(result.failed,attempt);
   recoveryState = result.failed.length ? {channels:result.failed.map(f=>f.id),attempt,
     nextAt:plan ? new Date(Date.now()+plan.delayMs).toISOString() : null} : null;
@@ -533,7 +536,7 @@ const server = Bun.serve({
       if (pathname === "/api/currents-shadow" && req.method === "GET") {
         return json(await getCurrentsShadowComparison(db));
       }
-      // ---- X 实时动态（独立 x.db；只读查询，绝不在请求路径调用 xdataapi/模型）----
+// ---- X 实时动态（独立 x.db；只读查询，绝不在请求路径调用 xdataapi/模型）----
       if (pathname === "/api/x/feed" && req.method === "GET") {
         const limitRaw = Number(url.searchParams.get("limit") ?? "100");
         const limit = Number.isFinite(limitRaw) ? Math.min(150, Math.max(1, Math.floor(limitRaw))) : 100;
@@ -541,6 +544,15 @@ const server = Bun.serve({
       }
       if (pathname === "/api/x/status" && req.method === "GET") {
         return json(getXStatusPayload());
+      }
+      // ---- POLYGLOBE AI：精选层读接口（只读 ai_analyses，绝不在请求路径调用模型）----
+      if (pathname === "/api/ai/selection" && req.method === "GET") {
+        const channel = url.searchParams.get("channel") || undefined;
+        const limitRaw = Number(url.searchParams.get("limit") ?? "30");
+        const limit = Number.isFinite(limitRaw) ? Math.min(60, Math.max(1, Math.floor(limitRaw))) : 30;
+        const g = getGlobeData();
+        const liveKeys = g.unchanged ? undefined : liveKeysOf(g.channels);
+        return json(buildSelectionResponse(sqliteDb, { liveKeys, channel, limit }));
       }
       if (pathname === "/api/health" && req.method === "GET") {
         // 构建版本标记（2026-12-18 压测建议）：Railway 注入 commit SHA，

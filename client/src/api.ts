@@ -475,3 +475,53 @@ export async function fetchIssPosition(): Promise<IssPosition> {
   const data = await res.json().catch(() => ({}));
   return data as IssPosition;
 }
+
+/** POLYGLOBE AI 精选（B2）：只读结果接口，服务端绝不在请求路径调用模型。 */
+export type AiSelectionItem = {
+  itemKey: string;
+  channelId: string;
+  /** 原文链接（canonicalUrl > originalUrl > url），AI 内容必须带原文链接 */
+  url: string;
+  titleZh: string;
+  summaryZh: string;
+  reasonZh: string;
+  score: number;
+  category: string;
+  countries: string[];
+  source: string;
+  sourceTier: number;
+  /** 原文依据（模型从原文逐字摘录、服务端逐字校验过的子串） */
+  evidence: string;
+  analyzedAt: string;
+  aiGenerated: true;
+};
+
+export type AiSelectionUnavailableReason = "pending" | "busy" | "circuit_open" | "budget" | "off" | "auth" | "refused";
+
+export type AiSelectionResponse =
+  | {
+      available: false;
+      reason: AiSelectionUnavailableReason;
+      retryAfterSec?: number;
+      items: [];
+      model: string;
+      promptVersion: string;
+      generatedAt: string | null;
+    }
+  | {
+      available: true;
+      items: AiSelectionItem[];
+      model: string;
+      promptVersion: string;
+      generatedAt: string | null;
+      degraded: boolean;
+      status: { state: "ok" | "busy" | "outage" | "budget" | "off" | "auth" | "refused"; retryAfterSec?: number };
+    };
+
+export async function fetchAiSelection(opts?: { limit?: number; signal?: AbortSignal }): Promise<AiSelectionResponse> {
+  const q = new URLSearchParams();
+  if (opts?.limit) q.set("limit", String(opts.limit));
+  const res = await fetch(`/api/ai/selection${q.size ? `?${q.toString()}` : ""}`, { signal: opts?.signal });
+  if (!res.ok) throw new Error(`AI 精选接口 HTTP ${res.status}`);
+  return (await res.json()) as AiSelectionResponse;
+}

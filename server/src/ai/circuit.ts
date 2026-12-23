@@ -19,6 +19,14 @@ export type CircuitState = {
   circuit: ModelCircuit;
   busyStreak: number;
   busyUntil: number;
+  /** 鉴权失败（401/403）独立暂停：记录被拒 Key 的指纹与状态码，Key 不变且未过期内不再发请求。 */
+  auth: AuthBlock;
+};
+
+export type AuthBlock = {
+  keyHash: string;
+  status: number;
+  until: number;
 };
 
 export const closedModelCircuit = (): ModelCircuit => ({
@@ -33,6 +41,7 @@ export const closedCircuitState = (): CircuitState => ({
   circuit: closedModelCircuit(),
   busyStreak: 0,
   busyUntil: 0,
+  auth: { keyHash: "", status: 0, until: 0 },
 });
 
 /** 从 ai_circuit.state_json 读出的任意值做防御性归一。 */
@@ -41,6 +50,7 @@ export function normalizeCircuitState(raw: unknown): CircuitState {
   if (!raw || typeof raw !== "object") return base;
   const obj = raw as Record<string, unknown>;
   const c = (obj.circuit ?? {}) as Record<string, unknown>;
+  const a = (obj.auth ?? {}) as Record<string, unknown>;
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
   return {
     circuit: {
@@ -52,6 +62,11 @@ export function normalizeCircuitState(raw: unknown): CircuitState {
     },
     busyStreak: Math.floor(num(obj.busyStreak)),
     busyUntil: num(obj.busyUntil),
+    auth: {
+      keyHash: typeof a.keyHash === "string" ? a.keyHash : "",
+      status: Math.floor(num(a.status)),
+      until: num(a.until),
+    },
   };
 }
 
@@ -106,11 +121,41 @@ export function circuitOnSuccess(state: CircuitState): CircuitState {
     state.circuit.probe === null &&
     state.circuit.probeUntil === 0 &&
     state.busyStreak === 0 &&
-    state.busyUntil === 0
+    state.busyUntil === 0 &&
+    state.auth.keyHash === "" &&
+    state.auth.status === 0 &&
+    state.auth.until === 0
   ) {
     return state;
   }
   return closedCircuitState();
+}
+
+/**
+ * 鉴权失败（401/403）：记录被拒 Key 指纹与截止时间；Key 不变则期间不再发请求。
+ * 与故障熔断 / busy 退避互相独立（不增加 circuit.failures、不动 busyStreak）。
+ */
+export function circuitOnAuthFailure(
+  state: CircuitState,
+  opts: { keyHash: string; status: number; now: number; blockMs: number },
+): CircuitState {
+  return {
+    ...state,
+    auth: { keyHash: opts.keyHash, status: opts.status, until: opts.now + opts.blockMs },
+  };
+}
+
+/** 当前 Key 是否仍在鉴权暂停期内；换 Key 后立即失效（等待配置修复后自动恢复）。 */
+export function authBlocked(
+  state: CircuitState,
+  keyHash: string,
+  now: number,
+): { blocked: boolean; retryAfterMs: number; status: number } {
+  const a = state.auth;
+  if (a.keyHash && a.keyHash === keyHash && a.until > now) {
+    return { blocked: true, retryAfterMs: a.until - now, status: a.status };
+  }
+  return { blocked: false, retryAfterMs: 0, status: 0 };
 }
 
 /** 普通失败（超时/5xx/网络）：窗口内累计；探针失败立即重新打开。 */

@@ -345,7 +345,8 @@ describe("熔断状态机（5min 窗口 10 次失败 → 打开 5min → 半开�
     for (let i = 0; i < 9; i++) {
       const r = await aiChatJson(callOpts, d);
       expect(r.ok).toBe(false);
-      if (!r.ok) expect(r.kind).toBe("unknown");
+      // B2 验收修正：超时归类为 outage（进入故障熔断并停批），回执仍记 state=unknown（结果未知）
+      if (!r.ok) expect(r.kind).toBe("outage");
     }
     expect(loadCircuit(db).circuit.openUntil).toBe(0);
     // 第 10 次失败 → 打开 5 分钟
@@ -555,14 +556,122 @@ describe("回执、缓存、闸门", () => {
     rel2();
   });
 
-  test("stopsBatch：off/budget/busy/outage 停批，其余继续", () => {
+  test("stopsBatch：off/budget/busy/outage/refused/auth 停批，其余继续", () => {
     expect(stopsBatch("off")).toBe(true);
     expect(stopsBatch("budget")).toBe(true);
     expect(stopsBatch("busy")).toBe(true);
     expect(stopsBatch("outage")).toBe(true);
+    expect(stopsBatch("refused")).toBe(true); // 403：停批等权限修复
+    expect(stopsBatch("auth")).toBe(true); // 401：停批等配置修复
     expect(stopsBatch("unknown")).toBe(false);
     expect(stopsBatch("unusable")).toBe(false);
-    expect(stopsBatch("refused")).toBe(false);
     expect(stopsBatch("other")).toBe(false);
+  });
+});
+
+// ---------- 鉴权失败（401 / 403）：独立分类，暂停调用等待配置修复 ----------
+describe("鉴权失败（401 auth / 403 refused）：不无限重试、不计入故障熔断", () => {
+  test("401 → auth，回执 auth_error；暂停期内不再发请求；换 Key 后恢复并清空 auth 状态", async () => {
+    const db = memDb();
+    let clock = T0;
+    const { fn, calls } = mockFetch([
+      () => statusResponse(401, { error: { code: "invalid_api_key", message: "bad key" } }),
+      () => okResponse({ score: 61 }),
+    ]);
+    const d: AiDeps = { sqlite: db, fetchFn: fn, env: BASE_ENV, now: () => clock };
+    const r1 = await aiChatJson(callOpts, d);
+    expect(r1.ok).toBe(false);
+    if (!r1.ok) {
+      expect(r1.kind).toBe("auth");
+      expect(r1.status).toBe(401);
+      expect(r1.retryAfterSec).toBe(1800); // AI_AUTH_BLOCK_MS 默认 30 分钟
+    }
+    expect(calls).toHaveLength(1);
+    const row = db.query("SELECT state, http_status, error_kind FROM ai_calls").get();
+    expect(row).toEqual({ state: "failed", http_status: 401, error_kind: "auth_error" });
+    const state = loadCircuit(db);
+    expect(state.auth.status).toBe(401);
+    expect(state.auth.keyHash.length).toBe(24);
+    expect(state.auth.until).toBe(T0 + 1_800_000);
+    // 既不进故障熔断，也不进 busy 退避
+    expect(state.circuit.failures).toBe(0);
+    expect(state.circuit.openUntil).toBe(0);
+    expect(state.busyStreak).toBe(0);
+
+    // 暂停期内（同一把 Key）：直接返回 auth，不再发请求、不再新增 attempt（预算不被烧）
+    clock = T0 + 10_000;
+    const r2 = await aiChatJson(callOpts, d);
+    expect(r2.ok).toBe(false);
+    if (!r2.ok) {
+      expect(r2.kind).toBe("auth");
+      expect(r2.status).toBe(401);
+      expect(r2.retryAfterSec).toBe(1790);
+    }
+    expect(calls).toHaveLength(1);
+    expect(countAttemptsSince(db, 0)).toBe(1);
+
+    // 配置修复（换 Key）→ 立即解除暂停，恢复调用；成功后 auth 状态清空
+    const d2: AiDeps = { sqlite: db, fetchFn: fn, env: { ...BASE_ENV, AI_API_KEY: "fixed-key-after-401" }, now: () => clock };
+    const r3 = await aiChatJson(callOpts, d2);
+    expect(r3.ok).toBe(true);
+    expect(calls).toHaveLength(2);
+    expect(loadCircuit(db).auth).toEqual({ keyHash: "", status: 0, until: 0 });
+  });
+
+  test("403 → refused：同样暂停等待权限修复；不污染故障熔断", async () => {
+    const db = memDb();
+    let clock = T0;
+    const { fn, calls } = mockFetch([() => statusResponse(403, { error: { message: "forbidden" } })]);
+    const d: AiDeps = { sqlite: db, fetchFn: fn, env: BASE_ENV, now: () => clock };
+    const r1 = await aiChatJson(callOpts, d);
+    expect(r1.ok).toBe(false);
+    if (!r1.ok) {
+      expect(r1.kind).toBe("refused");
+      expect(r1.status).toBe(403);
+      expect(r1.retryAfterSec).toBe(1800);
+    }
+    expect(calls).toHaveLength(1);
+    const row = db.query("SELECT state, http_status, error_kind FROM ai_calls").get();
+    expect(row).toEqual({ state: "failed", http_status: 403, error_kind: "refused" });
+    expect(loadCircuit(db).circuit.failures).toBe(0);
+
+    // 暂停期内不再发请求
+    const r2 = await aiChatJson(callOpts, d);
+    expect(r2.ok).toBe(false);
+    if (!r2.ok) expect(r2.kind).toBe("refused");
+    expect(calls).toHaveLength(1);
+
+    // 暂停到期（未换 Key）：允许重新尝试一次（有界重试，不是无限）
+    clock = T0 + 1_800_001;
+    const r3 = await aiChatJson(callOpts, d);
+    expect(r3.ok).toBe(false);
+    expect(calls).toHaveLength(2);
+  });
+
+  test("AI_AUTH_BLOCK_MS 可配置；401 暂停不影响已有缓存的读取", async () => {
+    const db = memDb();
+    let clock = T0;
+    const env = { ...BASE_ENV, AI_AUTH_BLOCK_MS: "60000" };
+    const { fn, calls } = mockFetch([
+      () => okResponse({ score: 88 }),
+      () => statusResponse(401, { error: "bad key" }),
+    ]);
+    const d: AiDeps = { sqlite: db, fetchFn: fn, env, now: () => clock };
+    const ok = await aiChatJson(callOpts, d);
+    expect(ok.ok).toBe(true);
+    // 第二个不同 identity 的请求：401 → auth，暂停 60s
+    const d2: AiDeps = { sqlite: db, fetchFn: fn, env, now: () => clock };
+    const r = await aiChatJson({ ...callOpts, identity: { n: 2 } }, d2);
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.kind).toBe("auth");
+      expect(r.retryAfterSec).toBe(60);
+    }
+    // 暂停期内，先前成功过的 identity 仍可命中缓存（不占预算、不碰鉴权暂停）
+    clock = T0 + 5_000;
+    const cached = await aiChatJson(callOpts, { ...d2, now: () => clock });
+    expect(cached.ok).toBe(true);
+    if (cached.ok) expect(cached.cached).toBe(true);
+    expect(calls).toHaveLength(2);
   });
 });

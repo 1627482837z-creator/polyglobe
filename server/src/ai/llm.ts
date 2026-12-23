@@ -10,14 +10,19 @@
  *   thinking:{type:"disabled"}，response_format json_object，temperature 0.2）
  *   → 结算回执 → 更新熔断状态 → 校验 JSON → 写 ai_cache
  *
- * 失败分类与 AIHOT 对齐：off | budget | busy | outage | unknown | refused | unusable | other，
- * 其中 off/budget/busy/outage 会让批量任务停批（stopsBatch）。
+ * 失败分类（对齐 AIHOT + B2 验收修正）：off | budget | busy | outage | unknown | refused | auth | unusable | other
+ *   - 429 → busy（指数退避）
+ *   - 5xx / 网络错误 / 超时 → outage（进入故障熔断；超时回执仍记 state=unknown，表示结果未知）
+ *   - 401 → auth（鉴权失败）；403 → refused（权限不足）；两者都按被拒 Key 指纹暂停调用等待配置修复
+ *   - off/budget/busy/outage/refused/auth 会让批量任务停批（stopsBatch）。
  */
 import type { Database } from "bun:sqlite";
 import type { z } from "zod";
 import { aiConfig, type AiConfig, type AiEnv } from "./config";
 import {
+  authBlocked,
   circuitCheck,
+  circuitOnAuthFailure,
   circuitOnBusy,
   circuitOnFailure,
   circuitOnSuccess,
@@ -32,6 +37,7 @@ import {
   identityHash,
   logicalKeyFor,
   settleAttempt,
+  sha256Hex,
   startAttempt,
   sweepUnknown,
   type Receipt,
@@ -45,6 +51,7 @@ export type AiFailureKind =
   | "outage"
   | "unknown"
   | "refused"
+  | "auth"
   | "unusable"
   | "other";
 
@@ -116,9 +123,21 @@ export function saveCircuit(sqlite: Database, state: CircuitState, now: number):
     .run(CIRCUIT_KEY, JSON.stringify(state), now);
 }
 
-/** 失败分类里会让批量任务立即停批的几类（对齐 AIHOT stopsBatchRun）。 */
+/** 失败分类里会让批量任务立即停批的几类（对齐 AIHOT stopsBatchRun；refused/auth 停批等待配置修复）。 */
 export function stopsBatch(kind: AiFailureKind): boolean {
-  return kind === "off" || kind === "budget" || kind === "busy" || kind === "outage";
+  return (
+    kind === "off" ||
+    kind === "budget" ||
+    kind === "busy" ||
+    kind === "outage" ||
+    kind === "refused" ||
+    kind === "auth"
+  );
+}
+
+/** 当前 API Key 的短指纹：用于把鉴权暂停绑定到"被拒的那把 Key"，换 Key 立即解除。 */
+export function keyFingerprint(apiKey: string): string {
+  return sha256Hex(apiKey).slice(0, 24);
 }
 
 /** 从智谱错误体里取错误码（1302 速率限制 / 1305 模型过载 等）。 */
@@ -185,8 +204,20 @@ export async function aiChatJson<S extends z.ZodType>(
     }
   }
 
-  // 熔断 / busy 冷却
+  // 熔断 / busy 冷却 / 鉴权暂停（鉴权优先：被拒的 Key 在暂停期内不再发请求）
+  const keyHash = keyFingerprint(cfg.apiKey);
   let state = loadCircuit(deps.sqlite);
+  const auth = authBlocked(state, keyHash, t0);
+  if (auth.blocked) {
+    return {
+      ok: false,
+      kind: auth.status === 401 ? "auth" : "refused",
+      status: auth.status,
+      retryAfterSec: Math.max(1, Math.ceil(auth.retryAfterMs / 1000)),
+      logicalKey,
+      message: `AI 鉴权失败（HTTP ${auth.status}），已暂停调用，等待修复配置`,
+    };
+  }
   const decision = circuitCheck(state, t0);
   if (!decision.allow) {
     const retryAfterSec = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
@@ -258,6 +289,7 @@ export async function aiChatJson<S extends z.ZodType>(
     } catch (err) {
       const at = nowFn();
       if (isTimeoutError(err)) {
+        // 超时：结果未知（回执记 unknown/timeout），按 outage 计入故障熔断并停批
         settleAttempt(deps.sqlite, receipt.id, {
           state: "unknown",
           errorKind: "timeout",
@@ -272,7 +304,7 @@ export async function aiChatJson<S extends z.ZodType>(
           openMs: cfg.circuitOpenMs,
         });
         saveCircuit(deps.sqlite, state, at);
-        return { ok: false, kind: "unknown", logicalKey, message: "请求超时，结果未知" };
+        return { ok: false, kind: "outage", logicalKey, message: "请求超时（结果未知），计入故障熔断" };
       }
       settleAttempt(deps.sqlite, receipt.id, {
         state: "failed",
@@ -330,14 +362,28 @@ export async function aiChatJson<S extends z.ZodType>(
     }
 
     if (status === 401 || status === 403) {
+      // 401 鉴权失败 / 403 权限不足：独立分类，按 Key 指纹暂停等待配置修复；不计故障熔断、不计 busy
+      const blockMs = cfg.authBlockMs;
+      state = circuitOnAuthFailure(state, { keyHash: keyHash, status, now: at, blockMs });
+      saveCircuit(deps.sqlite, state, at);
       settleAttempt(deps.sqlite, receipt.id, {
         state: "failed",
         httpStatus: status,
-        errorKind: "refused",
+        errorKind: status === 401 ? "auth_error" : "refused",
         latencyMs,
         now: at,
       });
-      return { ok: false, kind: "refused", status, logicalKey, message: `HTTP ${status}（鉴权被拒）` };
+      return {
+        ok: false,
+        kind: status === 401 ? "auth" : "refused",
+        status,
+        retryAfterSec: Math.max(1, Math.ceil(blockMs / 1000)),
+        logicalKey,
+        message:
+          status === 401
+            ? "HTTP 401（鉴权失败：API Key 无效或未授权），暂停调用等待修复配置"
+            : "HTTP 403（权限不足），暂停调用等待修复配置",
+      };
     }
 
     if (status >= 500) {
