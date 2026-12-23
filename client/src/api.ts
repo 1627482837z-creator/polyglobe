@@ -525,3 +525,103 @@ export async function fetchAiSelection(opts?: { limit?: number; signal?: AbortSi
   if (!res.ok) throw new Error(`AI 精选接口 HTTP ${res.status}`);
   return (await res.json()) as AiSelectionResponse;
 }
+
+/** POLYGLOBE AI 热点榜（B3）：事件聚簇 + 热度，只读结果接口，服务端不在请求路径调用模型。 */
+export type AiHotSource = {
+  source: string;
+  url: string;
+  title: string;
+  publishedAt: string;
+  channelId: string;
+  channelName: string;
+};
+
+export type AiHotItem = {
+  eventKey: string;
+  rank: number;
+  titleZh: string;
+  /** 标题是否来自已通过校验门的 B2 AI 分析；false 表示回退到原始新闻标题 */
+  titleIsAi: boolean;
+  summaryZh: string;
+  heat: number;
+  participants: number;
+  countries: string[];
+  mode: "ai" | "rule";
+  windowEnd: string;
+  updatedAt: string;
+  sources: AiHotSource[];
+};
+
+export type AiHotUnavailableReason = AiSelectionUnavailableReason;
+
+export type AiHotResponse =
+  | {
+      available: false;
+      reason: AiHotUnavailableReason;
+      retryAfterSec?: number;
+      items: [];
+      mode: "rule";
+      degraded: true;
+      windowHours: 48;
+      model: string;
+      promptVersion: string;
+      generatedAt: null;
+    }
+  | {
+      available: true;
+      items: AiHotItem[];
+      mode: "ai" | "rule";
+      degraded: boolean;
+      windowHours: 48;
+      model: string;
+      promptVersion: string;
+      generatedAt: string | null;
+      status: { state: "ok" | "busy" | "outage" | "budget" | "off" | "auth" | "refused"; retryAfterSec?: number };
+    };
+
+export async function fetchAiHot(opts?: { limit?: number; signal?: AbortSignal }): Promise<AiHotResponse> {
+  const q = new URLSearchParams({ window: "48" });
+  if (opts?.limit) q.set("limit", String(opts.limit));
+  const res = await fetch(`/api/ai/hot?${q.toString()}`, { signal: opts?.signal });
+  if (!res.ok) throw new Error(`AI 热点接口 HTTP ${res.status}`);
+  return (await res.json()) as AiHotResponse;
+}
+
+/** POLYGLOBE AI 国家简报（B4）：只读 ai_briefings；无数据时诚实返回 available:false，不编造。 */
+export type AiBriefingLiveStats = {
+  channelId: string | null;
+  newsCount: number;
+  analyzedCount: number;
+  selectedCount: number;
+  eventsCount: number;
+};
+
+export type AiBriefingResponse =
+  | {
+      available: true;
+      iso: string;
+      asOf: string;
+      briefZh: string;
+      stats: Record<string, unknown>;
+      liveStats: AiBriefingLiveStats;
+      model: string;
+      promptVersion: string;
+      updatedAt: string;
+      cached: true;
+      stale: boolean;
+      cacheTtlHours: 6;
+    }
+  | {
+      available: false;
+      iso: string;
+      reason: "no_data" | "invalid_iso";
+      message: string;
+      liveStats: AiBriefingLiveStats;
+      cacheTtlHours: 6;
+    };
+
+export async function fetchAiBriefing(iso: string, signal?: AbortSignal): Promise<AiBriefingResponse> {
+  const res = await fetch(`/api/ai/briefing/${encodeURIComponent(iso)}`, { signal });
+  if (!res.ok) throw new Error(`AI 国家简报接口 HTTP ${res.status}`);
+  return (await res.json()) as AiBriefingResponse;
+}

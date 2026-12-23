@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { regions } from "./channelRegions";
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
+  fetchAiHot,
   fetchAiSelection,
   fetchArticle,
   fetchGlobeData,
@@ -13,6 +14,7 @@ import {
   trackView,
   translateArticle,
   translateTitles,
+  type AiHotItem,
   type AiSelectionItem,
   type Article,
   type Channel,
@@ -54,7 +56,19 @@ import {
 import { FeedTabs, type Feed } from "./components/FeedTabs";
 import { LayerPanel, SnapshotStatus, useDesktopLayout } from "./components/ObservationBar";
 import { GlassCard } from "./components/liquid-glass/index";
+import { CHANNEL_TO_ISO, ISO_TO_CHANNEL, getCountry, shortCountryName } from "./geo";
+import {
+  INITIAL_MAP_ENGINE,
+  globeShouldPause,
+  reduceMapEngine,
+  type MapEngineEvent,
+  type MapEngineSnapshot,
+} from "./map-engine/state";
+import type { MapTarget } from "./map-engine/MapEngine";
+import { GeoCountryPanel, type GeoCountryInfo } from "./ai/GeoCountryPanel";
 import { AiSelectionPanel } from "./ai/AiInsightCard";
+import { AiHotBoard } from "./ai/AiHotBoard";
+import { AiBriefingBlock } from "./ai/AiBriefing";
 import "./ai/ai.css";
 
 // R-15：Three.js 打包 839kB 单包，首屏必须全量下载。Globe 动态加载，
@@ -62,6 +76,7 @@ import "./ai/ai.css";
 const Globe = lazy(() => import("./Globe"));
 // X 实时动态面板独立懒加载：不增加新闻首屏主包体积
 const XFeedPanel = lazy(() => import("./x/XFeedPanel"));
+const MapEngine = lazy(() => import("./map-engine/MapEngine"));
 import CountUp from "./components/CountUp";
 import { ExplanationBlock } from "./explanation";
 import { useDelayedUnmount } from "./hooks/useMotion";
@@ -241,7 +256,25 @@ export default function App() {
   const [near,setNear]=useState<string[]>([]);
   const [topicIds,setTopicIds]=useState<string[]>();
   const [linkFallback,setLinkFallback]=useState("");
-  const [focus, setFocus] = useState<{ id: string; nonce: number } | null>(null);
+  const [focus, setFocus] = useState<{
+    id: string; nonce: number;
+    lat?: number; lon?: number; distance?: number; fit?: boolean; span?: number; area?: number; hold?: boolean;
+  } | null>(null);
+  /** POLYGLOBE AI：点击陆地识别出的国家（无独立新闻频道时展示地理信息面板并高亮边界） */
+  const [geoFocus, setGeoFocus] = useState<GeoCountryInfo | null>(null);
+  // 双引擎地图：独立状态机快照 + 当前目标 + 是否已完成交叉淡入 + 是否已挂载 MapLibre 引擎
+  const [mapSnapshot, setMapSnapshot] = useState<MapEngineSnapshot>(INITIAL_MAP_ENGINE);
+  const [mapTarget, setMapTarget] = useState<MapTarget | null>(null);
+  const [mapRevealed, setMapRevealed] = useState(false);
+  const [mapEngineMounted, setMapEngineMounted] = useState(false);
+  const mapSnapshotRef = useRef(mapSnapshot);
+  const mapReqRef = useRef(0);
+  const mapRevealTimerRef = useRef<number | null>(null);
+  const mapGlobeTimerRef = useRef<number | null>(null);
+  const mapTargetRef = useRef<MapTarget | null>(null);
+  mapTargetRef.current = mapTarget;
+  /** AI 助手：外部请求（点击国家面板按钮 / 热点项）投递到对话输入 */
+  const [aiAsk, setAiAsk] = useState<{ prompt: string; nonce: number } | null>(null);
   const [detailId, setDetailId] = useState<string | null>(null);
   // 站内阅读（2026-12-10 加）：详情卡标题不再直接跳外链，点开后由服务端
   // 抓原文正文、在站内弹窗里读，解决“没代理打不开 Google News 原文”问题。
@@ -454,6 +487,7 @@ export default function App() {
     retry: 1,
   });
   const hotTopics: HotTopic[] = hotQuery.data ?? [];
+
   // ---------- AI 精选（B2）：只读接口，服务端不在此路径调用模型；不可用时诚实展示原因并回退原列表 ----------
   const aiSelectionQuery = useQuery({
     queryKey: ["ai-selection", data?.version],
@@ -464,6 +498,14 @@ export default function App() {
     retry: 1,
   });
 
+  // ---------- AI 热点（B3）：只读 48h 事件聚合 + 热度榜，服务端不在请求路径调用模型 ----------
+  const aiHotQuery = useQuery({
+    queryKey: ["ai-hot", data?.version],
+    queryFn: () => fetchAiHot({ limit: 10 }),
+    enabled: !!data,
+    refetchInterval: (q) => (q.state.data && !q.state.data.available ? 20_000 : 120_000),
+    retry: 1,
+  });
 
   // 两个页签分别恢复位置。写入时只更新滚动的那一栏，隐藏页签的 scrollTop 可能为零。
   const scroll = useRef({ left: 0, right: 0, topics: 0 });
@@ -496,6 +538,14 @@ export default function App() {
   // ---------- 选择国家：只选中 + 转过去，不开详情卡 ----------
   // 2026-12-11 播报功能已删除：不再有 9 秒自动轮换，选台只改 selectedId，
   // 地球聚焦到该国，12 秒后自动旋转恢复（Globe.tsx 的聚焦后保持逻辑，2.0 第四阶段由 20 秒改为 12 秒）。
+  // POLYGLOBE AI：把选中的频道映射到真实国界（Natural Earth ADM0_A3），带上中心/角半径/面积，
+  // Globe 据此自适应相机距离并高亮国界、叠加行政区与高清细节层。
+  const geoPayloadForChannel = useCallback((id: string) => {
+    const iso = CHANNEL_TO_ISO[id];
+    const c = iso ? getCountry(iso) : null;
+    if (!c) return {};
+    return { lat: c.label[1], lon: c.label[0], span: c.span, area: c.area };
+  }, []);
   const selectChannel = useCallback(
     (id: string) => {
       // 移动端选完频道就收起抽屉，避免抽屉继续盖住地球。
@@ -505,9 +555,28 @@ export default function App() {
         popLayerFromUi("drawer");
       }
       updatePrefs({ selectedId: id });
-      setFocus({ id, nonce: Date.now() });
+      setGeoFocus(null);
+      // 回到全球：经纬度归零 + fit 距离，平滑退回整球视角
+      if (id === "global") setFocus({ id, nonce: Date.now(), lat: 0, lon: 0, fit: true, hold: false });
+      else setFocus({ id, nonce: Date.now(), ...geoPayloadForChannel(id) });
     },
-    [updatePrefs, popLayerFromUi],
+    [updatePrefs, popLayerFromUi, geoPayloadForChannel],
+  );
+
+  // 点击未覆盖频道国家：高亮边界 + 聚焦并按面积缩放 + 显示国家地理面板
+  const selectGeoCountry = useCallback(
+    (hit: { code: string; name: string; lat: number; lon: number }) => {
+      const c = getCountry(hit.code);
+      if (!c) return;
+      updatePrefs({ selectedId: "global" });
+      setDetailId(null);
+      setGeoFocus({
+        code: c.id, name: shortCountryName(c), nameEn: c.nameEn, continent: c.continent,
+        area: c.area, lat: hit.lat, lon: hit.lon,
+      });
+      setFocus({ id: `geo:${c.id}`, nonce: Date.now(), lat: c.label[1], lon: c.label[0], span: c.span, area: c.area, hold: true });
+    },
+    [updatePrefs],
   );
 
   // 移动端抽屉的“收起”：应关闭抽屉，而不是把抽屉折成桌面版 44px 窄条
@@ -555,7 +624,8 @@ export default function App() {
       }
       // 打开详情卡也是手动选台：只改选中频道与聚焦，不再有播报轮换打断阅读。
       updatePrefs({ selectedId: id });
-      setFocus({ id, nonce: Date.now() });
+      setGeoFocus(null);
+      setFocus({ id, nonce: Date.now(), ...geoPayloadForChannel(id) });
       try {
         await markChannelRead(id);
         // 立即拉新数据：服务端已清 NEW，界面马上同步
@@ -564,7 +634,7 @@ export default function App() {
         /* 标记清除失败不阻塞阅读 */
       }
     },
-    [channels, queryClient, updatePrefs, pushLayer, replaceTopLayer],
+    [channels, queryClient, updatePrefs, pushLayer, replaceTopLayer, geoPayloadForChannel],
   );
 
   // 关闭详情卡（同时丢弃本次阅读的新内容快照）；UI 关闭同步退历史层，
@@ -686,6 +756,191 @@ export default function App() {
     },
     [channels, queryClient, pushLayer, scheduleGlobeInvalidate],
   );
+
+  // ---------- 双引擎地图：Three.js GLOBAL ↔ MapLibre 国家/省/城市地图 ----------
+  const clearMapTimers = useCallback(() => {
+    if (mapRevealTimerRef.current !== null) {
+      window.clearTimeout(mapRevealTimerRef.current);
+      mapRevealTimerRef.current = null;
+    }
+    if (mapGlobeTimerRef.current !== null) {
+      window.clearTimeout(mapGlobeTimerRef.current);
+      mapGlobeTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => {
+    if (mapRevealTimerRef.current !== null) window.clearTimeout(mapRevealTimerRef.current);
+    if (mapGlobeTimerRef.current !== null) window.clearTimeout(mapGlobeTimerRef.current);
+  }, []);
+
+  const applyMapSnapshot = useCallback((ev: MapEngineEvent): MapEngineSnapshot => {
+    const next = reduceMapEngine(mapSnapshotRef.current, ev);
+    mapSnapshotRef.current = next;
+    setMapSnapshot(next);
+    return next;
+  }, []);
+
+  const syncSelectionForMap = useCallback(
+    (target: MapTarget) => {
+      const c = getCountry(target.code);
+      const cid = target.channelId ?? ISO_TO_CHANNEL[target.code] ?? null;
+      if (cid && channels.some((ch) => ch.id === cid)) {
+        updatePrefs({ selectedId: cid });
+        setGeoFocus(null);
+        setFocus({ id: cid, nonce: Date.now(), ...geoPayloadForChannel(cid) });
+      } else if (c) {
+        updatePrefs({ selectedId: "global" });
+        setDetailId(null);
+        // 进入双引擎地图后不再启用 Three.js 旧版 GIBS 局部贴片；由 MapLibre 接管高清底图
+        setGeoFocus(null);
+        setFocus({ id: `geo:${c.id}`, nonce: Date.now(), lat: c.label[1], lon: c.label[0], span: c.span, area: c.area, hold: true });
+      }
+      if (typeof window !== "undefined" && window.innerWidth <= 960) {
+        setMobileLeftOpen(false);
+        setMobileRightOpen(false);
+        popLayerFromUi("drawer");
+      }
+    },
+    [channels, updatePrefs, geoPayloadForChannel, popLayerFromUi],
+  );
+
+  const enterCountryMap = useCallback(
+    (hit: { code: string; name?: string; nameEn?: string; lat?: number; lon?: number }) => {
+      const c = getCountry(hit.code);
+      const code = c?.id ?? hit.code;
+      if (!code) return;
+      const channelId = ISO_TO_CHANNEL[code] ?? null;
+      const target: MapTarget = {
+        code,
+        name: c ? shortCountryName(c) : hit.name || code,
+        nameEn: c?.nameEn ?? hit.nameEn ?? "",
+        lat: hit.lat ?? c?.label[1] ?? 0,
+        lon: hit.lon ?? c?.label[0] ?? 0,
+        channelId,
+      };
+      syncSelectionForMap(target);
+      const wasActive = mapSnapshotRef.current.state === "MAP_ACTIVE";
+      clearMapTimers();
+      const req = ++mapReqRef.current;
+      setMapEngineMounted(true);
+      setMapTarget(target);
+      setMapRevealed(wasActive);
+      applyMapSnapshot({ type: "ENTER", requestId: req });
+    },
+    [applyMapSnapshot, clearMapTimers, syncSelectionForMap],
+  );
+
+  const handleMapReveal = useCallback(() => {
+    const snap = mapSnapshotRef.current;
+    if (snap.state !== "TRANSITION_TO_MAP") return;
+    setMapRevealed(true);
+    if (mapRevealTimerRef.current !== null) window.clearTimeout(mapRevealTimerRef.current);
+    const req = snap.requestId;
+    mapRevealTimerRef.current = window.setTimeout(() => {
+      mapRevealTimerRef.current = null;
+      const cur = mapSnapshotRef.current;
+      if (cur.state !== "TRANSITION_TO_MAP" || cur.requestId !== req) return;
+      applyMapSnapshot({ type: "MAP_READY", requestId: req });
+    }, 840);
+  }, [applyMapSnapshot]);
+
+  const leaveMap = useCallback(
+    (_opts?: { toGlobal?: boolean }) => {
+      const snap = mapSnapshotRef.current;
+      if (snap.state === "GLOBAL") return;
+      clearMapTimers();
+      setMapRevealed(false);
+      const next = applyMapSnapshot({ type: "LEAVE", requestId: snap.requestId });
+      if (next.state !== "TRANSITION_TO_GLOBE") return;
+      mapGlobeTimerRef.current = window.setTimeout(() => {
+        mapGlobeTimerRef.current = null;
+        const cur = mapSnapshotRef.current;
+        if (cur.state !== "TRANSITION_TO_GLOBE") return;
+        const after = applyMapSnapshot({ type: "GLOBE_READY", requestId: cur.requestId });
+        if (after.state === "TRANSITION_TO_MAP") {
+          // 退场动画期间用户又请求进入：兑现挂起的 ENTER
+          const req = ++mapReqRef.current;
+          applyMapSnapshot({ type: "ENTER", requestId: req });
+          return;
+        }
+        // 返回全球视角：重置 Three.js 到整球视角并清掉国家详情/面板
+        setDetailId(null);
+        selectChannel("global");
+      }, 760);
+    },
+    [applyMapSnapshot, clearMapTimers, selectChannel],
+  );
+
+  const handleCountryActivateMap = useCallback(
+    (hit: { code: string; name: string; lat: number; lon: number }) => {
+      enterCountryMap(hit);
+    },
+    [enterCountryMap],
+  );
+
+  const handleZoomNearMap = useCallback(
+    (hit: { code: string; name: string; lat: number; lon: number }) => {
+      enterCountryMap(hit);
+    },
+    [enterCountryMap],
+  );
+
+  const handleMapSwitchCountry = useCallback(
+    (target: MapTarget) => {
+      enterCountryMap({
+        code: target.code, name: target.name, nameEn: target.nameEn, lat: target.lat, lon: target.lon,
+      });
+    },
+    [enterCountryMap],
+  );
+
+  const handleMapOpenHotSource = useCallback(
+    (ev: AiHotItem) => {
+      const sources = ev.sources ?? [];
+      for (const src of sources) {
+        for (const ch of channels) {
+          const item = ch.items.find((it) => it.url === src.url);
+          if (item) {
+            openArticle(item, { channelId: ch.id });
+            return;
+          }
+        }
+      }
+      const first = sources[0];
+      if (first?.channelId) void openDetail(first.channelId);
+    },
+    [channels, openArticle, openDetail],
+  );
+
+  // 仅开发环境暴露验收入口：直接定位国家/离开地图，并聚合状态机与地图引擎快照
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const api = {
+      enterCountry: (code: string) => {
+        const c = getCountry(code);
+        if (!c) return false;
+        enterCountryMap({ code: c.id, name: shortCountryName(c), nameEn: c.nameEn, lat: c.label[1], lon: c.label[0] });
+        return true;
+      },
+      leave: () => leaveMap(),
+      getState: () => {
+        const engine = (window as unknown as {
+          __POLYGLOBE_MAP_ENGINE__?: { getSnapshot?: () => unknown };
+        }).__POLYGLOBE_MAP_ENGINE__;
+        return {
+          machine: mapSnapshotRef.current,
+          target: mapTargetRef.current,
+          engine: engine?.getSnapshot?.() ?? null,
+        };
+      },
+    };
+    (window as unknown as { __POLYGLOBE_MAP__?: unknown }).__POLYGLOBE_MAP__ = api;
+    return () => {
+      const w = window as unknown as { __POLYGLOBE_MAP__?: unknown };
+      if (w.__POLYGLOBE_MAP__ === api) delete w.__POLYGLOBE_MAP__;
+    };
+  }, [enterCountryMap, leaveMap]);
 
   const rememberReaderPosition = useCallback(() => {
     if (reader?.article && readerScrollNode.current) {
@@ -1912,44 +2167,90 @@ export default function App() {
           )}
         </GlassCard>
 
-        {/* ---------- 舞台：3D 地球 ---------- */}
-        <main className="stage" aria-label={spaceView ? "深空观景" : "地球新闻视图"}>
+        {/* ---------- 舞台：3D 地球 + 双引擎地图（GLOBAL ↔ MAP_ACTIVE） ---------- */}
+        <main
+          className={`stage ${mapSnapshot.state !== "GLOBAL" ? "stage-map-active" : ""}`}
+          data-map-state={mapSnapshot.state}
+          data-map-revealed={mapRevealed ? "true" : "false"}
+          aria-label={spaceView ? "深空观景" : mapSnapshot.state === "MAP_ACTIVE" ? `${mapTarget?.name ?? ""}地图视图` : "地球新闻视图"}
+        >
           {/* R-11：地球渲染失败（无 WebGL 等）时错误边界兜底，不整页白屏 */}
-          <ErrorBoundary label="地球">
+          <div className="globe-stage-layer" aria-hidden={mapSnapshot.state !== "GLOBAL"}>
+            <ErrorBoundary label="地球">
+              <Suspense
+                fallback={
+                  <div className="globe-mount globe-loading" aria-busy="true">
+                    正在加载 3D 地球…
+                  </div>
+                }
+              >
+                <Globe
+                  controls={controls} initialView={initialView} highlight={topicIds}
+                  onHemisphere={nearOnly?setNear:undefined}
+                  channels={globeChannels}
+                  selectedId={prefs.selectedId}
+                  focus={focus}
+                  geoCode={spaceView || mapSnapshot.state !== "GLOBAL" ? null : geoFocus?.code ?? (prefs.selectedId ? CHANNEL_TO_ISO[prefs.selectedId] ?? null : null)}
+                  onCountryClick={spaceView ? undefined : selectGeoCountry}
+                  onCountryActivate={spaceView ? undefined : handleCountryActivateMap}
+                  onZoomNear={spaceView ? undefined : handleZoomNearMap}
+                  paused={globeShouldPause(mapSnapshot.state)}
+                  layers={renderedLayers}
+                  spaceView={spaceView}
+                  solarSource={solarSource}
+                  auroraStatus={auroraStatus}
+                  onAuroraStatus={setAuroraStatus}
+                  onSolarSource={setSolarSource}
+                  iss={issPos}
+                  rotationSpeed={prefs.rotationSpeed}
+                  detailOpen={detailId !== null}
+                  readerOpen={readerModal.mounted}
+                  // 点地球上的国家（标记或标签）：选中 + 转到居中 + 直接打开头条详情卡
+                  onSelect={(id) => { if (!spaceView) void openDetail(id); }}
+                  // 点中空白球面：回到全球综合总览，空闲后恢复自动旋转
+                  onEmptyClick={spaceView ? undefined : () => selectChannel("global")}
+                  // 桌面悬停迷你对照（卡片不挡点击，点击仍进详情卡→站内阅读）
+                  onHover={spaceView ? undefined : setHover}
+                  // 2.0 第五阶段：质量档位变化时通知 App 降玻璃 live（Low 档 → 非 live）
+                  onQualityTier={handleQualityTier}
+                />
+              </Suspense>
+            </ErrorBoundary>
+          </div>
+          {mapEngineMounted && (
             <Suspense
               fallback={
-                <div className="globe-mount globe-loading" aria-busy="true">
-                  正在加载 3D 地球…
-                </div>
+                mapSnapshot.state !== "GLOBAL" ? (
+                  <div className="map-engine-boot" role="status">
+                    正在加载双引擎地图…
+                  </div>
+                ) : null
               }
             >
-              <Globe
-                controls={controls} initialView={initialView} highlight={topicIds}
-                onHemisphere={nearOnly?setNear:undefined}
-                channels={globeChannels}
-                selectedId={prefs.selectedId}
-                focus={focus}
-                layers={renderedLayers}
-                spaceView={spaceView}
-                solarSource={solarSource}
-                auroraStatus={auroraStatus}
-                onAuroraStatus={setAuroraStatus}
-                onSolarSource={setSolarSource}
-                iss={issPos}
-                rotationSpeed={prefs.rotationSpeed}
-                detailOpen={detailId !== null}
-                readerOpen={readerModal.mounted}
-                // 点地球上的国家（标记或标签）：选中 + 转到居中 + 直接打开头条详情卡
-                onSelect={(id) => { if (!spaceView) void openDetail(id); }}
-                // 点中空白球面：回到全球综合总览，空闲后恢复自动旋转
-                onEmptyClick={spaceView ? undefined : () => selectChannel("global")}
-                // 桌面悬停迷你对照（卡片不挡点击，点击仍进详情卡→站内阅读）
-                onHover={spaceView ? undefined : setHover}
-                // 2.0 第五阶段：质量档位变化时通知 App 降玻璃 live（Low 档 → 非 live）
-                onQualityTier={handleQualityTier}
+              <MapEngine
+                state={mapSnapshot.state}
+                requestId={mapSnapshot.requestId}
+                revealed={mapRevealed}
+                target={mapTarget}
+                channels={channels}
+                globalChannel={globalChannel ?? null}
+                hotItems={aiHotQuery.data?.available ? aiHotQuery.data.items : []}
+                onReveal={handleMapReveal}
+                onLeave={leaveMap}
+                onSwitchCountry={handleMapSwitchCountry}
+                onOpenArticle={(item, channelId) => openArticle(item, { channelId })}
+                onOpenHotSource={handleMapOpenHotSource}
               />
             </Suspense>
-          </ErrorBoundary>
+          )}
+          {!spaceView && geoFocus && mapSnapshot.state === "GLOBAL" && (
+            <GeoCountryPanel
+              info={geoFocus}
+              onClose={() => { setGeoFocus(null); selectChannel("global"); }}
+              onAskAI={(prompt) => setAiAsk({ prompt, nonce: Date.now() })}
+              onReset={() => selectChannel("global")}
+            />
+          )}
           <button
             type="button"
             className="space-view-toggle"
@@ -1997,7 +2298,8 @@ export default function App() {
             {showRightPanel && (
               <FeedTabs current={feed} onSelect={setFeed} visibleCount={globalItems.length}
                 totalCount={globalChannel?.items.length ?? 0} topicCount={hotQuery.data?.length}
-                aiCount={aiSelectionQuery.data?.available ? aiSelectionQuery.data.items.length : undefined} />
+                aiCount={aiSelectionQuery.data?.available ? aiSelectionQuery.data.items.length : undefined}
+                hotCount={aiHotQuery.data?.available ? aiHotQuery.data.items.length : undefined} />
             )}
             <button
               className="icon-btn"
@@ -2112,32 +2414,45 @@ export default function App() {
             </section>
           )}
           {showRightPanel && (
-            <>
-              <section className="feed-panel" role="tabpanel" id="x-panel"
-                aria-labelledby="x-tab" hidden={feed !== "x"}>
-                {feed === "x" && (
-                  <ErrorBoundary label="X 实时动态" fallback={
-                    <div className="empty" role="status">X 实时动态暂时不可用，原有新闻与地球功能不受影响。</div>
-                  }>
-                    <Suspense fallback={<div className="empty">正在加载 X 实时动态…</div>}>
-                      <XFeedPanel />
-                    </Suspense>
-                  </ErrorBoundary>
-                )}
-              </section>
-              <section className="feed-panel" role="tabpanel" id="ai-panel"
-                aria-labelledby="ai-tab" hidden={feed !== "ai"}>
-                <div className="ai-scroll">
-                  <AiSelectionPanel
-                    data={aiSelectionQuery.data}
-                    isLoading={aiSelectionQuery.isLoading}
-                    isError={aiSelectionQuery.isError}
-                    onRetry={() => void aiSelectionQuery.refetch()}
-                    onOpen={openAiSelectionItem}
-                  />
-                </div>
-              </section>
-            </>
+            <section className="feed-panel" role="tabpanel" id="ai-panel"
+              aria-labelledby="ai-tab" hidden={feed !== "ai"}>
+              <div className="ai-scroll">
+                <AiSelectionPanel
+                  data={aiSelectionQuery.data}
+                  isLoading={aiSelectionQuery.isLoading}
+                  isError={aiSelectionQuery.isError}
+                  onRetry={() => void aiSelectionQuery.refetch()}
+                  onOpen={openAiSelectionItem}
+                />
+              </div>
+            </section>
+          )}
+          {showRightPanel && (
+            <section className="feed-panel" role="tabpanel" id="hot-panel"
+              aria-labelledby="hot-tab" hidden={feed !== "hot"}>
+              <div className="ai-scroll">
+                <AiHotBoard
+                  data={aiHotQuery.data}
+                  isLoading={aiHotQuery.isLoading}
+                  isError={aiHotQuery.isError}
+                  onRetry={() => void aiHotQuery.refetch()}
+                />
+              </div>
+            </section>
+          )}
+          {showRightPanel && (
+            <section className="feed-panel" role="tabpanel" id="x-panel"
+              aria-labelledby="x-tab" hidden={feed !== "x"}>
+              {feed === "x" && (
+                <ErrorBoundary label="X 实时动态" fallback={
+                  <div className="empty" role="status">X 实时动态暂时不可用，原有新闻与地球功能不受影响。</div>
+                }>
+                  <Suspense fallback={<div className="empty">正在加载 X 实时动态…</div>}>
+                    <XFeedPanel />
+                  </Suspense>
+                </ErrorBoundary>
+              )}
+            </section>
           )}
         </GlassCard>
       </div>
@@ -2258,6 +2573,11 @@ export default function App() {
                 <UiIcon name="close" />
               </button>
             </div>
+            {CHANNEL_TO_ISO[renderDetailChannel.id] && (
+              <div className="detail-briefing-wrap">
+                <AiBriefingBlock iso={CHANNEL_TO_ISO[renderDetailChannel.id]} />
+              </div>
+            )}
             <ol className="detail-list">
               {detailItems.length === 0 && (
                 <li className="empty">当前筛选下无条目（筛后 0 / 共 {detailFilterResult.total} 篇）

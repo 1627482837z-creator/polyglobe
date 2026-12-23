@@ -30,6 +30,8 @@ import { surfaceSize } from "./earthQuality";
 import compactCloudsUrl from "./clouds-2002-768.webp?url";
 import { decodeLandMask, isLandCell, LAND_MASK_W, LAND_MASK_H } from "./landMask";
 import { clusterThresholds, collisionPadding, fitDistance, labelVisibility } from "./labelVisibility";
+import { focusDistanceFor, getCountry, ISO_TO_CHANNEL, lookupCountryAt } from "./geo";
+import { createGeoOverlay, type GeoOverlay } from "./globeGeoLayer";
 
 const SpaceConsole = lazy(() => import("./LunarConsole").catch(() => ({
   // A failed optional chunk must not unmount the globe and its saved news pose.
@@ -67,8 +69,20 @@ export type GlobeProps = {
   onHemisphere?: (ids:string[])=>void;
   channels: GlobeChannel[];
   selectedId: string | null;
-  /** 变化时地球转到该国家（{id, nonce}，nonce 用于重复定位同一国家） */
-  focus: { id: string; nonce: number } | null;
+  /** 变化时地球转到该国家（{id, nonce}，nonce 用于重复定位同一国家）。
+      可选 lat/lon/distance：按经纬度与自定义相机距离聚焦（任意国家/行政区）；
+      hold=false 时聚焦结束后不延长 12 秒保持期。 */
+  focus: { id: string; nonce: number; lat?: number; lon?: number; distance?: number; fit?: boolean; span?: number; area?: number; hold?: boolean } | null;
+  /** 当前高亮的国家（Natural Earth ADM0_A3）；同时驱动边界高亮、行政区/城市叠加、局部高清层 */
+  geoCode?: string | null;
+  /** 点击陆地但该国没有独立新闻频道时回调（命中频道时仍走 onSelect） */
+  onCountryClick?: (hit: { code: string; name: string; lat: number; lon: number }) => void;
+  /** 双引擎地图：任意国家陆地点击统一入口（优先于旧的频道/无频道分流，由 App 决定进入地图并同步频道） */
+  onCountryActivate?: (hit: { code: string; name: string; lat: number; lon: number }) => void;
+  /** 双引擎地图：用户手动滚轮/捏合放大到国家级阈值时回调（只在 GLOBAL 使用） */
+  onZoomNear?: (hit: { code: string; name: string; lat: number; lon: number }) => void;
+  /** 双引擎地图接管时暂停 Three.js 渲染循环（保留场景状态，返回时恢复） */
+  paused?: boolean;
   layers: GlobeLayers;
   spaceView?: boolean;
   solarSource?: SolarSource;
@@ -94,7 +108,7 @@ export type GlobeProps = {
 
 const RADIUS = 2;
 const MAX_PITCH = 1.15; // ±66°，与原项目一致
-const MIN_DIST = 3.4;
+const MIN_DIST = 2.08;
 const MAX_DIST = 12;
 
 // ---- 2.0 第四阶段：交互与动画调参（全部集中此处，便于真机手感微调）----
@@ -140,9 +154,9 @@ const TIER_UP_STREAK = 10; // 升档：连续 10 秒处在更高档位区间（�
 // 窄屏 fit 距离与标签可见性纯逻辑见 labelVisibility.ts（手机端标签专项：
 // 聚合阈值随 fit 缩放、球边误杀修复、碰撞间距随屏宽收紧）。
 
-// 窄屏初始距离仍适配整球，允许主动捏合到区域视图。
-function minZoomDist(aspect: number): number {
-  return Math.max(MIN_DIST,fitDistance(aspect)*.5);
+// POLYGLOBE AI：允许主动拉近到省级/城市级（原为 fit*0.5，桌面端 3.0 无法看清 10° 以内的小国）。
+function minZoomDist(_aspect: number): number {
+  return MIN_DIST;
 }
 
 /**
@@ -396,7 +410,7 @@ function tryBlueMarble(map: THREE.CanvasTexture, size: number, wake: () => void,
   };
 }
 
-export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, layers, spaceView = false, solarSource = "model", auroraStatus, onAuroraStatus, onSolarSource, iss, rotationSpeed = 1, detailOpen = false, readerOpen = false, onSelect, onEmptyClick, onHover, onQualityTier }: GlobeProps) {
+export default function Globe({ controls, initialView, highlight, onHemisphere, channels, selectedId, focus, geoCode = null, layers, spaceView = false, solarSource = "model", auroraStatus, onAuroraStatus, onSolarSource, iss, rotationSpeed = 1, detailOpen = false, readerOpen = false, paused = false, onSelect, onEmptyClick, onCountryClick, onCountryActivate, onZoomNear, onHover, onQualityTier }: GlobeProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const skyHint = useRef<HTMLSpanElement>(null);
   // R-11：WebGL 初始化失败（无 WebGL2/驱动异常）时，effect 里抛错不会被
@@ -431,6 +445,11 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       startX: number; startY: number; targetX: number; targetY: number; startTime: number;
       /** 本次聚焦的时长（毫秒），聚焦请求时按起止角距离算好，动画循环只读它 */
       duration: number;
+      /** POLYGLOBE AI：聚焦同时插值相机距离（未给时为 undefined，保持旧行为） */
+      startDist?: number;
+      targetDist?: number;
+      /** 聚焦结束后是否保持 12 秒不自动旋转（undefined 时按 selectedId 旧规则） */
+      hold?: boolean;
     } | null;
     /** 拖动惯性（2.0 第四阶段，I1）：释放时的角速度（rad/s），每帧指数衰减；
         为 null 表示无惯性。写入方唯一：animate 里的惯性分支。
@@ -531,8 +550,19 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     selMarker: THREE.Sprite | null;
     raf: number;
   } | null>(null);
-  const propsRef = useRef({ channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, readerOpen, onSelect, onEmptyClick, onHover, onQualityTier });
-  propsRef.current = { channels, selectedId, focus, layers, iss, rotationSpeed, detailOpen, readerOpen, onSelect, onEmptyClick, onHover, onQualityTier };
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+  const propsRef = useRef({ channels, selectedId, focus, geoCode, layers, iss, rotationSpeed, detailOpen, readerOpen, paused, onSelect, onEmptyClick, onCountryClick, onCountryActivate, onZoomNear, onHover, onQualityTier });
+  propsRef.current = { channels, selectedId, focus, geoCode, layers, iss, rotationSpeed, detailOpen, readerOpen, paused, onSelect, onEmptyClick, onCountryClick, onCountryActivate, onZoomNear, onHover, onQualityTier };
+
+  // 双引擎地图：paused 切换时不销毁 Three.js 场景；暂停时停掉 rAF，恢复时重绘一帧。
+  useEffect(() => {
+    const st = stateRef.current as { dirty?: boolean } | null;
+    if (!paused) {
+      if (st) st.dirty = true;
+      invalidate.current();
+    }
+  }, [paused]);
 
   // ---- 初始化场景（只一次）----
   useEffect(() => {
@@ -561,7 +591,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     mount.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 100);
+    const camera = new THREE.PerspectiveCamera(42, width / height, 0.04, 100);
     camera.position.set(0, 0, fitDistance(width / height));
 
     const group = new THREE.Group();
@@ -872,7 +902,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       labelGroup,
       arcGroup,
       issGroup,
-      focusAnim: null as { startX: number; startY: number; targetX: number; targetY: number; startTime: number; duration: number } | null,
+      focusAnim: null as { startX: number; startY: number; targetX: number; targetY: number; startTime: number; duration: number; startDist?: number; targetDist?: number; hold?: boolean } | null,
       inertia: null as { vx: number; vy: number } | null,
       targetDist: fitDistance(width / height),
       dragVel: { x: 0, y: 0 },
@@ -940,8 +970,45 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       hoverSlow: false,
       selMarker: null as THREE.Sprite | null,
       raf: 0,
+      // 双引擎地图：仅用户手动放大到国家级阈值时触发一次进入地图（拉远后重新武装）
+      zoomIntent: 0,
+      zoomTriggerArmed: true,
     };
     stateRef.current = st;
+
+    // POLYGLOBE AI：地理叠加层（国界高亮 / 一级行政区 / 城市 / 局部高清影像）。
+    // 局部高清层复用地球同一套 onBeforeCompile 着色器与 uniform（昼夜/云影/夜灯一致）。
+    const geoOverlay: GeoOverlay = createGeoOverlay({
+      radius: RADIUS,
+      invalidate: () => invalidate.current(),
+      makeDetailMaterial: (tex) => {
+        const m = new THREE.MeshPhongMaterial({
+          map: tex,
+          specularMap: globeMat.specularMap,
+          normalMap: globeMat.normalMap,
+          normalScale: globeMat.normalScale?.clone(),
+          shininess: globeMat.shininess,
+          specular: globeMat.specular?.clone(),
+          transparent: true,
+          depthWrite: false,
+        });
+        // 局部高清层与底图共用同一套地球着色器；夜间（白天因子→0）让细节层淡出，
+        // 交给夜灯/夜景贴图表现，避免白天卫星影像在夜侧形成一个亮矩形。
+        // 单独 cacheKey → 独立 program（按 uv 采样方式不同不影响结果，只多一个变体）。
+        m.customProgramCacheKey = () => (thinAir ? "polyglobe-globe-detail-thin" : "polyglobe-globe-detail");
+        m.onBeforeCompile = function (shader) {
+          globeMat.onBeforeCompile!.call(this, shader, renderer);
+          shader.fragmentShader = shader.fragmentShader.replace(
+            "#include <opaque_fragment>",
+            "diffuseColor.a *= smoothstep(.06, .62, dayF);\n          #include <opaque_fragment>",
+          );
+        };
+        return m;
+      },
+    });
+    geoOverlay.setCountry(propsRef.current.geoCode ?? null);
+    group.add(geoOverlay.group);
+    (st as unknown as { geoOverlay: GeoOverlay }).geoOverlay = geoOverlay;
     if(initialView){
       group.rotation.set(initialView.lat*Math.PI/180,-initialView.lon*Math.PI/180,0);
       st.targetDist=camera.position.z=THREE.MathUtils.clamp(initialView.z,minZoomDist(camera.aspect),MAX_DIST);
@@ -982,6 +1049,51 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     // 生产构建中 import.meta.env.DEV 为 false，分支会被 Vite 消除，不进线上包。
     if (import.meta.env.DEV) {
       (window as unknown as { __POLYGLOBE_GLOBE__?: unknown }).__POLYGLOBE_GLOBE__ = st;
+    }
+    // 双引擎验收辅助（仅 DEV）：把经纬度投影到页面 client 坐标，供真实鼠标点击测试使用。
+    if (import.meta.env.DEV) {
+      const dbg = st as unknown as Record<string, unknown>;
+      dbg.projectLatLon = (lat: number, lon: number) => {
+        const latR = (lat * Math.PI) / 180;
+        const lonR = (lon * Math.PI) / 180;
+        const p = new THREE.Vector3(
+          RADIUS * Math.cos(latR) * Math.sin(lonR),
+          RADIUS * Math.sin(latR),
+          RADIUS * Math.cos(latR) * Math.cos(lonR),
+        );
+        p.applyQuaternion(group.quaternion).project(camera);
+        const rect = mount.getBoundingClientRect();
+        const x = rect.left + ((p.x + 1) / 2) * rect.width;
+        const y = rect.top + ((1 - p.y) / 2) * rect.height;
+        const localFront = new THREE.Vector3(0, 0, 1).applyQuaternion(group.quaternion.clone().invert()).dot(
+          new THREE.Vector3(Math.cos(latR) * Math.sin(lonR), Math.sin(latR), Math.cos(latR) * Math.cos(lonR)),
+        );
+        return { x, y, front: localFront > 0.15 };
+      };
+      dbg.lookAtLatLon = (lat: number, lon: number, dist?: number) => {
+        st.focusAnim = null;
+        st.inertia = null;
+        group.rotation.x = THREE.MathUtils.clamp((lat * Math.PI) / 180, -MAX_PITCH, MAX_PITCH);
+        group.rotation.y = (-lon * Math.PI) / 180;
+        if (dist !== undefined) {
+          const d = THREE.MathUtils.clamp(dist, minZoomDist(camera.aspect), MAX_DIST);
+          st.targetDist = camera.position.z = d;
+        }
+        st.zoomTriggerArmed = true;
+        st.zoomIntent = 0;
+        st.dirty = true;
+        invalidate.current();
+        return true;
+      };
+      dbg.getZoomState = () => ({
+        targetDist: st.targetDist,
+        cameraZ: camera.position.z,
+        zoomIntent: st.zoomIntent,
+        armed: st.zoomTriggerArmed,
+        lat: THREE.MathUtils.radToDeg(group.rotation.x),
+        lon: THREE.MathUtils.euclideanModulo(-group.rotation.y * 180 / Math.PI + 180, 360) - 180,
+        paused: pausedRef.current,
+      });
     }
 
 
@@ -1209,6 +1321,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         const ratio=st.pinchDist/d;
         // 2.0 第四阶段（I2）：捏合只改缩放目标值，实际距离由 animate 插值逼近，
         // 与滚轮走同一目标值、同一钳制；下限取 max(MIN_DIST, 窄屏 fitDistance)。
+        st.zoomIntent = ratio < 0.995 ? 1 : ratio > 1.005 ? -1 : 0;
         const minD = minZoomDist(st.camera.aspect);
         st.targetDist = THREE.MathUtils.clamp(st.targetDist * ratio, minD, MAX_DIST);
         st.pinchDist = d;
@@ -1260,12 +1373,13 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     const pickChannelAt = (
       clientX: number,
       clientY: number,
-    ): { id: string; x: number; y: number } | null => {
+      maxTol?: number,
+    ): { id: string; x: number; y: number; d: number } | null => {
       const rect = el.getBoundingClientRect();
       const p = propsRef.current;
-      let best: { id: string; x: number; y: number } | null = null;
+      let best: { id: string; x: number; y: number; d: number } | null = null;
       // 2.0 第四阶段（I7）：命中容差按相机距离与 DPR 自适应，不再固定 36px。
-      let bestD = pickTolerance(st.camera.position.z, window.devicePixelRatio || 1);
+      let bestD = maxTol ?? pickTolerance(st.camera.position.z, window.devicePixelRatio || 1);
       for (const ch of p.channels) {
         if(!p.layers.markers&&!p.layers.labels) return null;
         if(clusterRef.current && ch.id!==p.selectedId && isEuropeCluster(ch.lat,ch.lon)) continue;
@@ -1280,7 +1394,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           const d = Math.hypot(clientX - sx, clientY - sy);
           if (d < bestD) {
             bestD = d;
-            best = { id: ch.id, x: sx, y: sy };
+            best = { id: ch.id, x: sx, y: sy, d };
           }
         }
       }
@@ -1389,9 +1503,45 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
             return;
           }
         }
-        // 点击（非拖动）：点中则打开国家，点中空白球面则回到全球综合
+        // 点击（非拖动）判定顺序：
+        // ① 先射线求交球面 → 经纬度 → 国界多边形（点击任意国家都能识别该国）；
+        // ② 频道标记/标签仍可点：点击落在标记/标签上（≤24px）时优先选频道；
+        //    海面点击回退到旧的“最近频道容差”命中，否则 onEmptyClick。
+        const rect = el.getBoundingClientRect();
+        const rc = new THREE.Raycaster();
+        rc.setFromCamera(
+          new THREE.Vector2(
+            ((e.clientX - rect.left) / rect.width) * 2 - 1,
+            -((e.clientY - rect.top) / rect.height) * 2 + 1,
+          ),
+          camera,
+        );
+        const point = rc.ray.intersectSphere(new THREE.Sphere(new THREE.Vector3(), RADIUS), new THREE.Vector3());
+        let country: ReturnType<typeof lookupCountryAt> = null;
+        let lat = 0, lon = 0;
+        if (point) {
+          const local = point.clone().applyQuaternion(group.quaternion.clone().invert());
+          lat = THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(local.y / RADIUS, -1, 1)));
+          lon = THREE.MathUtils.radToDeg(Math.atan2(local.x, local.z));
+          country = lookupCountryAt(lat, lon);
+        }
         const hit = pickChannelAt(e.clientX, e.clientY);
-        if (hit) {
+        const aimedMarker = !!hit && hit.d <= 24;
+        if (country) {
+          const cid = ISO_TO_CHANNEL[country.id];
+          if (aimedMarker && hit!.id !== cid && hit!.id !== "global") {
+            propsRef.current.onSelect(hit!.id);
+          } else if (!spaceViewRef.current && propsRef.current.onCountryActivate) {
+            // 双引擎地图：点击任意国家陆地统一进入 MapLibre，由 App 同步频道/面板
+            propsRef.current.onCountryActivate({ code: country.id, name: country.name, lat, lon });
+          } else if (cid && propsRef.current.channels.some((c) => c.id === cid)) {
+            propsRef.current.onSelect(cid);
+          } else if (propsRef.current.onCountryClick) {
+            propsRef.current.onCountryClick({ code: country.id, name: country.name, lat, lon });
+          } else {
+            propsRef.current.onEmptyClick?.();
+          }
+        } else if (hit) {
           propsRef.current.onSelect(hit.id);
         } else {
           propsRef.current.onEmptyClick?.();
@@ -1421,6 +1571,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? el.clientHeight : 1;
       const ticks = THREE.MathUtils.clamp(e.deltaY * unit / 100, -2, 2);
       if (tour.active) { tour.zoomBy(Math.exp(-ticks*.12)); return; }
+      st.zoomIntent = ticks < 0 ? 1 : ticks > 0 ? -1 : 0;
       setAnchor(e.clientX,e.clientY); invalidate.current();
       // 2.0 第四阶段（I2）：滚轮只改缩放目标值，实际距离由 animate 插值逼近，
       // 与捏合走同一目标值、同一钳制；下限取 max(MIN_DIST, 窄屏 fitDistance)。
@@ -1752,6 +1903,12 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     };
     const animate = (time?: number) => {
       st.raf=0;
+      // 双引擎地图接管期间：完全停帧（不渲染、不采样、不调度 rAF），保留场景与相机状态。
+      // 返回 GLOBAL 时由 paused effect 置 dirty 并调用 invalidate 恢复。
+      if (pausedRef.current) {
+        st.dirty = true;
+        return;
+      }
       if (opening && !ready) return;
       // A resize can still arrive between the warm render and the first shot.
       if (opening && start < 0) applyViewport();
@@ -1856,7 +2013,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       // （滚轮/捏合/onResize 只改 targetDist），每帧指数插值逼近目标值；
       // 减速模式下直接贴合，不插值。误差小于 ZOOM_SNAP 时贴合，避免渐近抖动。
       const zoomDz = st.targetDist - st.camera.position.z;
-      const zooming = !opening && !explore && Math.abs(zoomDz) > ZOOM_SNAP;
+      const zooming = !opening && !explore && !st.focusAnim && Math.abs(zoomDz) > ZOOM_SNAP;
       if (zooming) {
         if (st.reducedMotion) {
           st.camera.position.z = st.targetDist;
@@ -1905,14 +2062,24 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         const from = focusPoint.copy(focusFrom).applyQuaternion(focusStep.identity().slerp(focusArc, e));
         group.rotation.x=THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(from.y,-1,1)),-MAX_PITCH,MAX_PITCH);
         group.rotation.y=-Math.atan2(from.x,from.z);
+        // POLYGLOBE AI：聚焦时同步插值相机距离（国家面积自适应缩放）
+        if (anim.startDist !== undefined && anim.targetDist !== undefined) {
+          const zd = anim.startDist + (anim.targetDist - anim.startDist) * e;
+          st.targetDist = zd;
+          st.camera.position.z = zd;
+        }
         if (t >= 1) {
           st.group.rotation.x = anim.targetX;
           st.group.rotation.y = anim.targetY;
+          if (anim.targetDist !== undefined) {
+            st.targetDist = anim.targetDist;
+            st.camera.position.z = anim.targetDist;
+          }
           st.focusAnim = null;
           // 聚焦到具体国家后保持 12 秒不动（不要刚转过去就把国家转走）；
           // 回到全球综合总览不设保持，空闲即恢复旋转
           // （2.0 第四阶段，I4：旧值 20 秒）
-          if (p.selectedId !== null && p.selectedId !== "global") {
+          if (anim.hold ?? (p.selectedId !== null && p.selectedId !== "global")) {
             st.holdUntil = now + HOLD_AFTER_FOCUS_MS;
           }
         }
@@ -1947,6 +2114,30 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         now > st.holdUntil
       ) {
         st.group.rotation.y += dt * frame.spin * 0.03 * (p.rotationSpeed ?? 1) * (st.hoverSlow ? 0.2 : 1);
+      }
+      // 双引擎地图：仅在 GLOBAL 且用户手动放大到国家级阈值（距离 ≤ 4.6）时触发一次进入。
+      // 拉远回全球（>5.8）后重新武装；点击进入仍走 onCountryActivate，不依赖此路径。
+      if (!spaceViewRef.current && p.onZoomNear && !opening && !explore) {
+        if (st.targetDist > 5.8) st.zoomTriggerArmed = true;
+        if (
+          st.zoomTriggerArmed &&
+          st.zoomIntent > 0 &&
+          !st.focusAnim &&
+          !st.inertia &&
+          st.targetDist <= 4.6 &&
+          camera.position.z <= 5.15
+        ) {
+          const frontLocal = new THREE.Vector3(0, 0, 1).applyQuaternion(group.quaternion.clone().invert());
+          const lat = THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(frontLocal.y, -1, 1)));
+          const lon = THREE.MathUtils.radToDeg(Math.atan2(frontLocal.x, frontLocal.z));
+          const country = lookupCountryAt(lat, lon);
+          if (country) {
+            st.zoomTriggerArmed = false;
+            st.zoomIntent = 0;
+            st.targetDist = camera.position.z;
+            p.onZoomNear({ code: country.id, name: country.name, lat, lon });
+          }
+        }
       }
       // 空闲停渲（2026-12-11 修）：只有本帧在动（聚焦/拖动/惯性/缩放插值/自转）
       // 或场景变脏（数据重建/缩放/尺寸变化）时才更新标签与弧线并渲染；
@@ -2105,6 +2296,9 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         }
         heat.tick(now,showHeat?particleRatio*frame.markers:0,!!(st.focusAnim||st.hoverSlow||modalOpen||targetDetail),renderer.getPixelRatio());
         lastTick=tick;
+        // 近景（拉近到国家/省域尺度）时，远景用的频道光点标记会放大成色块并遮挡
+        // 国界/省名，按相机距离渐隐，交给国界高亮 + 地名标签表达选中态。
+        const markerNearFade = st.reducedMotion ? 1 : THREE.MathUtils.smoothstep(st.camera.position.length(), 3.05, 4.4);
         for(const child of markerGroup.children){
           const sprite=child as THREE.Sprite;
           const id=sprite.userData.channelId;
@@ -2112,8 +2306,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           const facing=_tmpV1.copy(sprite.position).normalize().applyEuler(group.rotation).z;
           const opacity=id==="__europe_cluster"?1-region:sprite.userData.grouped?region:1;
           sprite.userData.alpha??=sprite.material.opacity;
-          sprite.material.opacity=frame.markers*opacity*sprite.userData.alpha;
-          sprite.visible=frame.markers>0 && facing>0 && opacity>.02;
+          sprite.material.opacity=frame.markers*opacity*sprite.userData.alpha*markerNearFade;
+          sprite.visible=frame.markers>0 && facing>0 && opacity>.02 && markerNearFade>.02;
           sprite.material.color.setScalar(selected?2.2:1);
           if(sprite.userData.size) sprite.scale.setScalar(sprite.userData.size*(selected?1.65:1));
         }
@@ -2127,6 +2321,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           const bs = 0.24 + 0.035 * Math.sin(now / 420);
           st.selMarker.scale.set(bs, bs, 1);
         }
+        geoOverlay.update(st.camera, group.quaternion, now, viewportWidth, viewportHeight);
         st.renderer.render(st.scene, st.camera);
         if(st.perfDebug.enabled){
           const pd=st.perfDebug;
@@ -2393,6 +2588,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       st.labelCache.forEach((t) => t.dispose());
       st.glowCache.forEach((t) => t.dispose());
       st.issLabelTex?.dispose();
+      geoOverlay.dispose();
       stateRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2645,11 +2841,20 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
   useEffect(() => {
     const st = stateRef.current;
     if (!st || !focus) return;
-    const ch = channels.find((c) => c.id === focus.id);
-    if (!ch) return;
-    const targetY = -THREE.MathUtils.degToRad(ch.lon);
+    let lat: number;
+    let lon: number;
+    if (typeof focus.lat === "number" && typeof focus.lon === "number") {
+      lat = focus.lat;
+      lon = focus.lon;
+    } else {
+      const ch = channels.find((c) => c.id === focus.id);
+      if (!ch) return;
+      lat = ch.lat;
+      lon = ch.lon;
+    }
+    const targetY = -THREE.MathUtils.degToRad(lon);
     const targetX = THREE.MathUtils.clamp(
-      THREE.MathUtils.degToRad(ch.lat),
+      THREE.MathUtils.degToRad(lat),
       -MAX_PITCH,
       MAX_PITCH,
     );
@@ -2662,23 +2867,46 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     dy = ((dy + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
     const targetYWrapped = startY + dy;
     // I5 守卫：拖动中不启动聚焦动画（轮询/重复触发也不抢旋转）；
-    // 已在目标附近且无进行中的动画，不重播（避免轮询反复续 holdUntil）。
+    // 已在目标附近（角度 <0.5° 且距离一致）且无进行中的动画，不重播。
     if (st.pointers.size) return;
-    if (!st.focusAnim && angularDistanceDeg(startX, startY, targetX, targetYWrapped) < 0.5) return;
+    // 距离：distance 显式给定 > fit 回整球 > 按国家角半径自适应 > 保持当前
+    const wantDist = focus.fit
+      ? fitDistance(st.camera.aspect)
+      : typeof focus.distance === "number"
+        ? THREE.MathUtils.clamp(focus.distance, MIN_DIST, MAX_DIST)
+        : typeof focus.span === "number" && typeof focus.area === "number"
+          ? focusDistanceFor({ span: focus.span, area: focus.area }, st.camera.aspect, { min: MIN_DIST, max: MAX_DIST, radius: RADIUS })
+          : null;
+    const nearAngle = angularDistanceDeg(startX, startY, targetX, targetYWrapped) < 0.5;
+    const nearDist = wantDist === null || Math.abs(wantDist - st.targetDist) < 0.03;
+    if (!st.focusAnim && nearAngle && nearDist) return;
     // 聚焦接管旋转：取消惯性，同一时刻只有一个旋转写入方。
     st.inertia = null;
+    const baseDuration = focusDurationFor(startX, startY, targetX, targetYWrapped);
+    const zoomExtra = wantDist === null ? 0 : Math.min(420, Math.abs(wantDist - st.camera.position.z) * 110);
     st.focusAnim = {
       startX,
       startY,
       targetX,
       targetY: targetYWrapped,
       startTime: performance.now(),
-      // 时长按本次角距离自适应：短途 400–600ms、跨半球约 1100ms，
-      // 上限 1200ms（见 focusDurationFor）
-      duration: focusDurationFor(startX, startY, targetX, targetYWrapped),
+      // 时长按本次角距离自适应（400–1200ms），叠加缩放幅度（≤420ms → 上限 1600ms）
+      duration: Math.min(1600, baseDuration + zoomExtra),
+      ...(wantDist === null ? {} : { startDist: st.camera.position.z, targetDist: wantDist }),
+      hold: focus.hold,
     };
     st.lastInteract = performance.now();
   }, [focus]);
+
+  // ---- POLYGLOBE AI：国家高亮 / 行政区 / 高清层随 geoCode 切换 ----
+  useEffect(() => {
+    const st = stateRef.current;
+    if (!st) return;
+    const overlay = (st as unknown as { geoOverlay?: GeoOverlay }).geoOverlay;
+    if (!overlay) return;
+    overlay.setCountry(geoCode ?? null);
+    invalidate.current();
+  }, [geoCode]);
 
   return <>
     <div ref={mountRef} className="globe-mount" aria-label={spaceView ? "深空天体观察" : "3D 地球"} />

@@ -18,6 +18,7 @@
     "@ui-sdk/react": "0.1.0-beta.13",
     "drizzle-orm": "^0.45.2",
     "linkedom": "^0.18.15",
+    "maplibre-gl": "^6.23.1",
     "node-cron": "^4.2.1",
     "react": "^19.2.5",
     "react-dom": "^19.2.5",
@@ -33,6 +34,7 @@
     "@types/react-dom": "^19.2.0",
     "@types/three": "^0.187.0",
     "@vitejs/plugin-react": "^5.0.0",
+    "playwright-core": "^1.66.1",
     "typescript": "^5.6.3",
     "vite": "^7.0.0"
   }

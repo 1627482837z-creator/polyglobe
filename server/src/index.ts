@@ -32,8 +32,11 @@ import { describeProxy, resolveProxyConfig } from "./rss";
 import { getIssPosition, refreshTleCache } from "./tle";
 
 import { dbFileExists, runMigrations } from "./db";
+import { admin1Text, geoDetailTile, geoMeta, validTileCoords } from "./geo";
 import { getXFeedPayload, getXStatusPayload, initXModule, startXCollector } from "./x";
 import { buildSelectionResponse, kickSelectionJob, liveKeysOf } from "./ai/selection";
+import { buildHotResponse, kickGroupingJob, type HotSnapshotChannel } from "./ai/grouping";
+import { buildBriefingResponse, type BriefingSnapshotChannel } from "./ai/briefing";
 
 const PORT = Number(process.env.PORT ?? 3000);
 const CLIENT_DIST = join(process.cwd(), "client", "dist");
@@ -137,8 +140,9 @@ function afterRefresh(result: Awaited<ReturnType<typeof refreshNews>>, attempt=0
   if (result.shared) return;
   clearTimeout(recoveryTimer);
   void scanVerifyQueue().catch(console.error);
-  // B2：刷新完成后在后台跑 AI 精选（不 await、不阻塞刷新响应；测试/关刷新时不触发）
+  // B2/B3：刷新完成后在后台跑 AI 精选与事件聚簇（不 await、不阻塞刷新响应；测试/关刷新时不触发）
   kickSelectionJob();
+  kickGroupingJob();
   const plan = recoveryPlan(result.failed,attempt);
   recoveryState = result.failed.length ? {channels:result.failed.map(f=>f.id),attempt,
     nextAt:plan ? new Date(Date.now()+plan.delayMs).toISOString() : null} : null;
@@ -536,7 +540,32 @@ const server = Bun.serve({
       if (pathname === "/api/currents-shadow" && req.method === "GET") {
         return json(await getCurrentsShadowComparison(db));
       }
-// ---- X 实时动态（独立 x.db；只读查询，绝不在请求路径调用 xdataapi/模型）----
+      // ---- POLYGLOBE AI：GIS 数据（Natural Earth 行政区 / NASA GIBS 局部高清瓦片）----
+      if (pathname.startsWith("/api/geo/admin1/") && req.method === "GET") {
+        const iso = decodeURIComponent(pathname.slice("/api/geo/admin1/".length)).toUpperCase();
+        const text = admin1Text(iso);
+        if (!text) return json({ error: "该国家暂无行政区数据" }, 404);
+        return new Response(text, {
+          headers: { "content-type": "application/json; charset=utf-8", "cache-control": "public, max-age=86400" },
+        });
+      }
+      if (pathname.startsWith("/api/geo/detail/") && req.method === "GET") {
+        const m = /^\/api\/geo\/detail\/(\d+)\/(\d+)\/(\d+)$/.exec(pathname);
+        if (!m) return json({ error: "瓦片参数错误" }, 400);
+        const [z, row, col] = [Number(m[1]), Number(m[2]), Number(m[3])];
+        if (!validTileCoords(z, row, col)) return json({ error: "瓦片坐标越界" }, 400);
+        const tile = await geoDetailTile(z, row, col);
+        if (!tile) return new Response("tile unavailable", { status: 502 });
+        return new Response(tile.body, {
+          headers: {
+            "content-type": tile.type,
+            "cache-control": "public, max-age=2592000, immutable",
+            "x-imagery-source": "NASA GIBS Blue Marble Shaded Relief and Bathymetry (Public Domain)",
+          },
+        });
+      }
+      if (pathname === "/api/geo/meta" && req.method === "GET") return json(geoMeta());
+      // ---- X 实时动态（独立 x.db；只读查询，绝不在请求路径调用 xdataapi/模型）----
       if (pathname === "/api/x/feed" && req.method === "GET") {
         const limitRaw = Number(url.searchParams.get("limit") ?? "100");
         const limit = Number.isFinite(limitRaw) ? Math.min(150, Math.max(1, Math.floor(limitRaw))) : 100;
@@ -553,6 +582,27 @@ const server = Bun.serve({
         const g = getGlobeData();
         const liveKeys = g.unchanged ? undefined : liveKeysOf(g.channels);
         return json(buildSelectionResponse(sqliteDb, { liveKeys, channel, limit }));
+      }
+      // ---- POLYGLOBE AI：事件聚簇 + 热度榜（B3，只读 ai_events/快照，绝不在请求路径调用模型）----
+      if (pathname === "/api/ai/hot" && req.method === "GET") {
+        const windowRaw = url.searchParams.get("window");
+        if (windowRaw !== null && Number(windowRaw) !== 48) {
+          return json({ error: "window 仅支持 48 小时" }, 400);
+        }
+        const limitRaw = Number(url.searchParams.get("limit") ?? "10");
+        const limit = Number.isFinite(limitRaw) ? Math.min(20, Math.max(1, Math.floor(limitRaw))) : 10;
+        const g = getGlobeData();
+        const channels = (g as { channels?: HotSnapshotChannel[] }).channels;
+        return json(buildHotResponse(sqliteDb, { channels, limit }));
+      }
+      // ---- POLYGLOBE AI：国家简报（B4，只读 ai_briefings；无记录诚实返回数据不足，不编造）----
+      if (pathname.startsWith("/api/ai/briefing/") && req.method === "GET") {
+        const raw = pathname.slice("/api/ai/briefing/".length);
+        if (!/^[A-Za-z]{3}$/.test(raw)) return json({ error: "iso 需为 3 位字母国家代码" }, 400);
+        const iso = raw.toUpperCase();
+        const g = getGlobeData();
+        const channels = (g as { channels?: BriefingSnapshotChannel[] }).channels;
+        return json(buildBriefingResponse(sqliteDb, iso, { channels }));
       }
       if (pathname === "/api/health" && req.method === "GET") {
         // 构建版本标记（2026-12-18 压测建议）：Railway 注入 commit SHA，
