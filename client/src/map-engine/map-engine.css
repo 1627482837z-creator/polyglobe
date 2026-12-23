@@ -1,0 +1,743 @@
+/* POLYGLOBE 双引擎地图 —— 深空科技风界面 */
+.map-engine {
+  position: absolute;
+  inset: 0;
+  z-index: 24;
+  opacity: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background: #030712;
+  transition: opacity 820ms cubic-bezier(0.4, 0, 0.2, 1);
+  color: #e2e8f0;
+  font-family: inherit;
+}
+
+.map-engine.revealed,
+.map-engine.active {
+  opacity: 1;
+}
+
+.map-engine.active {
+  pointer-events: auto;
+}
+
+.map-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.map-canvas .maplibregl-canvas {
+  outline: none;
+}
+
+/* MapLibre 控件深色化 */
+.map-engine .maplibregl-ctrl-group {
+  background: rgba(5, 12, 24, 0.86) !important;
+  border: 1px solid rgba(125, 211, 252, 0.24);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.map-engine .maplibregl-ctrl-group button + button {
+  border-top-color: rgba(125, 211, 252, 0.18);
+}
+
+.map-engine .maplibregl-ctrl-group button span {
+  filter: invert(0.92) hue-rotate(160deg);
+}
+
+.map-engine .maplibregl-ctrl-attrib {
+  background: rgba(4, 10, 20, 0.82) !important;
+  color: #9fb3c8;
+  border-radius: 8px;
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.map-engine .maplibregl-ctrl-attrib a {
+  color: #9fd8ff;
+}
+
+.map-engine .maplibregl-ctrl-attrib.maplibregl-compact {
+  min-height: 26px;
+}
+
+.map-engine .maplibregl-ctrl-scale {
+  background: rgba(4, 10, 20, 0.72);
+  border-color: rgba(125, 211, 252, 0.45);
+  color: #cbd5e1;
+  font-size: 10px;
+}
+
+/* 顶栏 */
+.map-topbar {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  right: 12px;
+  z-index: 6;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  pointer-events: none;
+}
+
+.map-topbar > * {
+  pointer-events: auto;
+}
+
+.map-btn,
+.map-chip,
+.map-title,
+.map-seg {
+  background: rgba(4, 11, 22, 0.84);
+  border: 1px solid rgba(125, 211, 252, 0.24);
+  border-radius: 10px;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+}
+
+.map-btn {
+  min-height: 32px;
+  padding: 5px 11px;
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: border-color 160ms ease, background 160ms ease, color 160ms ease;
+}
+
+.map-btn:hover,
+.map-btn:focus-visible {
+  border-color: rgba(103, 232, 249, 0.75);
+  color: #ffffff;
+  outline: none;
+}
+
+.map-btn.small {
+  min-height: 26px;
+  padding: 3px 9px;
+  font-size: 11px;
+}
+
+.map-back-btn {
+  color: #f0f9ff;
+  border-color: rgba(103, 232, 249, 0.5);
+  background: linear-gradient(135deg, rgba(8, 47, 73, 0.9), rgba(4, 11, 22, 0.9));
+}
+
+.map-title {
+  padding: 5px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.map-title strong {
+  font-size: 13px;
+  line-height: 1.2;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 180px;
+}
+
+.map-title span {
+  font-size: 8.5px;
+  letter-spacing: 0.12em;
+  color: #7dd3fc;
+  line-height: 1.2;
+}
+
+.map-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 4px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #bae6fd;
+  white-space: nowrap;
+}
+
+.map-chip-lod {
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.35);
+}
+
+.map-seg {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+}
+
+.map-seg button {
+  border: 0;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 9px;
+  min-height: 26px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.map-seg button.active {
+  background: rgba(34, 211, 238, 0.18);
+  color: #f0f9ff;
+  box-shadow: inset 0 0 0 1px rgba(103, 232, 249, 0.36);
+}
+
+.map-terrain-btn.active {
+  border-color: rgba(251, 191, 36, 0.65);
+  color: #fde68a;
+  background: rgba(69, 46, 8, 0.78);
+}
+
+.map-view-3d-btn.active {
+  border-color: rgba(34, 211, 238, 0.65);
+  color: #a5f3fc;
+  background: rgba(8, 47, 73, 0.82);
+  box-shadow: 0 0 14px rgba(34, 211, 238, 0.25);
+}
+
+/* 载入状态 */
+.map-loading {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 7;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 16px;
+  border-radius: 12px;
+  background: rgba(4, 11, 22, 0.9);
+  border: 1px solid rgba(103, 232, 249, 0.32);
+  color: #bae6fd;
+  font-size: 12px;
+  line-height: 1.5;
+  max-width: min(420px, calc(100% - 32px));
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+}
+
+.map-spinner {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border-radius: 50%;
+  border: 2px solid rgba(125, 211, 252, 0.28);
+  border-top-color: #67e8f9;
+  animation: map-spin 0.8s linear infinite;
+}
+
+@keyframes map-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* 告警条 */
+.map-alert {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  max-width: min(640px, calc(100% - 32px));
+  padding: 8px 11px;
+  border-radius: 10px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  background: rgba(4, 11, 22, 0.94);
+  border: 1px solid rgba(125, 211, 252, 0.3);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+
+.map-alert strong {
+  font-size: 12px;
+  color: #f8fafc;
+  white-space: nowrap;
+}
+
+.map-alert span {
+  color: #cbd5e1;
+  flex: 1 1 220px;
+}
+
+.map-alert.offline {
+  border-color: rgba(248, 113, 113, 0.55);
+}
+
+.map-alert.offline strong {
+  color: #fecaca;
+}
+
+.map-alert.warn {
+  border-color: rgba(251, 191, 36, 0.55);
+}
+
+.map-alert.warn strong {
+  color: #fde68a;
+}
+
+/* 新闻联动面板 */
+.map-news-panel {
+  position: absolute;
+  top: 66px;
+  left: 12px;
+  bottom: 54px;
+  z-index: 5;
+  width: clamp(270px, 32%, 350px);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: linear-gradient(160deg, rgba(4, 13, 26, 0.94), rgba(3, 9, 19, 0.9));
+  border: 1px solid rgba(125, 211, 252, 0.24);
+  border-radius: 14px;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  transition: width 220ms ease, bottom 220ms ease;
+}
+
+.map-news-panel.collapsed {
+  bottom: auto;
+  width: auto;
+  max-width: min(350px, calc(100% - 24px));
+}
+
+.map-panel-head {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 11px 12px 9px;
+  border-bottom: 1px solid rgba(125, 211, 252, 0.14);
+}
+
+.map-panel-title {
+  min-width: 0;
+  flex: 1;
+}
+
+.map-eyebrow {
+  display: block;
+  font-size: 9px;
+  letter-spacing: 0.11em;
+  color: #67e8f9;
+  font-weight: 700;
+  margin-bottom: 3px;
+}
+
+.map-panel-title h2 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.25;
+  color: #f8fafc;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.map-panel-title h2 em {
+  font-style: normal;
+  color: #fde68a;
+  font-weight: 600;
+}
+
+.map-panel-title p {
+  margin: 4px 0 0;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: #94a3b8;
+}
+
+.map-panel-toggle {
+  flex: none;
+  border: 1px solid rgba(125, 211, 252, 0.26);
+  background: rgba(8, 24, 42, 0.75);
+  color: #bae6fd;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: 7px;
+  padding: 4px 8px;
+  min-height: 26px;
+  cursor: pointer;
+}
+
+.map-panel-toggle:hover {
+  border-color: rgba(103, 232, 249, 0.7);
+  color: #fff;
+}
+
+.map-province-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 10px 0;
+  padding: 7px 8px;
+  border-radius: 9px;
+  background: rgba(120, 53, 15, 0.35);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  color: #fef3c7;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.map-province-bar strong {
+  color: #fde68a;
+}
+
+.map-province-bar small {
+  display: block;
+  margin-top: 2px;
+  color: #fcd34d;
+  font-size: 10px;
+  opacity: 0.9;
+}
+
+.map-clear-btn {
+  flex: none;
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  background: rgba(69, 26, 3, 0.55);
+  color: #fde68a;
+  font-size: 10px;
+  font-weight: 600;
+  border-radius: 6px;
+  padding: 3px 7px;
+  cursor: pointer;
+}
+
+.map-tabs {
+  flex: none;
+  display: flex;
+  gap: 4px;
+  padding: 8px 10px 6px;
+}
+
+.map-tabs button {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 4px 5px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: rgba(15, 30, 50, 0.45);
+  color: #94a3b8;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.map-tabs button span {
+  font-variant-numeric: tabular-nums;
+  font-size: 9.5px;
+  color: #67e8f9;
+}
+
+.map-tabs button.active {
+  background: rgba(34, 211, 238, 0.14);
+  border-color: rgba(103, 232, 249, 0.4);
+  color: #f0f9ff;
+}
+
+.map-news-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 8px 8px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(125, 211, 252, 0.36) transparent;
+}
+
+.map-news-item {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: left;
+  border: 1px solid transparent;
+  border-bottom-color: rgba(125, 211, 252, 0.1);
+  background: transparent;
+  color: #e2e8f0;
+  padding: 8px 6px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.map-news-item:hover,
+.map-news-item:focus-visible {
+  background: rgba(34, 211, 238, 0.08);
+  border-color: rgba(103, 232, 249, 0.22);
+  outline: none;
+}
+
+.map-news-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  font-size: 10px;
+  color: #7dd3fc;
+  line-height: 1.35;
+}
+
+.map-news-meta i {
+  font-style: normal;
+  display: inline-grid;
+  place-items: center;
+  min-width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  background: rgba(34, 211, 238, 0.16);
+  color: #a5f3fc;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.map-news-item strong,
+.map-hot-item strong {
+  font-size: 12.5px;
+  line-height: 1.48;
+  font-weight: 600;
+  color: #f1f5f9;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.map-hot-item {
+  padding: 9px 6px;
+  border-bottom: 1px solid rgba(125, 211, 252, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.map-hot-item p {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: #94a3b8;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.map-hot-sources {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.map-source-link {
+  border: 1px solid rgba(125, 211, 252, 0.24);
+  background: rgba(8, 24, 42, 0.7);
+  color: #9fd8ff;
+  font-size: 10px;
+  border-radius: 6px;
+  padding: 3px 7px;
+  cursor: pointer;
+}
+
+.map-source-link:hover {
+  border-color: rgba(103, 232, 249, 0.7);
+  color: #fff;
+}
+
+.map-empty {
+  padding: 18px 10px;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: #94a3b8;
+  text-align: center;
+}
+
+.map-panel-foot {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 11px 8px;
+  border-top: 1px solid rgba(125, 211, 252, 0.14);
+  font-size: 9.5px;
+  line-height: 1.45;
+  color: #7890a8;
+  background: rgba(2, 8, 17, 0.55);
+}
+
+.map-mobile-badge {
+  display: none;
+}
+
+/* 移动端：底部抽屉式新闻面板 + 紧凑顶栏 */
+@media (max-width: 720px) {
+  .map-topbar {
+    top: 7px;
+    left: 7px;
+    right: 7px;
+    gap: 5px;
+  }
+
+  .map-btn,
+  .map-chip,
+  .map-title,
+  .map-seg {
+    border-radius: 8px;
+  }
+
+  .map-btn {
+    min-height: 30px;
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+
+  .map-title {
+    padding: 4px 8px;
+    flex: 1 1 auto;
+    max-width: 118px;
+  }
+
+  .map-title strong {
+    font-size: 12px;
+    max-width: 100px;
+  }
+
+  .map-title span {
+    display: none;
+  }
+
+  .map-chip {
+    min-height: 28px;
+    padding: 3px 7px;
+    font-size: 10px;
+  }
+
+  .map-chip-proj {
+    display: none;
+  }
+
+  .map-seg button {
+    padding: 4px 7px;
+    min-height: 24px;
+    font-size: 10px;
+  }
+
+  .map-terrain-btn {
+    font-size: 10px;
+    padding-inline: 7px;
+  }
+
+  .map-view-3d-btn {
+    font-size: 10px;
+    padding-inline: 7px;
+  }
+
+  .map-news-panel {
+    top: auto;
+    left: 7px;
+    right: 7px;
+    bottom: 7px;
+    width: auto;
+    max-height: 42vh;
+    border-radius: 13px;
+  }
+
+  .map-news-panel.collapsed {
+    left: 7px;
+    right: 7px;
+    width: auto;
+    max-width: none;
+  }
+
+  .map-news-panel.collapsed .map-panel-title p {
+    display: none;
+  }
+
+  .map-news-panel.collapsed .map-panel-head {
+    border-bottom: 0;
+    padding: 8px 10px;
+  }
+
+  .map-panel-head {
+    padding: 9px 10px 7px;
+  }
+
+  .map-panel-title h2 {
+    font-size: 15px;
+  }
+
+  .map-news-list {
+    max-height: 24vh;
+  }
+
+  .map-panel-foot {
+    font-size: 9px;
+    padding: 5px 9px 6px;
+  }
+
+  .map-alert {
+    top: auto;
+    bottom: calc(42vh + 16px);
+    left: 7px;
+    right: 7px;
+    transform: none;
+    max-width: none;
+    font-size: 10.5px;
+    padding: 7px 9px;
+  }
+
+  .map-loading {
+    font-size: 11px;
+    padding: 9px 12px;
+    width: calc(100% - 28px);
+    max-width: 360px;
+  }
+
+  .map-engine .maplibregl-ctrl-bottom-right {
+    bottom: auto;
+    top: 94px;
+    right: 6px;
+  }
+
+  .map-engine .maplibregl-ctrl-bottom-right .maplibregl-ctrl-scale {
+    display: none;
+  }
+
+  .map-engine .maplibregl-ctrl-bottom-right .maplibregl-ctrl-attrib {
+    display: none;
+  }
+
+  .map-engine .maplibregl-ctrl-bottom-right .maplibregl-ctrl-attrib.maplibregl-compact {
+    display: block;
+    position: fixed;
+    right: 6px;
+    bottom: calc(42vh + 12px);
+    top: auto;
+  }
+}
