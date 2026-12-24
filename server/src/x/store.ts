@@ -415,6 +415,18 @@ export class XStore {
     return rows;
   }
 
+  summaryCandidatesByIds(now:number, ids:string[]):XSummaryCandidate[] {
+    const bounded=[...new Set(ids)].slice(0,4);
+    if(!bounded.length)return [];
+    return this.db.query(`
+      SELECT p.post_id AS postId,p.text,COALESCE(s.attempts,0) AS attempts
+      FROM x_posts p LEFT JOIN x_post_summaries s
+        ON s.post_id=p.post_id AND s.source_text=p.text AND s.version=?
+      WHERE p.post_id IN (${bounded.map(()=>"?").join(",")})
+        AND (s.post_id IS NULL OR (s.summary_json IS NULL AND s.attempts<2 AND s.retry_at>=0 AND s.retry_at<=?))
+    `).all(X_SUMMARY_VERSION,...bounded,now) as XSummaryCandidate[];
+  }
+
   saveSummary(c: XSummaryCandidate, value: XSummary | null, now: number, terminalRefusal = false): boolean {
     // 处理期间如正文改变，不把旧结果绑定到新内容。
     const result = this.db.query(`

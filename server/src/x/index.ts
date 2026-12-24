@@ -18,7 +18,7 @@ let twexLedger: XStore | null = null;
 let initError: string | null = null;
 let initialized = false;
 let summaryTimer: ReturnType<typeof setTimeout> | null = null;
-let summaryWorkerStatus: {checkedAt:string;reason:string;processed:number;accepted:number;route:string|null;retryAfterSec:number|null}|null = null;
+let summaryWorkerStatus: {checkedAt:string;reason:string;processed:number;accepted:number;route:string|null;retryAfterSec:number|null;rejections?:Record<string,number>;budgetWindow?:string;pinnedRetry?:boolean}|null = null;
 
 export async function translateXPost(input:unknown) {
   initXModule();
@@ -67,8 +67,8 @@ export function startXSummaryWorker(sqlite: Database, paused: () => boolean = ()
         const r=await worker.run();
         // Preserve the last actionable result during subsequent cooldown polling.
         if(r.reason!=="cooldown" || !summaryWorkerStatus)
-          summaryWorkerStatus={checkedAt:new Date().toISOString(),reason:r.reason??(r.processed?"ok":"idle"),processed:r.processed,accepted:r.accepted,route:r.route??null,retryAfterSec:r.retryAfterSec??null};
-        if(r.processed>0) console.log(`[x-ai] processed=${r.processed} accepted=${r.accepted} route=${r.route??"none"} reason=${r.reason??"ok"} attempts=${JSON.stringify(r.diagnostics??[])}`);
+          summaryWorkerStatus={checkedAt:new Date().toISOString(),reason:r.reason??(r.processed?"ok":"idle"),processed:r.processed,accepted:r.accepted,route:r.route??null,retryAfterSec:r.retryAfterSec??null,rejections:r.rejections,budgetWindow:r.budgetWindow,pinnedRetry:r.pinnedRetry};
+        if(r.processed>0) console.log(`[x-ai] processed=${r.processed} accepted=${r.accepted} route=${r.route??"none"} reason=${r.reason??"ok"} attempts=${JSON.stringify(r.diagnostics??[])} rejections=${JSON.stringify(r.rejections??{})} pinned=${!!r.pinnedRetry} usage=${JSON.stringify(r.usage??{})}`);
       } else {
         summaryWorkerStatus={checkedAt:new Date().toISOString(),reason:"paused",processed:0,accepted:0,route:null,retryAfterSec:null};
       }

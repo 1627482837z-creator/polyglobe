@@ -4,7 +4,7 @@ import { readFileSync,mkdtempSync,rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { XStore,buildXFeedPayload,type StoredXPost } from "./store";
-import { XSummaryWorker,validateSummary,cleanXText } from "./summary";
+import { XSummaryWorker,validateSummary,cleanXText,inspectSummary } from "./summary";
 import { AiGate } from "../ai/gate";
 import { aiChatJson } from "../ai/llm";
 import { z } from "zod";
@@ -347,4 +347,95 @@ test("valid Cloudflare siblings persist while missing output waits for single-it
   x.time.now+=75000;expect((await w.run()).accepted).toBe(1);
   expect(feed(x.store).items.every(i=>i.analysisState==="ready")).toBe(true);
  }finally{x.close();}
+});
+
+test("validation reports bounded categories, never raw evidence or ID values",()=>{
+ const p=post(0),c={postId:p.postId,text:p.text,attempts:0};
+ const r={postId:p.postId,summaryZh:fixtures[0].summary,nature:"事实陈述",basis:p.text};
+ for(const [patch,reason] of [
+   [{postId:2135000000000000000},"non_string_id"],[{postId:"bad"},"unknown_id"],
+   [{nature:"unknown"},"field_schema"],[{summaryZh:"太短"},"length"],
+   [{summaryZh:"美国航天局在帖文中表示发布新的月球影像。https://example.org"},"format"],
+   [{summaryZh:"This is a sufficiently long English sentence but not Chinese."},"language"],
+   [{basis:""},"evidence_empty"],[{basis:"NASA"},"evidence_length"],
+   [{basis:"Something not in the post"},"evidence_not_in_source"],
+   [{summaryZh:"美国航天局表示今天发布999张月球影像，原帖未提供相关照片的其他细节。"},"unsupported_number"],
+   [{nature:"信息不足",summaryZh:"美国航天局在今天发布了新的月球图片，图片内容与其他报道有关。"},"insufficient_label"],
+ ] as const)expect(inspectSummary({...r,...patch},c,"fixture",BASE)).toEqual({ok:false,reason});
+});
+
+test("split retry is pinned to rejected ID across restart and new arrivals, good sibling not repeated",async()=>{
+ const x=setup();try{
+   const e={...env,AI_API_KEY:"",CLOUDFLARE_ACCOUNT_ID:"0123456789abcdef0123456789abcdef",CLOUDFLARE_API_TOKEN:"fixture-cf"};
+   x.store.insertPost(post(0));x.store.insertPost(post(1));
+   let pass=0;const sent:string[][]=[];
+   const f=(async(url:any,init:any)=>{
+     const items=JSON.parse(JSON.parse(init.body).messages[1].content).items;
+     sent.push(items.map((i:any)=>i.postId));pass++;
+     if(pass===1){
+       const i=items[0];
+       return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({items:[
+         {postId:i.postId,summaryZh:fixtures[0].summary,nature:"事实陈述",basis:i.text},
+         {postId:items[1].postId,summaryZh:"太短",nature:"预测",basis:items[1].text},
+         {postId:123,summaryZh:"invalid"},{postId:"unknown"}
+       ]})}}]}),{status:200});
+     }
+     return x.fetchFn(url,init);
+   }) as typeof fetch;
+   const mk=()=>new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:f});
+   const first=await mk().run();
+   expect(first).toMatchObject({accepted:1,reason:"partial",rejections:{length:1,non_string_id:1,unknown_id:1}});
+   x.time.now+=75000;
+   x.store.insertPost({...post(2),createdAt:new Date(x.time.now).toISOString(),collectedAt:new Date(x.time.now).toISOString()});
+   const second=await mk().run();
+   expect(second).toMatchObject({accepted:1,reason:"ok",pinnedRetry:true});
+   expect(sent).toEqual([[post(0).postId,post(1).postId],[post(1).postId]]);
+   expect(feed(x.store).items.filter(i=>i.analysisState==="ready")).toHaveLength(2);
+   expect(x.sqlite.query("SELECT COUNT(*) n FROM ai_calls WHERE purpose='x_summary'").get()).toEqual({n:2});
+ }finally{x.close();}
+});
+
+test("edited pinned source is discarded rather than replayed under stale identity",async()=>{
+ const x=setup();try{
+   const e={...env,AI_API_KEY:"",CLOUDFLARE_ACCOUNT_ID:"0123456789abcdef0123456789abcdef",CLOUDFLARE_API_TOKEN:"fixture-cf"};
+   x.store.insertPost(post(0));x.store.insertPost(post(1));
+   x.setHandler(()=>[]);
+   const mk=()=>new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:x.fetchFn});
+   expect((await mk().run()).rejections).toEqual({missing_id:2});
+   x.time.now+=75000;
+   x.store.insertPost({...post(0,fixtures[2].text),collectedAt:new Date(x.time.now).toISOString()});
+   const second=await mk().run();
+   expect(second.pinnedRetry).toBe(true);
+   const items=JSON.parse(x.calls[1].messages[1].content).items;
+   expect(items).toEqual([{postId:post(1).postId,text:post(1).text}]);
+ }finally{x.close();}
+});
+
+test("providers with two zero-yield batches lose new-batch priority temporarily; no quota change",async()=>{
+ const x=setup();try{
+   const e={...env,GROQ_API_KEY:"fixture-groq"};
+   const routes:string[]=[];
+   for(let i=0;i<32;i++)x.store.insertPost(post(i));
+   const f=(async(url:any,init:any)=>{
+     routes.push(String(url));
+     if(String(url).includes("bigmodel"))return new Response(JSON.stringify({choices:[{message:{content:'{"items":[]}'}}]}),{status:200});
+     return x.fetchFn(url,init);
+   }) as typeof fetch;
+   const mk=()=>new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:f});
+   for(let i=0;i<5;i++){await mk().run();x.time.now+=75000;}
+   expect(routes.map(r=>r.includes("bigmodel")?"primary":"groq")).toEqual(["primary","groq","primary","groq","groq"]);
+   expect(x.sqlite.query("SELECT COUNT(*) n FROM ai_calls WHERE purpose='x_summary'").get()).toEqual({n:5});
+ }finally{x.close();}
+});
+
+test("X budget identifies hourly versus daily window and returns time remaining without calls",async()=>{
+ for(const [n,expected] of [[8,"hour"],[80,"day"]] as const){
+   const x=setup();try{
+     x.store.insertPost(post(0));
+     for(let i=0;i<n;i++)x.sqlite.query("INSERT INTO ai_calls(logical_key,purpose,model,prompt_version,attempt,state,created_at) VALUES(?,'x_summary','fixture','v',1,'failed',?)").run("budget-"+i,expected==="hour"?BASE:BASE-3600000);
+     const r=await x.worker.run();
+     expect(r).toMatchObject({reason:"x_share_budget",budgetWindow:expected,processed:0,accepted:0});
+     expect(r.retryAfterSec).toBeGreaterThan(0);expect(x.calls).toHaveLength(0);
+   }finally{x.close();}
+ }
 });
