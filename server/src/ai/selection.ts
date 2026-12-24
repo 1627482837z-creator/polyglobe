@@ -12,8 +12,8 @@ import { z } from "zod";
 import type { NewsItem } from "../schema";
 import { normalizeUrl } from "../rss";
 import { AiGate } from "./gate";
-import { aiConfig, type AiEnv } from "./config";
-import { aiChatJson, keyFingerprint, loadCircuit, type AiFailureKind } from "./llm";
+import { aiConfig, newsAiEnabled, newsAiRoutes, xProviderEnv, type NewsAiRoute, type AiEnv } from "./config";
+import { newsChatJson, keyFingerprint, loadCircuit, type AiFailureKind } from "./llm";
 import { budgetCheck, getBudget } from "./budget";
 import { authBlocked, circuitCheck } from "./circuit";
 import { sha256Hex, stableStringify } from "./receipts";
@@ -284,7 +284,7 @@ async function runSelectionJobInner(deps: SelectionJobDeps): Promise<SelectionJo
   const cfg = aiConfig(env);
   const zero = { batches: 0, processed: 0, accepted: 0, rejected: 0, missing: 0, selected: 0, reused: 0, blocked: 0 };
   // 未启用（无 Key / AI_ENABLED=false）：直接跳过，不读写 ai_analyses，不产生任何"已处理"记录
-  if (!cfg.enabled) return { status: "skipped", reason: "off", ...zero };
+  if (!newsAiEnabled(env)) return { status: "skipped", reason: "off", ...zero };
 
   let snapshot = deps.snapshot;
   if (!snapshot) {
@@ -320,7 +320,7 @@ async function runSelectionJobInner(deps: SelectionJobDeps): Promise<SelectionJo
       summary: c.summary,
       publishedAt: c.publishedAt,
     }));
-    const res = await aiChatJson(
+    const res = await newsChatJson(
       {
         purpose: "selection",
         identity: { pv: PROMPT_VERSION, items: batch.map((c) => [c.itemKey, c.contentHash]) },
@@ -401,6 +401,7 @@ export type AiSelectionItem = {
   evidence: string;
   analyzedAt: string;
   aiGenerated: true;
+  model?: string;
 };
 
 type AnalysisRow = {
@@ -417,6 +418,7 @@ type AnalysisRow = {
   countries_json: string;
   evidence_json: string;
   analyzed_at: number;
+  model?: string;
 };
 
 function parseJsonSafe<T>(raw: string, fallback: T): T {
@@ -460,6 +462,7 @@ export function readSelection(
       evidence: typeof ev.basis === "string" ? ev.basis : "",
       analyzedAt: new Date(r.analyzed_at).toISOString(),
       aiGenerated: true,
+      model: r.model || undefined,
     });
     if (out.length >= limit) break;
   }
@@ -475,29 +478,37 @@ export function latestAnalysesAt(sqlite: Database): number | null {
 
 export type SelectionModelState = "ok" | "busy" | "outage" | "budget" | "off" | "auth" | "refused";
 
+export type NewsModelStatus = {state:SelectionModelState;retryAfterSec?:number;route?:NewsAiRoute};
 export function selectionModelStatus(
-  sqlite: Database,
-  env: AiEnv = process.env,
-  now: number = Date.now(),
-): { state: SelectionModelState; retryAfterSec?: number } {
-  const cfg = aiConfig(env);
-  if (!cfg.enabled) return { state: "off" };
-  const state = loadCircuit(sqlite);
-  // 鉴权暂停（401/403）优先：被拒的 Key 在暂停期内不再发请求，换 Key 立即解除
-  const auth = authBlocked(state, keyFingerprint(cfg.apiKey), now);
-  if (auth.blocked) {
-    return {
-      state: auth.status === 401 ? "auth" : "refused",
-      retryAfterSec: Math.max(1, Math.ceil(auth.retryAfterMs / 1000)),
-    };
+  sqlite: Database, env: AiEnv = process.env, now: number = Date.now(),
+): NewsModelStatus {
+  const routes=newsAiRoutes(env);
+  if(!routes.length)return {state:"off"};
+  const cfg=aiConfig(env);
+  let first:NewsModelStatus|undefined;
+  for(const route of routes){
+    const active=route==="primary"?cfg:aiConfig(xProviderEnv(env,route));
+    const circuit=loadCircuit(sqlite,route==="primary"?undefined:"x:"+route);
+    const auth=authBlocked(circuit,keyFingerprint(active.apiKey),now);
+    let status:NewsModelStatus;
+    if(auth.blocked)status={state:auth.status===401?"auth":"refused",retryAfterSec:Math.max(1,Math.ceil(auth.retryAfterMs/1000))};
+    else {
+      const decision=circuitCheck(circuit,now);
+      if(!decision.allow)status={state:decision.kind,retryAfterSec:Math.max(1,Math.ceil(decision.retryAfterMs/1000))};
+      else {
+        const b=budgetCheck(sqlite,getBudget(sqlite,"global",cfg,env),now);
+        if(!b.ok)status={state:"budget",retryAfterSec:Math.max(1,Math.ceil(b.retryAfterMs/1000))};
+        else if(route==="openrouter" && (sqlite.query("SELECT COUNT(*) AS n FROM ai_calls WHERE model=? AND created_at>=?").get(active.model,Math.floor(now/86400000)*86400000) as {n:number}).n>=50)
+          status={state:"busy",retryAfterSec:Math.ceil((Math.floor(now/86400000)*86400000+86400000-now)/1000)};
+        else status={state:"ok"};
+      }
+    }
+    // never describe a rejected access/content permission as ready through a different route.
+    if(status.state==="refused" || status.state==="budget")return status;
+    if(status.state==="ok")return route==="primary"?status:{...status,route};
+    first??=status;
   }
-  const decision = circuitCheck(state, now);
-  if (!decision.allow) {
-    return { state: decision.kind, retryAfterSec: Math.max(1, Math.ceil(decision.retryAfterMs / 1000)) };
-  }
-  const b = budgetCheck(sqlite, getBudget(sqlite, "global", cfg, env), now);
-  if (!b.ok) return { state: "budget", retryAfterSec: Math.max(1, Math.ceil(b.retryAfterMs / 1000)) };
-  return { state: "ok" };
+  return first??{state:"off"};
 }
 
 export type SelectionResponse =
@@ -517,7 +528,7 @@ export type SelectionResponse =
       promptVersion: string;
       generatedAt: string | null;
       degraded: boolean;
-      status: { state: SelectionModelState; retryAfterSec?: number };
+      status: NewsModelStatus;
     };
 
 /** 组装 /api/ai/selection 响应：只读结果表 + 熔断/预算状态，不调用模型。 */
@@ -537,7 +548,7 @@ export function buildSelectionResponse(
   });
   const latest = latestAnalysesAt(sqlite);
   const base = {
-    model: cfg.model,
+    model: (sqlite.query("SELECT model FROM ai_analyses WHERE selected=1 ORDER BY analyzed_at DESC LIMIT 1").get() as {model:string}|null)?.model || cfg.model,
     promptVersion: PROMPT_VERSION,
     generatedAt: latest !== null ? new Date(latest).toISOString() : null,
   };
@@ -557,7 +568,7 @@ export function buildSelectionResponse(
     items,
     ...base,
     degraded: status.state !== "ok",
-    status: { state: status.state, ...(status.retryAfterSec ? { retryAfterSec: status.retryAfterSec } : {}) },
+    status,
   };
 }
 
@@ -593,7 +604,7 @@ function scheduleResume(job: Promise<SelectionJobResult>): void {
       resumeTimer = setTimeout(() => {
         resumeTimer = undefined;
         if (process.env.NODE_ENV === "test" || process.env.ENTRY_REFRESH === "off") return;
-        if (!aiConfig().enabled) return;
+        if (!newsAiEnabled()) return;
         scheduleResume(runSelectionJob());
       }, delay);
       resumeTimer.unref?.();
@@ -608,7 +619,7 @@ function scheduleResume(job: Promise<SelectionJobResult>): void {
  */
 export function kickSelectionJob(): void {
   if (process.env.NODE_ENV === "test" || process.env.ENTRY_REFRESH === "off") return;
-  if (!aiConfig().enabled) return;
+  if (!newsAiEnabled()) return;
   if (resumeTimer) {
     clearTimeout(resumeTimer);
     resumeTimer = undefined;

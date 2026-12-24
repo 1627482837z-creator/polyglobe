@@ -228,3 +228,8 @@
 @media (max-width: 640px) {
   .detail-briefing-wrap { padding: 0 12px 8px; }
 }
+
+/* AI panel sits on a light drawer, unlike the dark event cards. */
+html[data-theme="light"] .ai-panel-title { color: #075985; }
+html[data-theme="light"] .ai-panel-meta, html[data-theme="light"] .ai-panel-disclaimer { color: #475569; }
+html[data-theme="light"] .ai-panel-degraded { color: #854d0e; background: #fef3c7; border-color: #d6a32a; }

@@ -1,3 +1,4 @@
+import {modelStateNote} from "./modelStatus";
 /**
  * POLYGLOBE AI — 热点榜（B3）
  * 事件卡：中文一句话 + M 家独立来源 + 热度（48h 窗口 / 24h 半衰期 / ×10 展示）+ 国家标签；
@@ -123,7 +124,7 @@ export function AiHotBoard({
   const modeNote = data.mode === "rule"
     ? "当前展示规则聚合事件（标题相似 + 48 小时时间窗，至少 2 家独立来源）；模型未介入或暂不可用，不会强行并卡。"
     : data.degraded
-      ? "模型当前不可用，以下为最近一次成功的 AI 聚合事件；恢复后自动更新。"
+      ? `${modelStateNote(data.status)}，以下为最近一次成功的 AI 聚合事件；恢复后自动更新。`
       : "事件归组仅接受高置信度的同一次发生（SAME_OCCURRENCE）；同一事件的后续进展（SAME_STORY）不并入。";
 
   return (
@@ -138,6 +139,7 @@ export function AiHotBoard({
       {(data.mode === "rule" || data.degraded) && (
         <div className="ai-panel-degraded" role="status">{modeNote}</div>
       )}
+      {data.status.route && <p className="ai-panel-disclaimer">主模型暂不可用，后台可尝试备用模型（{data.status.route}）。生成时间为实际最近结果时间。</p>}
       <p className="ai-panel-disclaimer">
         {data.mode === "ai" && !data.degraded ? modeNote + " " : ""}
         热度按 48 小时窗口、24 小时半衰期、独立来源去重后 ×10 展示；事件卡仅汇总来源链接，不替代原文，标题与摘要标注 AI 来源。

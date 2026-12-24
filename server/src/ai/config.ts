@@ -122,3 +122,16 @@ export function xProviderEnv(env: AiEnv, provider: XAiProvider): AiEnv {
     AI_MODEL: provider === "groq" ? "qwen/qwen3.8-27b" : "openrouter/free",
   };
 }
+
+
+/** News fallback is confined to public snapshot metadata (selection and grouping). */
+export type NewsAiRoute = "primary" | XAiProvider;
+export function newsAiRoutes(env:AiEnv):NewsAiRoute[] {
+  const routes:NewsAiRoute[]=aiConfig(env).enabled?["primary"]:[];
+  if (env.AI_ENABLED?.trim().toLowerCase()==="false" || env.AI_NEWS_FALLBACK_ENABLED?.trim().toLowerCase()==="false") return routes;
+  const available=xAiProviders(env);
+  // Prefer the text-oriented alternatives. Cloudflare is last while its output quality is being evaluated.
+  for (const p of ["groq","openrouter","cloudflare"] as const) if(available.includes(p)) routes.push(p);
+  return routes;
+}
+export function newsAiEnabled(env:AiEnv=process.env):boolean {return newsAiRoutes(env).length>0;}

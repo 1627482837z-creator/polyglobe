@@ -524,3 +524,15 @@ describe("buildHotResponse：只读、规则回退、不可用说明、过期事
     expect(stale.reason).toBe("pending");
   });
 });
+test("hot grouping uses validated fallback after primary 429 without weakening merge criteria",async()=>{
+ const db=memDb();try{
+  const channels=jpPair();
+  const env={...ENV,GROQ_API_KEY:"fixture-groq"};
+  const {fn,calls}=mockFetch([()=>new Response("{}",{status:429}),()=>okResponse({pairs:[{id:"p1",relation:"SAME_OCCURRENCE",confidence:0.9}]})]);
+  const r=await runGroupingJob({sqlite:db,env,fetchFn:fn,now:()=>NOW,snapshot:{channels}});
+  expect(calls).toHaveLength(2);expect(r.merged).toBe(1);
+  const resp=buildHotResponse(db,{env,now:NOW,channels});
+  expect(resp.available).toBe(true);expect(resp.model).toBe("qwen/qwen3.8-27b");
+  if(resp.available){expect(resp.items[0]?.participants).toBe(2);expect(resp.status.route).toBe("groq");}
+ }finally{db.close();}
+});

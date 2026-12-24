@@ -18,7 +18,7 @@
  */
 import type { Database } from "bun:sqlite";
 import type { z } from "zod";
-import { aiConfig, xAiProviders, xProviderEnv, type AiConfig, type AiEnv, type XAiProvider } from "./config";
+import { aiConfig, xAiProviders, xProviderEnv, newsAiRoutes, type AiConfig, type AiEnv, type XAiProvider } from "./config";
 import {
   authBlocked,
   circuitCheck,
@@ -173,13 +173,16 @@ function isTimeoutError(err: unknown): boolean {
  * 发一次 JSON 模式模型调用。任何失败都返回 {ok:false, kind}，不抛异常（除数据库自身故障）。
  */
 export async function aiChatJson<S extends z.ZodType>(
-  opts: ChatJsonOpts<S>,
-  deps: AiDeps,
-  provider?: XAiProvider,
+  opts: ChatJsonOpts<S>, deps: AiDeps, provider?: XAiProvider,
+): Promise<AiCallResult<z.infer<S>>> {
+  if (provider && opts.purpose !== "x_summary") throw new Error("X summary provider only");
+  return callAiJson(opts,deps,provider);
+}
+
+async function callAiJson<S extends z.ZodType>(
+  opts: ChatJsonOpts<S>, deps: AiDeps, provider?: XAiProvider,
 ): Promise<AiCallResult<z.infer<S>>> {
   const env = deps.env ?? process.env;
-  // Alternatives are allowed for public X text only, never for private requests.
-  if (provider && opts.purpose !== "x_summary") throw new Error("X summary provider only");
   const primaryCfg = aiConfig(env);
   const cfg: AiConfig = provider ? aiConfig(xProviderEnv(env, provider)) : primaryCfg;
   const circuitKey = provider ? "x:" + provider : CIRCUIT_KEY;
@@ -363,7 +366,7 @@ export async function aiChatJson<S extends z.ZodType>(
       const code = extractApiCode(bodyText);
       state = circuitOnBusy(state, {
         now: at,
-        threshold: provider || (opts.purpose === "x_summary" && xAiProviders(env).length) ? 1 : cfg.busyThreshold,
+        threshold: provider || (opts.purpose === "x_summary" && xAiProviders(env).length) || ((opts.purpose === "selection" || opts.purpose === "group_pair") && newsAiRoutes(env).length>1) ? 1 : cfg.busyThreshold,
         baseMs: cfg.busyBaseMs,
         maxMs: cfg.busyMaxMs,
       });
@@ -568,4 +571,27 @@ export async function xSummaryChatJson<S extends z.ZodType>(
   if(!result)throw new Error("no configured X summary provider");
   return !result.ok && ["busy","outage","auth"].includes(result.kind) && retryAfter!==undefined
     ? {...result,retryAfterSec:retryAfter} : result;
+}
+
+
+/** Selection and same-event grouping only. Never sends private/user text or full articles.
+ * Transport/rate-limit failover; a refusal or invalid response must not be retried with another model.
+ * All provider attempts share the existing global budget and gate. */
+export async function newsChatJson<S extends z.ZodType>(
+  opts: ChatJsonOpts<S>, deps: AiDeps,
+): Promise<AiCallResult<z.infer<S>>> {
+  if(opts.purpose!=="selection"&&opts.purpose!=="group_pair") throw new Error("Public news metadata providers only");
+  const routes=newsAiRoutes(deps.env??process.env);
+  if(!routes.length)return callAiJson(opts,deps);
+  let last:AiCallResult<z.infer<S>>|undefined;
+  let retryAfter:number|undefined;
+  for(const route of routes){
+    const r=await callAiJson(opts,deps,route==="primary"?undefined:route);
+    last=r;
+    if(r.ok || !["off","busy","outage","auth"].includes(r.kind) || r.diagnostic==="timeout")return r;
+    if(r.kind!=="off")retryAfter=Math.min(retryAfter??Infinity,r.retryAfterSec??300);
+  }
+  if(!last)throw new Error("No news AI route");
+  return !last.ok && ["busy","outage","auth"].includes(last.kind) && retryAfter!==undefined
+    ? {...last,retryAfterSec:retryAfter}:last;
 }
