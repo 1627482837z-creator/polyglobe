@@ -94,6 +94,9 @@ describe("Twex 独立账本",()=>{
   expect(queries.map(q=>q.match(/from:([A-Za-z0-9_]+)/)![1])).toEqual(["AP","OpenAI","AIatMeta","Reuters"]);
   expect(queries[1]).toContain("from:AnthropicAI");
   expect(queries[1]).toContain("from:NVIDIA");
+  const backfillSince=Number(queries[1]!.match(/since_time:(\d+)/)![1])*1000;
+  expect(now-60000-backfillSince).toBeGreaterThan(47*3600_000);
+  expect(ledger.getMeta("backfill48_group_2")).toBe("1");
   expect(ledger.getMeta("next_group")).toBe("1");
   expect(ledger.budgetSummary(clock).dailySpent).toBe(60);
   expect(posts.countPosts()).toBe(4);
@@ -102,6 +105,29 @@ describe("Twex 独立账本",()=>{
   expect(payload.items.some(p=>p.handle==="OpenAI")).toBe(true);
   expect(payload.items.some(p=>p.handle==="Reuters")).toBe(true);
   expect(payload.budget.dailyCap).toBe(9000);
+  c.stop();posts.close();ledger.close();
+ });
+ test("科技组 48h 回填只执行一次，后续恢复常规时间窗",async()=>{
+  const {posts,ledger}=stores();
+  ledger.setMeta("next_group","2");
+  let clock=now, balance=20000;
+  const queries:string[]=[];
+  const fetchFn=(async(input:any,init?:any)=>{
+   if(new URL(String(input)).pathname==="/balance")return response({code:200,data:balance});
+   queries.push(JSON.parse(String(init.body)).searchTerms[0] as string);balance-=15;
+   return response({code:200,data:[]});
+  }) as unknown as typeof fetch;
+  const c=new TwexCollector(posts,ledger,{apiKey:"test",enabled:true,now:()=>clock,sleep:async()=>{},fetchFn});
+  await c.tick();
+  expect(queries).toHaveLength(1);
+  const firstSince=Number(queries[0]!.match(/since_time:(\d+)/)![1])*1000;
+  expect(now-firstSince).toBeGreaterThan(47*3600_000);
+  expect(ledger.getMeta("backfill48_group_2")).toBe("1");
+  for(let i=0;i<4;i++){clock+=1800000;await c.tick();}
+  expect(queries).toHaveLength(5);
+  const secondSince=Number(queries[4]!.match(/since_time:(\d+)/)![1])*1000;
+  expect(secondSince).toBeGreaterThanOrEqual(now-180_000);
+  expect(secondSince).toBeLessThan(now+1000);
   c.stop();posts.close();ledger.close();
  });
  test("余额不足停止，只查免费余额；不动 XDataAPI 账本",async()=>{

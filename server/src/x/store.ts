@@ -336,10 +336,29 @@ export class XStore {
 
   queryRecentPosts(limit = 120, nowMs = Date.now()): StoredXPost[] {
     const cutoff = nowMs - X_STALE_WINDOW_MS;
+    const cap = Math.max(1, Math.min(300, limit));
     const rows = this.db.query(`
-      SELECT * FROM x_posts WHERE created_ms >= ? ORDER BY created_ms DESC, post_id DESC LIMIT ?
-    `).all(cutoff, Math.max(1, Math.min(300, limit))) as any[];
-    return rows.map((r) => ({
+      SELECT * FROM x_posts WHERE created_ms >= ? ORDER BY created_ms DESC, post_id DESC
+    `).all(cutoff) as any[];
+    // 纯按时间截断会被高频通讯社占满；先为每个账号保留最新 2 条，再用最新剩余动态填满上限。
+    // 最终仍按时间倒序返回，避免低频账号在 150 条窗口里长期显示 0。
+    const perAccount = new Map<string, number>();
+    const picked = new Set<number>();
+    const selected: any[] = [];
+    for (let i = 0; i < rows.length && selected.length < cap; i++) {
+      const key = String(rows[i].author_handle).toLowerCase();
+      const count = perAccount.get(key) ?? 0;
+      if (count < 2) {
+        perAccount.set(key, count + 1);
+        selected.push(rows[i]);
+        picked.add(i);
+      }
+    }
+    for (let i = 0; i < rows.length && selected.length < cap; i++) {
+      if (!picked.has(i)) selected.push(rows[i]);
+    }
+    selected.sort((a, b) => Number(b.created_ms) - Number(a.created_ms) || String(b.post_id).localeCompare(String(a.post_id)));
+    return selected.map((r) => ({
       postId: String(r.post_id),
       authorHandle: String(r.author_handle),
       authorName: r.author_name ?? null,

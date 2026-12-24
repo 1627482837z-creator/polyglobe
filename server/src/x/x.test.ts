@@ -72,6 +72,33 @@ describe("X 独立数据库 x.db", () => {
     expect(recent).toHaveLength(1);
     expect(recent[0]!.countryCodes).toEqual(["PAK"]);
   });
+
+  test("48h 窗口为每个账号保留最新动态，高频账号不再挤掉低频账号", () => {
+    const { store } = tempStore();
+    const now = Date.parse("2026-12-23T12:00:00Z");
+    const mk = (postId: string, authorHandle: string, minutesAgo: number): StoredXPost => ({
+      postId, authorHandle, authorName: authorHandle, authorVerified: true,
+      text: `update ${postId}`, url: `https://x.com/${authorHandle}/status/${postId}`, lang: "en",
+      createdAt: new Date(now - minutesAgo * 60_000).toISOString(),
+      collectedAt: new Date(now - minutesAgo * 60_000 + 1000).toISOString(),
+      ingestLagMs: 60_000, tier: 1, countryCodes: [], countryConfidence: "none",
+      likes: 1, retweets: 0, replies: 0, quotes: 0, views: 5,
+      isRetweet: false, isReply: false, isQuote: false,
+      firstSeenAt: new Date(now - minutesAgo * 60_000 + 1000).toISOString(),
+    });
+    for (let i = 0; i < 30; i++) store.insertPost(mk(`r${i}`, "Reuters", i * 2 + 1));
+    store.insertPost(mk("o1", "OpenAI", 300));
+    store.insertPost(mk("o2", "OpenAI", 600));
+    store.insertPost(mk("x1", "xAI", 3000)); // 超过 48h，不参与
+    const recent = store.queryRecentPosts(10, now);
+    expect(recent).toHaveLength(10);
+    expect(recent.filter((p) => p.authorHandle === "OpenAI")).toHaveLength(2);
+    expect(recent.filter((p) => p.authorHandle === "Reuters")).toHaveLength(8);
+    expect(recent.some((p) => p.postId === "x1")).toBe(false);
+    const times = recent.map((p) => Date.parse(p.createdAt));
+    expect(times).toEqual([...times].sort((a, b) => b - a));
+    expect(store.queryRecentPosts(1, now)[0]?.postId).toBe("r0");
+  });
 });
 
 describe("X 预算护栏（每日 100 / 余额保护线 100 / 冻结 / 空结果）", () => {
