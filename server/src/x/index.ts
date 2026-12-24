@@ -8,6 +8,8 @@ import { XStore, buildXFeedPayload } from "./store";
 import { TwexCollector, TWEX_POLICY } from "./twexCollector";
 import { XSummaryWorker, xSummariesEnabled } from "./summary";
 import type { Database } from "bun:sqlite";
+import { XTranslationService } from "./translation";
+const xTranslation = new XTranslationService();
 const provider = () => process.env.X_PROVIDER === "twexapi" ? "twexapi" as const : "xdataapi" as const;
 
 let store: XStore | null = null;
@@ -16,6 +18,13 @@ let twexLedger: XStore | null = null;
 let initError: string | null = null;
 let initialized = false;
 let summaryTimer: ReturnType<typeof setTimeout> | null = null;
+let summaryWorkerStatus: {checkedAt:string;reason:string;processed:number;accepted:number;route:string|null;retryAfterSec:number|null}|null = null;
+
+export async function translateXPost(input:unknown) {
+  initXModule();
+  if (!store) return {status:503,body:{ok:false,error:"X 动态暂不可用"}};
+  return xTranslation.run(store,input);
+}
 
 export function initXModule(): void {
   if (initialized) return;
@@ -56,9 +65,17 @@ export function startXSummaryWorker(sqlite: Database, paused: () => boolean = ()
     try{
       if(!paused()){
         const r=await worker.run();
+        // Preserve the last actionable result during subsequent cooldown polling.
+        if(r.reason!=="cooldown" || !summaryWorkerStatus)
+          summaryWorkerStatus={checkedAt:new Date().toISOString(),reason:r.reason??(r.processed?"ok":"idle"),processed:r.processed,accepted:r.accepted,route:r.route??null,retryAfterSec:r.retryAfterSec??null};
         if(r.processed>0) console.log(`[x-ai] processed=${r.processed} accepted=${r.accepted} route=${r.route??"none"} reason=${r.reason??"ok"} attempts=${JSON.stringify(r.diagnostics??[])}`);
+      } else {
+        summaryWorkerStatus={checkedAt:new Date().toISOString(),reason:"paused",processed:0,accepted:0,route:null,retryAfterSec:null};
       }
-    }catch(err){console.warn("[x-ai] summary worker failed (original posts retained)",String(err).slice(0,160));}
+    }catch(err){
+      summaryWorkerStatus={checkedAt:new Date().toISOString(),reason:"error",processed:0,accepted:0,route:null,retryAfterSec:null};
+      console.warn("[x-ai] summary worker failed (original posts retained)",String(err).slice(0,160));
+    }
     finally{summaryTimer=setTimeout(tick,75_000);summaryTimer.unref?.();}
   };
   summaryTimer=setTimeout(tick,15_000);summaryTimer.unref?.();
@@ -111,9 +128,9 @@ export function getXFeedPayload(opts: { limit?: number; nowMs?: number } = {}) {
       summariesEnabled: xSummariesEnabled(),
     });
     if (!env.enabled) {
-      return { ...payload, status: "paused" as const, reason: "X 采集已被配置关闭（X_COLLECTION_ENABLED=false）。" };
+      return { ...payload, summaryWorker:summaryWorkerStatus, status: "paused" as const, reason: "X 采集已被配置关闭（X_COLLECTION_ENABLED=false）。" };
     }
-    return payload;
+    return {...payload,summaryWorker:summaryWorkerStatus};
   } catch (err) {
     console.error("[x] 读取 X 动态失败（不影响主站）:", err instanceof Error ? err.message : String(err));
     return unavailablePayload("X 动态暂时不可用");

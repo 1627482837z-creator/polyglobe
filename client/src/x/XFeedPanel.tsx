@@ -33,6 +33,12 @@ const STATUS_LABEL: Record<XStatus, string> = {
 };
 
 const PAGE_SIZE = 30;
+const SUMMARY_REASON: Record<string,string> = {
+  busy:"模型限流", budget:"AI 总预算暂满", x_share_budget:"X 摘要预算暂满",
+  outage:"模型服务暂不可用", auth:"模型鉴权失败", refused:"模型拒绝处理",
+  paused:"后台暂缓处理", unusable:"模型返回结果未通过校验", off:"摘要未启用",
+  error:"后台处理异常", idle:"等待新任务", ok:"后台处理中", other:"模型请求失败",
+};
 
 function fmtStatusTime(iso: string | null | undefined): string {
   return iso ? formatCardDateTime(iso) : "—";
@@ -42,7 +48,7 @@ function fmtNumber(n: number | null | undefined, digits = 1): string {
   return n === null || n === undefined || !Number.isFinite(n) ? "—" : n.toFixed(digits);
 }
 
-export default function XFeedPanel() {
+export default function XFeedPanel({targetLang = "zh-Hans"}:{targetLang?:string}) {
   const [data, setData] = useState<XFeedResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -535,6 +541,7 @@ export default function XFeedPanel() {
                     <XPostCard
                       key={it.postId}
                       item={it}
+                      targetLang={targetLang}
                       unread={!readIds.has(it.postId)}
                       bookmarked={bookmarkIds.has(it.postId)}
                       selected={selectedPostId === it.postId}
@@ -560,7 +567,8 @@ export default function XFeedPanel() {
           </div>
 
           <footer className="x-foot">
-            独立 x.db 存储 · AI 摘要仅基于原帖，不代表新闻核验 · 采集或摘要失败不影响其他功能
+            <span>独立 x.db 存储 · AI 摘要与全文翻译均不代表新闻核验</span>
+            {data.summaryWorker && <span> · AI 摘要：{SUMMARY_REASON[data.summaryWorker.reason] ?? "等待后台处理"}{data.summaryWorker.accepted>0 ? `（最近生成 ${data.summaryWorker.accepted} 条）` : ""}</span>}
           </footer>
         </section>
 
@@ -569,6 +577,7 @@ export default function XFeedPanel() {
             <XPostDetail
               key={selectedPost.postId}
               item={selectedPost}
+              targetLang={targetLang}
               bookmarked={bookmarkIds.has(selectedPost.postId)}
               onToggleBookmark={toggleBookmark}
               onBack={backToList}

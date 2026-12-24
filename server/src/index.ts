@@ -33,7 +33,7 @@ import { getIssPosition, refreshTleCache } from "./tle";
 
 import { dbFileExists, runMigrations } from "./db";
 import { admin1Text, geoDetailTile, geoMeta, validTileCoords } from "./geo";
-import { getXFeedPayload, getXStatusPayload, initXModule, startXCollector, startXSummaryWorker } from "./x";
+import { getXFeedPayload, getXStatusPayload, translateXPost, initXModule, startXCollector, startXSummaryWorker } from "./x";
 import { buildSelectionResponse, kickSelectionJob, liveKeysOf } from "./ai/selection";
 import { buildHotResponse, kickGroupingJob, type HotSnapshotChannel } from "./ai/grouping";
 import { buildBriefingResponse, type BriefingSnapshotChannel } from "./ai/briefing";
@@ -571,6 +571,12 @@ const server = Bun.serve({
         const limitRaw = Number(url.searchParams.get("limit") ?? "100");
         const limit = Number.isFinite(limitRaw) ? Math.min(150, Math.max(1, Math.floor(limitRaw))) : 100;
         return json(getXFeedPayload({ limit }));
+      }
+      if (pathname === "/api/x/translate" && req.method === "POST") {
+        // Only a user-initiated translation of a stored recent post. Never run while frozen.
+        if (isFrozen()) return json({ok:false,error:"当前暂停新翻译请求"},503);
+        const result=await translateXPost(await req.json().catch(()=>null));
+        return json(result.body,result.status);
       }
       if (pathname === "/api/x/status" && req.method === "GET") {
         return json(getXStatusPayload());

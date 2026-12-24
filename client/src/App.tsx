@@ -2448,7 +2448,7 @@ export default function App() {
                   <div className="empty" role="status">X 实时动态暂时不可用，原有新闻与地球功能不受影响。</div>
                 }>
                   <Suspense fallback={<div className="empty">正在加载 X 实时动态…</div>}>
-                    <XFeedPanel />
+                    <XFeedPanel targetLang={targetLang} />
                   </Suspense>
                 </ErrorBoundary>
               )}

@@ -4,6 +4,7 @@ import XMediaGrid from "./XMedia";
 import XQuoteCard from "./XQuoteCard";
 import { LinkifiedText } from "./XRichText";
 import type { XFeedItem } from "./types";
+import XPostTranslation from "./XPostTranslation";
 import {
   formatFullDateTime,
   formatLag,
@@ -13,13 +14,14 @@ import {
 
 type Props = {
   item: XFeedItem;
+  targetLang: string;
   bookmarked: boolean;
   onToggleBookmark: (postId: string) => void;
   onBack: () => void;
 };
 
 /** 独立阅读器：完整原始正文、原比例媒体与引用、作者/双时间、收藏、已读、阅读进度。 */
-export default function XPostDetail({ item, bookmarked, onToggleBookmark, onBack }: Props) {
+export default function XPostDetail({ item, targetLang, bookmarked, onToggleBookmark, onBack }: Props) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
   const [progress, setProgress] = useState(0);
@@ -124,13 +126,14 @@ export default function XPostDetail({ item, bookmarked, onToggleBookmark, onBack
               AI 生成内容，仅依据上方原帖，不代表事实核验，不替代原始正文。
             </p>
           </section>
-        ) : item.analysisState && item.analysisState !== "off" ? (
+        ) : (
           <p className="x-ai-state" aria-label="AI 中文摘要状态">
             {item.analysisState === "pending"
               ? "AI 中文摘要待后台处理 · 当前显示原始正文"
-              : "AI 中文摘要暂不可用 · 当前显示原始正文"}
+              : item.analysisState === "failed" ? "AI 中文摘要暂不可用 · 当前显示原始正文" : "AI 中文摘要暂未启用 · 当前显示原始正文"}
           </p>
-        ) : null}
+        )}
+        <XPostTranslation item={item} targetLang={targetLang} />
 
         {media.length > 0 && <XMediaGrid media={media} variant="detail" postUrl={item.url} />}
         {quote && <XQuoteCard quote={quote} />}
