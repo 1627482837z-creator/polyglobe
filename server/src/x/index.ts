@@ -56,7 +56,7 @@ export function startXSummaryWorker(sqlite: Database, paused: () => boolean = ()
     try{
       if(!paused()){
         const r=await worker.run();
-        if(r.processed>0) console.log(`[x-ai] processed=${r.processed} accepted=${r.accepted} reason=${r.reason??"ok"}`);
+        if(r.processed>0) console.log(`[x-ai] processed=${r.processed} accepted=${r.accepted} route=${r.route??"none"} reason=${r.reason??"ok"}`);
       }
     }catch(err){console.warn("[x-ai] summary worker failed (original posts retained)",String(err).slice(0,160));}
     finally{summaryTimer=setTimeout(tick,75_000);summaryTimer.unref?.();}

@@ -366,18 +366,18 @@ export class XStore {
   }
 
   // 摘要缓存只认精确 ID + 当前原文 + 提示词版本；无过期重复调用。
-  summaryCandidates(now: number, limit = 4): XSummaryCandidate[] {
+  summaryCandidates(now: number, limit = 4, order: "oldest" | "newest" = "oldest"): XSummaryCandidate[] {
     const rows = this.db.query(`
       SELECT p.post_id AS postId, p.text, COALESCE(s.attempts,0) AS attempts
       FROM x_posts p LEFT JOIN x_post_summaries s
         ON s.post_id=p.post_id AND s.source_text=p.text AND s.version=?
-      WHERE s.post_id IS NULL OR (s.summary_json IS NULL AND s.attempts<2 AND s.retry_at<=?)
-      ORDER BY p.collected_ms, p.post_id LIMIT ?
+      WHERE s.post_id IS NULL OR (s.summary_json IS NULL AND s.attempts<2 AND s.retry_at>=0 AND s.retry_at<=?)
+      ORDER BY ${order === "newest" ? "p.created_ms DESC, p.post_id DESC" : "p.collected_ms, p.post_id"} LIMIT ?
     `).all(X_SUMMARY_VERSION, now, Math.max(1, Math.min(limit, 20))) as XSummaryCandidate[];
     return rows;
   }
 
-  saveSummary(c: XSummaryCandidate, value: XSummary | null, now: number): boolean {
+  saveSummary(c: XSummaryCandidate, value: XSummary | null, now: number, terminalRefusal = false): boolean {
     // 处理期间如正文改变，不把旧结果绑定到新内容。
     const result = this.db.query(`
       INSERT INTO x_post_summaries(post_id,source_text,version,summary_json,attempts,retry_at)
@@ -386,7 +386,7 @@ export class XStore {
         summary_json=excluded.summary_json,attempts=excluded.attempts,retry_at=excluded.retry_at
     `)
       .run(X_SUMMARY_VERSION, value ? JSON.stringify(value) : null, c.attempts+1,
-        value ? 0 : now+5*60_000, c.postId, c.text);
+        value ? 0 : terminalRefusal ? -1 : now+5*60_000, c.postId, c.text);
     return result.changes > 0;
   }
 
@@ -394,8 +394,8 @@ export class XStore {
     const out = new Map<string, { analysis: XSummary | null; analysisState: XSummaryState }>();
     if (!posts.length) return out;
     const q = posts.map(() => "?").join(",");
-    const rows = this.db.query(`SELECT post_id,source_text,summary_json,attempts FROM x_post_summaries WHERE version=? AND post_id IN (${q})`)
-      .all(X_SUMMARY_VERSION, ...posts.map(p=>p.postId)) as {post_id:string;source_text:string;summary_json:string|null;attempts:number}[];
+    const rows = this.db.query(`SELECT post_id,source_text,summary_json,attempts,retry_at FROM x_post_summaries WHERE version=? AND post_id IN (${q})`)
+      .all(X_SUMMARY_VERSION, ...posts.map(p=>p.postId)) as {post_id:string;source_text:string;summary_json:string|null;attempts:number;retry_at:number}[];
     const byId = new Map(rows.map(row=>[row.post_id,row]));
     for(const p of posts){
       const row=byId.get(p.postId);
@@ -403,7 +403,7 @@ export class XStore {
       if(row?.source_text===p.text && row.summary_json){
         try{analysis=JSON.parse(row.summary_json) as XSummary;}catch{/* corrupt row stays unreadable */}
       }
-      out.set(p.postId, {analysis,analysisState:analysis?"ready":!enabled?"off":row?.source_text===p.text&&row.attempts>=2?"failed":"pending"});
+      out.set(p.postId, {analysis,analysisState:analysis?"ready":!enabled?"off":row?.source_text===p.text&&(row.attempts>=2||row.retry_at<0)?"failed":"pending"});
     }
     return out;
   }
