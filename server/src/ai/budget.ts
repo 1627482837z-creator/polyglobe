@@ -54,3 +54,15 @@ export function budgetCheck(sqlite: Database, budget: Budget, now: number): Budg
   }
   return { ok: true };
 }
+/** X shares the existing global quota; every real provider attempt, including fallback, counts. */
+export function xBudgetCheck(sqlite: Database, budget: Budget, now: number): BudgetDecision {
+  for (const [window, cap, label] of [
+    [HOUR, Math.min(8, Math.max(1, Math.floor(budget.perHour * 0.4))), "hour"],
+    [DAY, Math.min(80, Math.max(1, Math.floor(budget.perDay * 0.4))), "day"],
+  ] as const) {
+    const start = Math.floor(now / window) * window;
+    const used = sqlite.query("SELECT COUNT(*) AS n FROM ai_calls WHERE purpose = 'x_summary' AND created_at >= ?").get(start) as {n:number};
+    if (used.n >= cap) return {ok:false, window:label, retryAfterMs:start+window-now};
+  }
+  return {ok:true};
+}

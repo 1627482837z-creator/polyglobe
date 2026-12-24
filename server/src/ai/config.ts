@@ -95,3 +95,30 @@ export function aiConfig(env: AiEnv = process.env): AiConfig {
     cacheTtlMs: intEnv(env, "AI_CACHE_TTL_MS", AI_DEFAULTS.cacheTtlMs),
   };
 }
+/** X-only public-post providers. Fixed official endpoints; no user-controlled URL or paid fallback model.
+ * Keep all normal AI budgets, gate and validation. Credentials never travel to another provider.
+ */
+export type XAiProvider = "groq" | "cloudflare" | "openrouter";
+export function xAiProviders(env: AiEnv): XAiProvider[] {
+  if (env.AI_ENABLED?.trim().toLowerCase() === "false") return [];
+  return (["groq","cloudflare","openrouter"] as const).filter(p => {
+    if (p === "cloudflare") return !!env.CLOUDFLARE_API_TOKEN?.trim() && /^[a-f0-9]{32}$/i.test(env.CLOUDFLARE_ACCOUNT_ID?.trim() ?? "");
+    return !!(p === "groq" ? env.GROQ_API_KEY : env.OPENROUTER_API_KEY)?.trim();
+  });
+}
+
+export function xProviderEnv(env: AiEnv, provider: XAiProvider): AiEnv {
+  if (provider === "cloudflare") {
+    const id = env.CLOUDFLARE_ACCOUNT_ID?.trim() ?? "";
+    const valid = /^[a-f0-9]{32}$/i.test(id);
+    return {...env,AI_API_KEY:valid ? env.CLOUDFLARE_API_TOKEN : "",
+      AI_API_BASE: "https://api.cloudflare.com/client/v4/accounts/" + (valid ? id : "invalid") + "/ai/v1",
+      AI_MODEL:"@cf/google/gemma-4-26b-a4b-it"};
+  }
+  return {
+    ...env,
+    AI_API_KEY: provider === "groq" ? env.GROQ_API_KEY : env.OPENROUTER_API_KEY,
+    AI_API_BASE: provider === "groq" ? "https://api.groq.com/openai/v1" : "https://openrouter.ai/api/v1",
+    AI_MODEL: provider === "groq" ? "qwen/qwen3.8-27b" : "openrouter/free",
+  };
+}

@@ -106,3 +106,170 @@ test("concurrent worker runs coalesce and X share cap leaves budget for news",as
  expect(x.calls.length).toBe(8);expect(x.store.summaryCandidates(x.time.now).length).toBeGreaterThan(0);
  }finally{x.close();}
 });
+
+test("primary 429 -> Groq; isolated cooling and correct credentials; accepted summary remains cached",async()=>{
+ const x=setup();try{
+  const requests:any[]=[];
+  const e={...env,GROQ_API_KEY:"fixture-groq",OPENROUTER_API_KEY:"fixture-router"};
+  const w=new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:(async(url:any,init:any)=>{
+   requests.push({url:String(url),auth:init.headers.authorization,body:JSON.parse(init.body)});
+   if(String(url).includes("bigmodel"))return new Response("{}",{status:429,headers:{"Retry-After":"600"}});
+   return x.fetchFn(url,init);
+  }) as unknown as typeof fetch});
+  x.store.insertPost(post(0));expect((await w.run()).accepted).toBe(1);
+  expect(requests.map(r=>r.auth)).toEqual(["Bearer fixture-key","Bearer fixture-groq"]);
+  expect(requests[1].url).toBe("https://api.groq.com/openai/v1/chat/completions");
+  expect(requests[1].body.model).toBe("qwen/qwen3.8-27b");
+  expect(requests[1].body.thinking).toBeUndefined();
+  expect(requests[1].body.reasoning_effort).toBe("none");
+  expect(feed(x.store).items[0]?.analysis?.model).toBe("qwen/qwen3.8-27b");
+  x.time.now+=60000;x.store.insertPost(post(1));expect((await w.run()).accepted).toBe(1);
+  expect(requests.map(r=>r.auth)).toEqual(["Bearer fixture-key","Bearer fixture-groq","Bearer fixture-router"]);
+  await w.run();expect(requests.length).toBe(3);
+  expect(x.sqlite.query("SELECT COUNT(*) n FROM ai_calls WHERE purpose='x_summary'").get()).toEqual({n:3});
+ }finally{x.close();}
+});
+test("backup only, OpenRouter free model + hard price restrictions; master off stays off",async()=>{
+ const x=setup();try{
+  x.store.insertPost(post(0));const requests:any[]=[];
+  const e={...env,AI_API_KEY:"",OPENROUTER_API_KEY:"fixture-router"};
+  const f=(async(url:any,init:any)=>{
+   requests.push({url:String(url),auth:init.headers.authorization,body:JSON.parse(init.body)});
+   return x.fetchFn(url,init);
+  }) as typeof fetch;
+  expect((await new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:{...e,AI_ENABLED:"false"},now:()=>BASE,gate:x.gate,fetchFn:f}).run()).reason).toBe("off");
+  expect(requests.length).toBe(0);
+  expect((await new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>BASE,gate:x.gate,fetchFn:f}).run()).accepted).toBe(1);
+  expect(requests[0]).toMatchObject({url:"https://openrouter.ai/api/v1/chat/completions",auth:"Bearer fixture-router",body:{model:"openrouter/free",provider:{max_price:{prompt:0,completion:0,request:0},require_parameters:true}}});
+  expect(requests[0].body.thinking).toBeUndefined();
+ }finally{x.close();}
+});
+test("fallback cannot bypass global and X-share budgets, refusals or invalid model result",async()=>{
+ for(const mode of ["global","x_share","refused","filtered","invalid"]){
+  const x=setup();try{
+   x.store.insertPost(post(0));
+   const e={...env,GROQ_API_KEY:"fixture-groq",OPENROUTER_API_KEY:"fixture-router",AI_BUDGET_PER_MINUTE:mode==="global"?"1":"2"};
+   if(mode==="x_share"){
+    for(let i=0;i<7;i++)x.sqlite.query("INSERT INTO ai_calls(logical_key,purpose,model,prompt_version,attempt,state,created_at) VALUES(?,'x_summary','fixture','v',1,'failed',?)").run("seed-"+i,BASE+60000);
+    x.time.now+=120000;
+   }
+   let count=0;
+   const w=new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:(async()=>{
+    count++;
+    if(mode==="refused")return new Response("{}",{status:403});
+    if(mode==="filtered")return new Response(JSON.stringify({choices:[{finish_reason:"content_filter"}]}),{status:200});
+    if(mode==="invalid")return new Response("{}",{status:200});
+    return new Response("{}",{status:429});
+   }) as unknown as typeof fetch});
+   expect((await w.run()).accepted).toBe(0);
+   expect(count).toBe(1);
+   expect(feed(x.store).items[0]?.analysis).toBeNull();
+  }finally{x.close();}
+ }
+});
+test("Groq busy fails over to OpenRouter when shared quota permits and doesn't reset primary/Groq circuit",async()=>{
+ const x=setup();try{
+  x.store.insertPost(post(0));const requests:string[]=[];
+  const e={...env,AI_API_KEY:"",GROQ_API_KEY:"fixture-groq",OPENROUTER_API_KEY:"fixture-router"};
+  const w=new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:(async(url:any,init:any)=>{
+   requests.push(String(url));
+   if(String(url).includes("groq"))return new Response("{}",{status:429,headers:{"Retry-After":"600"}});
+   return x.fetchFn(url,init);
+  }) as unknown as typeof fetch});
+  expect((await w.run()).accepted).toBe(1);
+  x.time.now+=60000;x.store.insertPost(post(1));expect((await w.run()).accepted).toBe(1);
+  expect(requests).toEqual(["https://api.groq.com/openai/v1/chat/completions","https://openrouter.ai/api/v1/chat/completions","https://openrouter.ai/api/v1/chat/completions"]);
+ }finally{x.close();}
+});
+test("OpenRouter daily cap is checked before request",async()=>{
+ const x=setup();try{
+  x.store.insertPost(post(0));
+  for(let i=0;i<50;i++)x.sqlite.query("INSERT INTO ai_calls(logical_key,purpose,model,prompt_version,attempt,state,created_at) VALUES(?,'x_summary','openrouter/free','v',1,'failed',?)").run("seed-"+i,BASE-3600000);
+  const w=new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:{...env,AI_API_KEY:"",OPENROUTER_API_KEY:"fixture-router"},now:()=>BASE,gate:x.gate,fetchFn:x.fetchFn});
+  expect((await w.run()).reason).toBe("busy");expect(x.calls.length).toBe(0);
+ }finally{x.close();}
+});
+
+test("Cloudflare receives only its own key, fixed host and Gemma model; primary stays independent",async()=>{
+ const x=setup();try{
+  const requests:any[]=[];
+  const id="0123456789abcdef0123456789abcdef";
+  const e={...env,CLOUDFLARE_ACCOUNT_ID:id,CLOUDFLARE_API_TOKEN:"fixture-cf"};
+  const w=new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:(async(url:any,init:any)=>{
+   requests.push({url:String(url),auth:init.headers.authorization,body:JSON.parse(init.body)});
+   if(String(url).includes("bigmodel"))return new Response("{}",{status:429,headers:{"Retry-After":"600"}});
+   return x.fetchFn(url,init);
+  }) as unknown as typeof fetch});
+  x.store.insertPost(post(0));expect((await w.run()).accepted).toBe(1);
+  expect(requests.map(r=>r.auth)).toEqual(["Bearer fixture-key","Bearer fixture-cf"]);
+  expect(requests[1].url).toBe("https://api.cloudflare.com/client/v4/accounts/"+id+"/ai/v1/chat/completions");
+  expect(requests[1].body).toMatchObject({model:"@cf/google/gemma-4-26b-a4b-it",response_format:{type:"json_object"},max_tokens:1200});
+  expect(requests[1].body.thinking).toBeUndefined();
+  expect(feed(x.store).items[0]?.analysis?.model).toBe("@cf/google/gemma-4-26b-a4b-it");
+  x.time.now+=60000;x.store.insertPost(post(1));expect((await w.run()).accepted).toBe(1);
+  expect(requests.length).toBe(3);expect(requests[2].auth).toBe("Bearer fixture-cf");
+ }finally{x.close();}
+});
+
+test("invalid or missing Cloudflare account ID never sends any key to an arbitrary host",async()=>{
+ const x=setup();try{
+  x.store.insertPost(post(0));
+  for(const id of ["","bad","../../evil.example"]){
+    const w=new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:{...env,AI_API_KEY:"",CLOUDFLARE_API_TOKEN:"fixture-cf",CLOUDFLARE_ACCOUNT_ID:id},now:()=>BASE,gate:x.gate,fetchFn:x.fetchFn});
+    expect((await w.run()).reason).toBe("off");
+  }
+  expect(x.calls.length).toBe(0);expect(feed(x.store).items[0]?.analysis).toBeNull();
+ }finally{x.close();}
+});
+
+test("active round robin processes disjoint batches with all configured providers, and survives worker restart",async()=>{
+ const x=setup();try{
+  const e={...env,GROQ_API_KEY:"fixture-groq",CLOUDFLARE_ACCOUNT_ID:"0123456789abcdef0123456789abcdef",CLOUDFLARE_API_TOKEN:"fixture-cf",OPENROUTER_API_KEY:"fixture-router"};
+  const requests:{auth:string;ids:string[]}[]=[];
+  const f=(async(url:any,init:any)=>{
+   requests.push({auth:init.headers.authorization,ids:JSON.parse(JSON.parse(init.body).messages[1].content).items.map((c:any)=>c.postId)});
+   return x.fetchFn(url,init);
+  }) as unknown as typeof fetch;
+  for(let i=0;i<24;i++)x.store.insertPost(post(i));
+  for(let i=0;i<6;i++){
+   // Rebuild worker each cycle: dispatch cursor and backlog quota must persist.
+   const w=new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:f});
+   expect((await w.run()).accepted).toBe(4);
+   x.time.now+=60000;
+  }
+  expect(requests.map(r=>r.auth)).toEqual(["Bearer fixture-key","Bearer fixture-groq","Bearer fixture-cf","Bearer fixture-router","Bearer fixture-key","Bearer fixture-groq"]);
+  expect(requests[0]?.ids).toEqual([0,1,2,3].map(i=>post(i).postId));
+  expect(requests[3]?.ids).toEqual([23,22,21,20].map(i=>post(i).postId));
+  expect(new Set(requests.flatMap(r=>r.ids)).size).toBe(24);
+  expect(requests.flatMap(r=>r.ids).length).toBe(24);
+  expect(x.store.summaryCandidates(x.time.now)).toEqual([]);
+  expect(feed(x.store).items.every(i=>i.analysisState==="ready")).toBe(true);
+  expect(x.sqlite.query("SELECT COUNT(*) n FROM ai_calls WHERE purpose='x_summary'").get()).toEqual({n:6});
+ }finally{x.close();}
+});
+
+test("fresh posts win while oldest receives reserved fourth batch despite new arrivals",async()=>{
+ const x=setup();try{
+  for(let i=0;i<20;i++)x.store.insertPost({...post(i),createdAt:new Date(BASE-7*86400000-i*1000).toISOString()});
+  const oldIds=new Set(Array.from({length:20},(_,i)=>post(i).postId));
+  for(let step=0;step<4;step++){
+   for(let j=0;j<4;j++)x.store.insertPost({...post(30+step*4+j),createdAt:new Date(x.time.now).toISOString(),collectedAt:new Date(x.time.now).toISOString()});
+   expect((await x.worker.run()).accepted).toBe(4);
+   const ids=JSON.parse(x.calls[step].messages[1].content).items.map((i:any)=>i.postId);
+   expect(ids.every((id:string)=>oldIds.has(id))).toBe(step===3);
+   x.time.now+=60000;
+  }
+ }finally{x.close();}
+});
+
+test("content-refused batch is not retransmitted to another model, and original is retained",async()=>{
+ const x=setup();try{
+  x.store.insertPost(post(0));let count=0;
+  const w=new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:{...env,GROQ_API_KEY:"fixture-groq"},now:()=>x.time.now,gate:x.gate,fetchFn:(async()=>{
+   count++;return new Response(JSON.stringify({choices:[{finish_reason:"content_filter"}]}),{status:200});
+  }) as unknown as typeof fetch});
+  expect((await w.run()).reason).toBe("refused");
+  x.time.now+=3600000;expect((await w.run()).processed).toBe(0);
+  expect(count).toBe(1);expect(feed(x.store).items[0]?.analysisState).toBe("failed");expect(feed(x.store).items[0]?.text).toBe(fixtures[0].text);
+ }finally{x.close();}
+});

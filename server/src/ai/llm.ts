@@ -18,7 +18,7 @@
  */
 import type { Database } from "bun:sqlite";
 import type { z } from "zod";
-import { aiConfig, type AiConfig, type AiEnv } from "./config";
+import { aiConfig, xAiProviders, xProviderEnv, type AiConfig, type AiEnv, type XAiProvider } from "./config";
 import {
   authBlocked,
   circuitCheck,
@@ -30,7 +30,7 @@ import {
   normalizeCircuitState,
   type CircuitState,
 } from "./circuit";
-import { budgetCheck, getBudget } from "./budget";
+import { budgetCheck, getBudget, xBudgetCheck } from "./budget";
 import { cacheGet, cacheKeyFor, cacheSet } from "./cache";
 import { extractJson } from "./json";
 import {
@@ -105,10 +105,10 @@ export type ChatJsonOpts<S extends z.ZodType> = {
 
 export const CIRCUIT_KEY = "model";
 
-export function loadCircuit(sqlite: Database): CircuitState {
+export function loadCircuit(sqlite: Database, circuitKey = CIRCUIT_KEY): CircuitState {
   const row = sqlite
     .query("SELECT state_json FROM ai_circuit WHERE key = ?")
-    .get(CIRCUIT_KEY) as { state_json: string } | null;
+    .get(circuitKey) as { state_json: string } | null;
   if (!row) return normalizeCircuitState(null);
   try {
     return normalizeCircuitState(JSON.parse(row.state_json));
@@ -117,10 +117,10 @@ export function loadCircuit(sqlite: Database): CircuitState {
   }
 }
 
-export function saveCircuit(sqlite: Database, state: CircuitState, now: number): void {
+export function saveCircuit(sqlite: Database, state: CircuitState, now: number, circuitKey = CIRCUIT_KEY): void {
   sqlite
     .query("INSERT OR REPLACE INTO ai_circuit (key, state_json, updated_at) VALUES (?, ?, ?)")
-    .run(CIRCUIT_KEY, JSON.stringify(state), now);
+    .run(circuitKey, JSON.stringify(state), now);
 }
 
 /** 失败分类里会让批量任务立即停批的几类（对齐 AIHOT stopsBatchRun；refused/auth 停批等待配置修复）。 */
@@ -173,13 +173,19 @@ function isTimeoutError(err: unknown): boolean {
 export async function aiChatJson<S extends z.ZodType>(
   opts: ChatJsonOpts<S>,
   deps: AiDeps,
+  provider?: XAiProvider,
 ): Promise<AiCallResult<z.infer<S>>> {
   const env = deps.env ?? process.env;
-  const cfg: AiConfig = aiConfig(env);
+  // Alternatives are allowed for public X text only, never for private requests.
+  if (provider && opts.purpose !== "x_summary") throw new Error("X summary provider only");
+  const primaryCfg = aiConfig(env);
+  const cfg: AiConfig = provider ? aiConfig(xProviderEnv(env, provider)) : primaryCfg;
+  const circuitKey = provider ? "x:" + provider : CIRCUIT_KEY;
   const nowFn = deps.now ?? Date.now;
   const model = cfg.model;
   const idHash = identityHash(opts.identity ?? "");
-  const logicalKey = logicalKeyFor({ purpose: opts.purpose, model, identityHash: idHash });
+  const cacheModel = provider ? `x:${provider}:${model}` : model;
+  const logicalKey = logicalKeyFor({ purpose: opts.purpose, model: cacheModel, identityHash: idHash });
   const temperature = opts.temperature ?? cfg.temperature;
   const maxTokens = opts.maxTokens ?? cfg.maxTokens;
   const ttlMs = opts.cacheTtlMs ?? cfg.cacheTtlMs;
@@ -193,7 +199,7 @@ export async function aiChatJson<S extends z.ZodType>(
   sweepUnknown(deps.sqlite, t0, cfg.unknownAfterMs);
 
   // 缓存：命中不占预算、不碰熔断
-  const cacheKey = cacheKeyFor({ promptVersion: opts.promptVersion, model, temperature, identityHash: idHash });
+  const cacheKey = cacheKeyFor({ promptVersion: opts.promptVersion, model: cacheModel, temperature, identityHash: idHash });
   if (!deps.skipCache) {
     const hit = cacheGet<unknown>(deps.sqlite, cacheKey, t0);
     if (hit !== null) {
@@ -207,7 +213,7 @@ export async function aiChatJson<S extends z.ZodType>(
   const keyHash = keyFingerprint(cfg.apiKey);
   const checkAdmission = (started: number): AiCallFail | {ok:true;state:CircuitState;isProbe:boolean} => {
     // 熔断 / busy 冷却 / 鉴权暂停（鉴权优先：被拒的 Key 在暂停期内不再发请求）
-    const state = loadCircuit(deps.sqlite);
+    const state = loadCircuit(deps.sqlite, circuitKey);
     const auth = authBlocked(state, keyHash, started);
     if (auth.blocked) {
       return {
@@ -232,7 +238,14 @@ export async function aiChatJson<S extends z.ZodType>(
     }
     // 预算（按 attempt 行数）
     const budget = getBudget(deps.sqlite, "global", cfg, env);
-    const b = budgetCheck(deps.sqlite, budget, started);
+    let b = budgetCheck(deps.sqlite, budget, started);
+    if (b.ok && opts.purpose === "x_summary") b = xBudgetCheck(deps.sqlite, budget, started);
+    // OpenRouter uncredited free-model requests: maximum 50 per UTC day, locally counted, including errors.
+    if (b.ok && provider === "openrouter") {
+      const day = Math.floor(started / 86400000) * 86400000;
+      const used = deps.sqlite.query("SELECT COUNT(*) AS n FROM ai_calls WHERE model = ? AND created_at >= ?").get(model, day) as {n:number};
+      if (used.n >= 50) return {ok:false,kind:"busy",logicalKey,retryAfterSec:Math.ceil((day+86400000-started)/1000),message:"OpenRouter 免费日额度已用尽"};
+    }
     if (!b.ok) {
       return {
         ok: false,
@@ -252,7 +265,7 @@ export async function aiChatJson<S extends z.ZodType>(
   // 并发闸门
   const gate =
     deps.gate ??
-    gateFor(`${cfg.baseUrl}|${model}`, {
+    gateFor(`${primaryCfg.baseUrl}|${primaryCfg.model}`, {
       maxConcurrency: cfg.maxConcurrency,
       minIntervalMs: cfg.minIntervalMs,
     });
@@ -267,7 +280,7 @@ export async function aiChatJson<S extends z.ZodType>(
     const isProbe=admission.isProbe;
     if (isProbe) {
       state = circuitTakeProbe(state, `probe-${started}`, started, cfg.probeLeaseMs);
-      saveCircuit(deps.sqlite, state, started);
+      saveCircuit(deps.sqlite, state, started, circuitKey);
     }
 
     receipt = startAttempt(deps.sqlite, {
@@ -290,9 +303,9 @@ export async function aiChatJson<S extends z.ZodType>(
             { role: "user", content: opts.user },
           ],
           temperature,
-          max_tokens: maxTokens,
+          ...(provider === "groq" ? {max_completion_tokens:maxTokens, reasoning_effort:"none"} : {max_tokens:maxTokens}),
           response_format: { type: "json_object" },
-          thinking: { type: "disabled" },
+          ...(provider === "openrouter" ? {provider:{max_price:{prompt:0,completion:0,request:0},require_parameters:true}} : provider ? {} : {thinking:{type:"disabled"}}),
           stream: false,
         }),
         signal: AbortSignal.timeout(opts.timeoutMs ?? cfg.timeoutMs),
@@ -314,7 +327,7 @@ export async function aiChatJson<S extends z.ZodType>(
           limit: cfg.circuitFailureLimit,
           openMs: cfg.circuitOpenMs,
         });
-        saveCircuit(deps.sqlite, state, at);
+        saveCircuit(deps.sqlite, state, at, circuitKey);
         return { ok: false, kind: "outage", logicalKey, message: "请求超时（结果未知），计入故障熔断" };
       }
       settleAttempt(deps.sqlite, receipt.id, {
@@ -330,7 +343,7 @@ export async function aiChatJson<S extends z.ZodType>(
         limit: cfg.circuitFailureLimit,
         openMs: cfg.circuitOpenMs,
       });
-      saveCircuit(deps.sqlite, state, at);
+      saveCircuit(deps.sqlite, state, at, circuitKey);
       return { ok: false, kind: "outage", logicalKey, message: `网络错误：${String(err).slice(0, 160)}` };
     }
 
@@ -348,11 +361,17 @@ export async function aiChatJson<S extends z.ZodType>(
       const code = extractApiCode(bodyText);
       state = circuitOnBusy(state, {
         now: at,
-        threshold: cfg.busyThreshold,
+        threshold: provider || (opts.purpose === "x_summary" && xAiProviders(env).length) ? 1 : cfg.busyThreshold,
         baseMs: cfg.busyBaseMs,
         maxMs: cfg.busyMaxMs,
       });
-      saveCircuit(deps.sqlite, state, at);
+      // Honor provider Retry-After even if it exceeds local exponential backoff.
+      const retry = res.headers.get("Retry-After");
+      if (retry) {
+        const ms = /^\d+(?:\.\d+)?$/.test(retry) ? Number(retry)*1000 : Date.parse(retry)-at;
+        if (Number.isFinite(ms) && ms>0) state = {...state,busyUntil:Math.max(state.busyUntil,at+ms)};
+      }
+      saveCircuit(deps.sqlite, state, at, circuitKey);
       settleAttempt(deps.sqlite, receipt.id, {
         state: "failed",
         httpStatus: 429,
@@ -376,7 +395,7 @@ export async function aiChatJson<S extends z.ZodType>(
       // 401 鉴权失败 / 403 权限不足：独立分类，按 Key 指纹暂停等待配置修复；不计故障熔断、不计 busy
       const blockMs = cfg.authBlockMs;
       state = circuitOnAuthFailure(state, { keyHash: keyHash, status, now: at, blockMs });
-      saveCircuit(deps.sqlite, state, at);
+      saveCircuit(deps.sqlite, state, at, circuitKey);
       settleAttempt(deps.sqlite, receipt.id, {
         state: "failed",
         httpStatus: status,
@@ -405,7 +424,7 @@ export async function aiChatJson<S extends z.ZodType>(
         limit: cfg.circuitFailureLimit,
         openMs: cfg.circuitOpenMs,
       });
-      saveCircuit(deps.sqlite, state, at);
+      saveCircuit(deps.sqlite, state, at, circuitKey);
       settleAttempt(deps.sqlite, receipt.id, {
         state: "failed",
         httpStatus: status,
@@ -494,7 +513,7 @@ export async function aiChatJson<S extends z.ZodType>(
       now: at,
     });
     state = circuitOnSuccess(state);
-    saveCircuit(deps.sqlite, state, at);
+    saveCircuit(deps.sqlite, state, at, circuitKey);
     if (!deps.skipCache) {
       cacheSet(deps.sqlite, {
         key: cacheKey,
@@ -510,4 +529,30 @@ export async function aiChatJson<S extends z.ZodType>(
   } finally {
     release();
   }
+}
+/** Rotate configured public-X providers across distinct batches, never in parallel.
+ * A content refusal or invalid result is not a reason to seek another model.
+ * Shared admission/receipt limits remain in force for every attempt. */
+export type XSummaryRoute = "primary" | XAiProvider;
+export function xSummaryRoutes(env:AiEnv):XSummaryRoute[] {
+  return [...(aiConfig(env).enabled ? ["primary" as const] : []),...xAiProviders(env)];
+}
+export async function xSummaryChatJson<S extends z.ZodType>(
+  opts: ChatJsonOpts<S>, deps: AiDeps, nextRoute?: XSummaryRoute,
+): Promise<AiCallResult<z.infer<S>> & {route:XSummaryRoute}> {
+  if (opts.purpose !== "x_summary") throw new Error("X summary provider only");
+  const routes=xSummaryRoutes(deps.env??process.env);
+  if(!routes.length) return {...await aiChatJson(opts,deps),route:"primary"};
+  const start=Math.max(0,routes.indexOf(nextRoute??"primary"));
+  const ordered=[...routes.slice(start),...routes.slice(0,start)];
+  let result: (AiCallResult<z.infer<S>> & {route:XSummaryRoute})|undefined;
+  let retryAfter:number|undefined;
+  for(const route of ordered){
+    result={...await aiChatJson(opts,deps,route==="primary"?undefined:route),route};
+    if(result.ok || !["off","busy","outage","auth"].includes(result.kind))return result;
+    if(result.kind!=="off")retryAfter=Math.min(retryAfter??Infinity,result.retryAfterSec??300);
+  }
+  if(!result)throw new Error("no configured X summary provider");
+  return !result.ok && ["busy","outage","auth"].includes(result.kind) && retryAfter!==undefined
+    ? {...result,retryAfterSec:retryAfter} : result;
 }
