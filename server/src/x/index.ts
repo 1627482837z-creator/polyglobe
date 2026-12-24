@@ -6,6 +6,8 @@
 import { XCollector, xCollectorEnvSummary, resolveXPollIntervalMs } from "./collector";
 import { XStore, buildXFeedPayload } from "./store";
 import { TwexCollector, TWEX_POLICY } from "./twexCollector";
+import { XSummaryWorker, xSummariesEnabled } from "./summary";
+import type { Database } from "bun:sqlite";
 const provider = () => process.env.X_PROVIDER === "twexapi" ? "twexapi" as const : "xdataapi" as const;
 
 let store: XStore | null = null;
@@ -13,6 +15,7 @@ let collector: XCollector | TwexCollector | null = null;
 let twexLedger: XStore | null = null;
 let initError: string | null = null;
 let initialized = false;
+let summaryTimer: ReturnType<typeof setTimeout> | null = null;
 
 export function initXModule(): void {
   if (initialized) return;
@@ -43,6 +46,23 @@ export function startXCollector(): void {
   }
 }
 
+/** Separate low-priority background worker, shares the main AI gateway/receipts. */
+export function startXSummaryWorker(sqlite: Database, paused: () => boolean = () => false): void {
+  if (process.env.NODE_ENV === "test" || !xSummariesEnabled()) return;
+  initXModule();
+  if (!store || summaryTimer) return;
+  const worker=new XSummaryWorker({store,sqlite});
+  const tick=async()=>{
+    try{
+      if(!paused()){
+        const r=await worker.run();
+        if(r.processed>0) console.log(`[x-ai] processed=${r.processed} accepted=${r.accepted} reason=${r.reason??"ok"}`);
+      }
+    }catch(err){console.warn("[x-ai] summary worker failed (original posts retained)",String(err).slice(0,160));}
+    finally{summaryTimer=setTimeout(tick,75_000);summaryTimer.unref?.();}
+  };
+  summaryTimer=setTimeout(tick,15_000);summaryTimer.unref?.();
+}
 export function stopXCollector(): void {
   try {
     collector?.stop();
@@ -88,6 +108,7 @@ export function getXFeedPayload(opts: { limit?: number; nowMs?: number } = {}) {
       intervalMs: env.intervalMs,
       nextPollAt: collector?.nextPollAt ?? null,
       moduleError: null,
+      summariesEnabled: xSummariesEnabled(),
     });
     if (!env.enabled) {
       return { ...payload, status: "paused" as const, reason: "X 采集已被配置关闭（X_COLLECTION_ENABLED=false）。" };

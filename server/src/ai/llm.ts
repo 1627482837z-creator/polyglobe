@@ -204,49 +204,50 @@ export async function aiChatJson<S extends z.ZodType>(
     }
   }
 
-  // 熔断 / busy 冷却 / 鉴权暂停（鉴权优先：被拒的 Key 在暂停期内不再发请求）
   const keyHash = keyFingerprint(cfg.apiKey);
-  let state = loadCircuit(deps.sqlite);
-  const auth = authBlocked(state, keyHash, t0);
-  if (auth.blocked) {
-    return {
-      ok: false,
-      kind: auth.status === 401 ? "auth" : "refused",
-      status: auth.status,
-      retryAfterSec: Math.max(1, Math.ceil(auth.retryAfterMs / 1000)),
-      logicalKey,
-      message: `AI 鉴权失败（HTTP ${auth.status}），已暂停调用，等待修复配置`,
-    };
-  }
-  const decision = circuitCheck(state, t0);
-  if (!decision.allow) {
-    const retryAfterSec = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
-    return {
-      ok: false,
-      kind: decision.kind,
-      retryAfterSec,
-      logicalKey,
-      message: decision.kind === "busy" ? "模型限流冷却中" : "熔断打开中",
-    };
-  }
-  const isProbe = decision.probe;
-  if (isProbe) {
-    state = circuitTakeProbe(state, `probe-${t0}`, t0, cfg.probeLeaseMs);
-    saveCircuit(deps.sqlite, state, t0);
-  }
+  const checkAdmission = (started: number): AiCallFail | {ok:true;state:CircuitState;isProbe:boolean} => {
+    // 熔断 / busy 冷却 / 鉴权暂停（鉴权优先：被拒的 Key 在暂停期内不再发请求）
+    const state = loadCircuit(deps.sqlite);
+    const auth = authBlocked(state, keyHash, started);
+    if (auth.blocked) {
+      return {
+        ok: false,
+        kind: auth.status === 401 ? "auth" : "refused",
+        status: auth.status,
+        retryAfterSec: Math.max(1, Math.ceil(auth.retryAfterMs / 1000)),
+        logicalKey,
+        message: `AI 鉴权失败（HTTP ${auth.status}），已暂停调用，等待修复配置`,
+      };
+    }
+    const decision = circuitCheck(state, started);
+    if (!decision.allow) {
+      const retryAfterSec = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
+      return {
+        ok: false,
+        kind: decision.kind,
+        retryAfterSec,
+        logicalKey,
+        message: decision.kind === "busy" ? "模型限流冷却中" : "熔断打开中",
+      };
+    }
+    // 预算（按 attempt 行数）
+    const budget = getBudget(deps.sqlite, "global", cfg, env);
+    const b = budgetCheck(deps.sqlite, budget, started);
+    if (!b.ok) {
+      return {
+        ok: false,
+        kind: "budget",
+        retryAfterSec: Math.max(1, Math.ceil(b.retryAfterMs / 1000)),
+        logicalKey,
+        message: `预算已用尽（${b.window}）`,
+      };
+    }
 
-  // 预算（按 attempt 行数）
-  const budget = getBudget(deps.sqlite, "global", cfg, env);
-  const b = budgetCheck(deps.sqlite, budget, t0);
-  if (!b.ok) {
-    return {
-      ok: false,
-      kind: "budget",
-      retryAfterSec: Math.max(1, Math.ceil(b.retryAfterMs / 1000)),
-      logicalKey,
-      message: `预算已用尽（${b.window}）`,
-    };
-  }
+    return {ok:true, state, isProbe:decision.probe};
+  };
+  // Fast rejection (including an active half-open probe) before queuing.
+  const preflight=checkAdmission(t0);
+  if(!preflight.ok) return preflight;
 
   // 并发闸门
   const gate =
@@ -259,6 +260,16 @@ export async function aiChatJson<S extends z.ZodType>(
   let receipt: Receipt | null = null;
   try {
     const started = nowFn();
+    // 在共享闸门内重新判断预算/熔断，避免新闻与 X 并行等待时超发。
+    const admission=checkAdmission(started);
+    if(!admission.ok) return admission;
+    let state=admission.state;
+    const isProbe=admission.isProbe;
+    if (isProbe) {
+      state = circuitTakeProbe(state, `probe-${started}`, started, cfg.probeLeaseMs);
+      saveCircuit(deps.sqlite, state, started);
+    }
+
     receipt = startAttempt(deps.sqlite, {
       logicalKey,
       purpose: opts.purpose,
