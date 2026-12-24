@@ -438,7 +438,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     labelGroup: THREE.Group;
     arcGroup: THREE.Group;
     issGroup: THREE.Group;
-    /** 聚焦动画（easeInOutCubic，可被新聚焦/拖动立即打断；
+    /** 聚焦动画（smootherstep 五次缓动：起止速度/加速度均为 0，可被新聚焦/拖动立即打断；
         时长按角距离自适应（见 focusDurationFor），400–1200ms
         （2.0 第四阶段：旧 450–1000ms 已对齐审计 §5.3 的 400→1200ms 规范）。 */
     focusAnim: {
@@ -448,6 +448,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       /** POLYGLOBE AI：聚焦同时插值相机距离（未给时为 undefined，保持旧行为） */
       startDist?: number;
       targetDist?: number;
+      /** 跨半球聚焦时的轻微拉远弧线（世界单位），给长距离转场增加呼吸感 */
+      arcLift?: number;
       /** 聚焦结束后是否保持 12 秒不自动旋转（undefined 时按 selectedId 旧规则） */
       hold?: boolean;
     } | null;
@@ -902,7 +904,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       labelGroup,
       arcGroup,
       issGroup,
-      focusAnim: null as { startX: number; startY: number; targetX: number; targetY: number; startTime: number; duration: number; startDist?: number; targetDist?: number; hold?: boolean } | null,
+      focusAnim: null as { startX: number; startY: number; targetX: number; targetY: number; startTime: number; duration: number; startDist?: number; targetDist?: number; arcLift?: number; hold?: boolean } | null,
       inertia: null as { vx: number; vy: number } | null,
       targetDist: fitDistance(width / height),
       dragVel: { x: 0, y: 0 },
@@ -2039,8 +2041,8 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
           st.lastLabelKey=null;
         }
       }
-      // 聚焦动画：easeInOutCubic 定时缓动，时长按角距离自适应
-      // （focusDurationFor，400–1200ms，存在 anim.duration 里）。
+      // 聚焦动画：五次 smootherstep 缓动（起止速度与加速度都为 0，收尾更柔），
+      // 时长按角距离自适应（focusDurationFor，400–1200ms，存在 anim.duration 里）。
       // 可打断：新聚焦以当前插值角度为起点重开（见聚焦 effect），
       // 拖动/点击在 pointerdown 当场取消，松手不续播。
       // 减速模式下直接跳到终点（t=1），不播旋转。
@@ -2051,7 +2053,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       if (st.focusAnim) {
         const anim = st.focusAnim;
         const t = st.reducedMotion ? 1 : Math.min(1, (now - anim.startTime) / anim.duration);
-        const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+        const e = t * t * t * (t * (t * 6 - 15) + 10);
         if (cachedFocus !== anim) {
           const deg = 180 / Math.PI;
           latLonToVec3Into(anim.startX * deg, -anim.startY * deg, 1, focusFrom);
@@ -2062,9 +2064,11 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
         const from = focusPoint.copy(focusFrom).applyQuaternion(focusStep.identity().slerp(focusArc, e));
         group.rotation.x=THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(from.y,-1,1)),-MAX_PITCH,MAX_PITCH);
         group.rotation.y=-Math.atan2(from.x,from.z);
-        // POLYGLOBE AI：聚焦时同步插值相机距离（国家面积自适应缩放）
+        // POLYGLOBE AI：聚焦时同步插值相机距离（国家面积自适应缩放）；
+        // 推近类聚焦叠加一条轻微拉远弧线（sin 曲线在两端为 0），让跨洲镜头先舒展再落位。
         if (anim.startDist !== undefined && anim.targetDist !== undefined) {
-          const zd = anim.startDist + (anim.targetDist - anim.startDist) * e;
+          const zd = anim.startDist + (anim.targetDist - anim.startDist) * e +
+            (anim.arcLift ?? 0) * Math.sin(Math.PI * e);
           st.targetDist = zd;
           st.camera.position.z = zd;
         }
@@ -2579,7 +2583,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       });
       timer.dispose();
       renderer.dispose();
-      mount.removeChild(renderer.domElement);
+      renderer.domElement.remove();
       // 2.0 第二阶段：缓存纹理中未挂在场景上的（理论上不应有，逐出时已 dispose）
       // 在此统一释放；Texture.dispose() 多次调用是安全的（只重复派发事件）。
       nightUniform.value.dispose();
@@ -2884,6 +2888,11 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
     st.inertia = null;
     const baseDuration = focusDurationFor(startX, startY, targetX, targetYWrapped);
     const zoomExtra = wantDist === null ? 0 : Math.min(420, Math.abs(wantDist - st.camera.position.z) * 110);
+    const focusAngle = angularDistanceDeg(startX, startY, targetX, targetYWrapped);
+    // 仅推近时叠加轻微拉远弧线；近距离同城/邻国几乎不可见，跨洲长转场更有空间感。
+    const arcLift = wantDist !== null && wantDist < st.camera.position.z
+      ? Math.min(1.15, (focusAngle / 180) * 1.05)
+      : 0;
     st.focusAnim = {
       startX,
       startY,
@@ -2892,7 +2901,7 @@ export default function Globe({ controls, initialView, highlight, onHemisphere, 
       startTime: performance.now(),
       // 时长按本次角距离自适应（400–1200ms），叠加缩放幅度（≤420ms → 上限 1600ms）
       duration: Math.min(1600, baseDuration + zoomExtra),
-      ...(wantDist === null ? {} : { startDist: st.camera.position.z, targetDist: wantDist }),
+      ...(wantDist === null ? {} : { startDist: st.camera.position.z, targetDist: wantDist, arcLift }),
       hold: focus.hold,
     };
     st.lastInteract = performance.now();
