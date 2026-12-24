@@ -1,5 +1,6 @@
 // 供应商边界：只映射白名单公共原帖，禁止将任意供应商响应写入 x_posts。
 import { X_ACCOUNTS, X_MAX_FUTURE_SKEW_MS, X_STALE_WINDOW_MS, type XPost } from "./store";
+import { normalizeXAvatar } from "./avatar";
 import { detectCountriesInText } from "./countries";
 
 type Dict = Record<string, unknown>;
@@ -10,7 +11,7 @@ const count = (v: unknown): number | null => {
   const n = Number(v);
   return Number.isSafeInteger(n) && n >= 0 ? n : null;
 };
-export type AdaptedXPost = { post: XPost; authorId: string };
+export type AdaptedXPost = { post: XPost; authorId: string; avatarUrl: string | null };
 export function adaptPublicPost(provider: "twexapi" | "xfeedapi", raw: unknown, handles: readonly string[], observedMs: number): AdaptedXPost | null {
   const r = obj(raw);
   const u = obj(provider === "twexapi" ? r.user : r.author);
@@ -41,5 +42,5 @@ export function adaptPublicPost(provider: "twexapi" | "xfeedapi", raw: unknown, 
     isReply:provider==="twexapi"?!!str(r.in_reply_to):r.isReply===true,
     isQuote:provider==="twexapi"?r.is_quote_status===true||!!str(r.quoted_status_id_str):r.isQuote===true,
   };
-  return {post,authorId};
+  return {post,authorId,avatarUrl:normalizeXAvatar(provider === "twexapi" ? u.profile_image_url : u.profilePicture)};
 }

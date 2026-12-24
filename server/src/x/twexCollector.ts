@@ -133,6 +133,7 @@ export class TwexCollector {
       const existing=this.posts.getAccount(a.post.authorHandle);
       if(existing?.userId&&existing.userId!==a.authorId){rejected++;continue}
       if(!existing?.userId)this.posts.upsertAccount({id:a.authorId,handle:a.post.authorHandle,name:a.post.authorName??a.post.authorHandle,verified:a.post.authorVerified,collectedAt:a.post.collectedAt});
+      this.posts.updateAccountAvatar(a.post.authorHandle,a.authorId,a.avatarUrl,Date.parse(a.post.collectedAt));
       if(this.posts.insertPost(a.post))added++;
     }
     // 只保证最新结果抽样而非全量；有下一页时不假装完整抓取。
