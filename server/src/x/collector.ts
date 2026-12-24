@@ -286,6 +286,7 @@ export class XCollector {
           id: String(u.id), handle: canonical, name: u.name ?? canonical, verified: u.verified === true,
           followers: typeof u.followers === "number" ? u.followers : undefined, collectedAt: u.collected_at ?? at,
         });
+        if (u.protected !== true) this.store.updateAccountAvatar(canonical,String(u.id),u.profile_image_url_https ?? u.profile_image_url,Date.parse(u.collected_at ?? at));
       }
       missingHandles = handles.filter((h) => !this.store.getAccount(h)?.userId);
       if (missingHandles.length > 0) {
@@ -399,6 +400,10 @@ export class XCollector {
         isQuote: tweet.is_quote === true || Boolean(tweet.quoted_id),
         firstSeenAt: at,
       };
+      if (storedAcc && tweet.author?.id === userId && tweet.author.protected !== true &&
+          tweet.author.handle?.toLowerCase() === storedAcc.toLowerCase()) {
+        this.store.updateAccountAvatar(storedAcc,userId,tweet.author.profile_image_url_https ?? tweet.author.profile_image_url,collectedMs);
+      }
       if (this.store.insertPost(post)) newPosts++;
       else duplicate++;
     }

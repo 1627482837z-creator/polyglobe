@@ -7,7 +7,7 @@ import { adaptPublicPost } from "./postAdapter";
 import { TwexCollector, TWEX_POLICY, TWEX_GROUPS } from "./twexCollector";
 const folders:string[]=[];
 const now=Date.parse("2026-12-23T14:20:00Z");
-const tweet=(changes:Record<string,unknown>={})=>({tweet_id:"2135740986428944586",id:"2135740986428944586",full_text:"News from Pakistan",created_at_datetime:"2026-12-23T14:15:05Z",user:{id:"1234",screen_name:"Reuters",name:"Reuters",is_verified:true},favorite_count:4,view_count:"21",...changes});
+const tweet=(changes:Record<string,unknown>={})=>({tweet_id:"2135740986428944586",id:"2135740986428944586",full_text:"News from Pakistan",created_at_datetime:"2026-12-23T14:15:05Z",user:{id:"1234",screen_name:"Reuters",name:"Reuters",is_verified:true,profile_image_url:"https://pbs.twimg.com/profile_images/1234/fixture_normal.png"},favorite_count:4,view_count:"21",...changes});
 function stores(){
  const dir=mkdtempSync(join(tmpdir(),"twex-test-"));folders.push(dir);
  return {posts:new XStore(join(dir,"x.db")),ledger:new XStore(join(dir,"twex.db"),TWEX_POLICY)}
@@ -21,6 +21,8 @@ describe("统一 XPost（供应商输入边界）",()=>{
   expect(a.post.url).toBe("https://x.com/Reuters/status/2135740986428944586");
   expect(a.post.countryCodes).toEqual(["PAK"]);
   expect(a.post.views).toBe(21);
+  expect(a.avatarUrl).toBe("https://pbs.twimg.com/profile_images/1234/fixture_normal.png");
+  expect(adaptPublicPost("twexapi",tweet({user:{id:"1234",screen_name:"Reuters",profile_image_url:"https://evil.example/1.png"}}),["Reuters"],now)?.avatarUrl).toBeNull();
   expect(a.post.collectedAt).toBe(new Date(now).toISOString());
   expect(adaptPublicPost("twexapi",tweet(),["NASA"],now)).toBeNull();
   expect(adaptPublicPost("twexapi",tweet({tweet_id:2135740986428944586}),["Reuters"],now)).toBeNull();
@@ -59,6 +61,8 @@ describe("Twex 独立账本",()=>{
   expect(payload.provider).toBe("twexapi");
   expect(payload.budget.dailyCap).toBe(9000);
   expect(payload.items[0]?.postId).toBe("2135740986428944586");
+  expect(payload.items[0]?.authorAvatarUrl).toBe("https://pbs.twimg.com/profile_images/1234/fixture_normal.png");
+  expect(payload.accounts.find(a=>a.handle==="Reuters")?.avatarUrl).toBe(payload.items[0]?.authorAvatarUrl);
   first.stop();
   const second=new TwexCollector(posts,ledger,{apiKey:"test",enabled:true,now:()=>clock,sleep:async()=>{},fetchFn});
   clock+=60000;await second.tick();expect(n).toBe(3);

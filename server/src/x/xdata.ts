@@ -121,6 +121,8 @@ export interface XDataUser {
   followers?: number;
   verified?: boolean;
   protected?: boolean;
+  profile_image_url?: string;
+  profile_image_url_https?: string;
   created_at?: string;
   collected_at?: string;
 }

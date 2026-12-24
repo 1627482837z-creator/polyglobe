@@ -7,6 +7,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { normalizeXAvatar } from "./avatar";
 import { countryNames } from "./countries";
 import { X_SUMMARY_VERSION, type XSummary, type XSummaryCandidate, type XSummaryState } from "./summaryTypes";
 
@@ -161,7 +162,9 @@ export class XStore {
         name TEXT,
         verified INTEGER NOT NULL DEFAULT 0,
         followers INTEGER,
-        collected_at TEXT
+        collected_at TEXT,
+        avatar_url TEXT,
+        avatar_observed_ms INTEGER
       );
       CREATE TABLE IF NOT EXISTS x_posts (
         post_id TEXT PRIMARY KEY,
@@ -243,6 +246,10 @@ export class XStore {
         error_message TEXT
       );
     `);
+    // Additive migration: existing accounts, posts, summaries and budget ledgers stay intact.
+    const columns = this.db.query("PRAGMA table_info(x_accounts)").all() as {name:string}[];
+    if (!columns.some(c => c.name === "avatar_url")) this.db.exec("ALTER TABLE x_accounts ADD COLUMN avatar_url TEXT");
+    if (!columns.some(c => c.name === "avatar_observed_ms")) this.db.exec("ALTER TABLE x_accounts ADD COLUMN avatar_observed_ms INTEGER");
   }
 
   close(): void {
@@ -269,6 +276,8 @@ export class XStore {
       INSERT INTO x_accounts (handle, user_id, name, verified, followers, collected_at)
       VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(handle) DO UPDATE SET
+        avatar_url = CASE WHEN x_accounts.user_id = excluded.user_id THEN x_accounts.avatar_url ELSE NULL END,
+        avatar_observed_ms = CASE WHEN x_accounts.user_id = excluded.user_id THEN x_accounts.avatar_observed_ms ELSE NULL END,
         user_id = excluded.user_id,
         name = excluded.name,
         verified = excluded.verified,
@@ -277,12 +286,22 @@ export class XStore {
     `).run(user.handle, user.id, user.name ?? user.handle, user.verified ? 1 : 0, user.followers ?? null, user.collectedAt ?? null);
   }
 
-  getAccount(handle: string): { handle: string; userId: string | null; name: string | null; verified: boolean; followers: number | null } | null {
-    const row = this.db.query("SELECT handle, user_id, name, verified, followers FROM x_accounts WHERE lower(handle) = lower(?)").get(handle) as
-      | { handle: string; user_id: string | null; name: string | null; verified: number; followers: number | null }
+  /** Use only an identity-matched, valid avatar from an already scheduled provider response. */
+  updateAccountAvatar(handle: string, userId: string, value: unknown, observedMs: number): boolean {
+    const url = normalizeXAvatar(value);
+    if (!url || !Number.isFinite(observedMs)) return false;
+    return this.db.query(`UPDATE x_accounts SET avatar_url=?, avatar_observed_ms=?
+      WHERE lower(handle)=lower(?) AND user_id=?
+      AND (avatar_observed_ms IS NULL OR avatar_observed_ms<=?)`)
+      .run(url, observedMs, handle, userId, observedMs).changes > 0;
+  }
+
+  getAccount(handle: string): { handle: string; userId: string | null; name: string | null; verified: boolean; followers: number | null; avatarUrl: string | null } | null {
+    const row = this.db.query("SELECT handle, user_id, name, verified, followers, avatar_url FROM x_accounts WHERE lower(handle) = lower(?)").get(handle) as
+      | { handle: string; user_id: string | null; name: string | null; verified: number; followers: number | null; avatar_url: string | null }
       | null;
     if (!row) return null;
-    return { handle: row.handle, userId: row.user_id, name: row.name, verified: row.verified === 1, followers: row.followers };
+    return { handle: row.handle, userId: row.user_id, name: row.name, verified: row.verified === 1, followers: row.followers, avatarUrl: normalizeXAvatar(row.avatar_url) };
   }
 
   getCursor(): string | null {
@@ -614,6 +633,7 @@ export interface XFeedItem {
   postId: string;
   handle: string;
   authorName: string | null;
+  authorAvatarUrl: string | null;
   authorVerified: boolean;
   text: string;
   url: string;
@@ -639,11 +659,15 @@ export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?:
   let analyses: ReturnType<XStore["summariesForPosts"]>;
   try { analyses=store.summariesForPosts(posts,opts.summariesEnabled??false); }
   catch { analyses=new Map(posts.map(p=>[p.postId,{analysis:null,analysisState:"failed" as const}])); }
+  const provider = opts.provider ?? "xdataapi";
+  const configuredAccounts = provider === "twexapi" ? X_ACCOUNTS : X_LEGACY_ACCOUNTS;
+  const profiles = new Map(X_ACCOUNTS.map(a => [a.handle.toLowerCase(), store.getAccount(a.handle)]));
   const items: XFeedItem[] = posts.map((p) => ({
     ...(analyses.get(p.postId) ?? {analysis:null,analysisState:"off" as const}),
     postId: p.postId,
     handle: p.authorHandle,
     authorName: p.authorName,
+    authorAvatarUrl: profiles.get(p.authorHandle.toLowerCase())?.avatarUrl ?? null,
     authorVerified: p.authorVerified,
     text: p.text,
     url: p.url,
@@ -660,7 +684,6 @@ export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?:
     flags: { isRetweet: p.isRetweet, isReply: p.isReply, isQuote: p.isQuote },
   }));
   const ledger = opts.ledgerStore ?? store;
-  const provider = opts.provider ?? "xdataapi";
   const providerLabel = provider === "twexapi" ? "TwexAPI" : "XDataAPI";
   const budget = ledger.budgetSummary(nowMs);
   const lastRun = ledger.lastRun();
@@ -701,8 +724,8 @@ export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?:
       lastRun.status === "outage" ? `${providerLabel} 暂时不可用（5xx/超时），显示上次成功结果。` :
       `最近一次采集未成功：${lastRun.errorMessage ?? lastRun.reason ?? lastRun.status}`;
   }
-  const accounts = (provider === "twexapi" ? X_ACCOUNTS : X_LEGACY_ACCOUNTS).map((a) => {
-    const stored = store.getAccount(a.handle);
+  const accounts = configuredAccounts.map((a) => {
+    const stored = profiles.get(a.handle.toLowerCase());
     return {
       handle: a.handle,
       name: stored?.name ?? a.name,
@@ -710,6 +733,7 @@ export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?:
       note: a.note,
       configured: true,
       profileResolved: Boolean(stored?.userId),
+      avatarUrl: stored?.avatarUrl ?? null,
     };
   });
   return {
