@@ -4,6 +4,7 @@ import XMediaGrid from "./XMedia";
 import XQuoteCard from "./XQuoteCard";
 import ExpandableXText from "./XRichText";
 import type { XFeedItem } from "./types";
+import XPostTranslation from "./XPostTranslation";
 import {
   formatCardDateTime,
   formatFullDateTime,
@@ -13,6 +14,7 @@ import {
 
 type Props = {
   item: XFeedItem;
+  targetLang: string;
   unread: boolean;
   bookmarked?: boolean;
   selected?: boolean;
@@ -24,7 +26,7 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
   return target instanceof Element && Boolean(target.closest("a, button, video, audio, input, select, textarea"));
 }
 
-export default function XPostCard({ item, unread, bookmarked = false, selected = false, onOpen, onToggleBookmark }: Props) {
+export default function XPostCard({ item, targetLang, unread, bookmarked = false, selected = false, onOpen, onToggleBookmark }: Props) {
   const media = Array.isArray(item.media) ? item.media : [];
   const quote = item.quote ?? null;
 
@@ -80,7 +82,7 @@ export default function XPostCard({ item, unread, bookmarked = false, selected =
 
       <ExpandableXText text={item.text} clampLines={4} className="x-card-text-wrap" />
 
-      {item.analysis && item.analysisState === "ready" && (
+      {item.analysis && item.analysisState === "ready" ? (
         <section className="x-ai-summary x-ai-summary-card" aria-label="AI 中文摘要">
           <div className="x-ai-heading">
             <span className="x-ai-label">AI 中文摘要</span>
@@ -88,7 +90,12 @@ export default function XPostCard({ item, unread, bookmarked = false, selected =
           </div>
           <p className="x-ai-text">{item.analysis.summaryZh}</p>
         </section>
+      ) : (
+        <p className="x-ai-state x-ai-state-card" aria-label="AI 中文摘要状态">
+          AI 中文摘要 · {item.analysisState === "pending" ? "等待后台生成" : item.analysisState === "failed" ? "生成失败，保留原帖" : "暂未启用"}
+        </p>
       )}
+      <XPostTranslation item={item} targetLang={targetLang} />
 
       {media.length > 0 && <XMediaGrid media={media} variant="feed" />}
       {quote && <XQuoteCard quote={quote} compact />}

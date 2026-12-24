@@ -1430,3 +1430,9 @@ html[data-theme="dark"] .x-feed {
     scroll-behavior: auto !important;
   }
 }
+/* X original translation remains separate from AI summary and original text. */
+.x-translation { margin: 10px 0 14px; overflow-wrap: anywhere; }
+.x-translation:has(.x-ai-text) { padding: 12px 14px; border: 1px solid var(--x-hairline); border-radius: 4px; }
+.x-translate-btn { margin-right: 8px; font-size: 12px; min-height: 32px; }
+.x-translate-btn:disabled { opacity: .55; cursor: wait; }
+.x-ai-state-card { margin: 8px 0; padding: 6px 0; }

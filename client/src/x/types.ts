@@ -93,6 +93,7 @@ export type XFeedResponse = {
   };
   accounts: XFeedAccount[];
   counts: { totalStored: number; recentStored: number; shown: number };
+  summaryWorker?: {checkedAt:string;reason:string;processed:number;accepted:number;route:string|null;retryAfterSec:number|null}|null;
   disclaimer: string;
   items: XFeedItem[];
 };
