@@ -98,16 +98,29 @@ export function aiConfig(env: AiEnv = process.env): AiConfig {
 /** X-only public-post providers. Fixed official endpoints; no user-controlled URL or paid fallback model.
  * Keep all normal AI budgets, gate and validation. Credentials never travel to another provider.
  */
-export type XAiProvider = "groq" | "cloudflare" | "openrouter";
+export type XAiProvider = "groq" | "cloudflare" | "openrouter" | "siliconflow";
+const SILICONFLOW_FREE_BASE="https://api.siliconflow.cn/v1";
+export const SILICONFLOW_FREE_MODEL="Qwen/Qwen2.5-7B-Instruct";
+// Official free input+output, JSON mode: https://www.siliconflow.cn/models/Qwen%2FQwen2.5-7B-Instruct
+// Reuse AI3 only when its configured endpoint is the matching official CN service.
+// Never consume the separately configured, potentially paid AI3_MODEL.
+function siliconFlowFreeKey(env:AiEnv):string|undefined {
+  if(env.X_AI_SILICONFLOW_ENABLED?.trim().toLowerCase()==="false")return undefined;
+  const dedicated=env.SILICONFLOW_API_KEY?.trim();
+  if(dedicated)return dedicated;
+  return env.AI3_API_BASE?.trim().replace(/\/+$/,"")===SILICONFLOW_FREE_BASE ? env.AI3_API_KEY?.trim():undefined;
+}
 export function xAiProviders(env: AiEnv): XAiProvider[] {
   if (env.AI_ENABLED?.trim().toLowerCase() === "false") return [];
-  return (["groq","cloudflare","openrouter"] as const).filter(p => {
+  return (["groq","cloudflare","siliconflow","openrouter"] as const).filter(p => {
+    if (p === "siliconflow") return !!siliconFlowFreeKey(env);
     if (p === "cloudflare") return !!env.CLOUDFLARE_API_TOKEN?.trim() && /^[a-f0-9]{32}$/i.test(env.CLOUDFLARE_ACCOUNT_ID?.trim() ?? "");
     return !!(p === "groq" ? env.GROQ_API_KEY : env.OPENROUTER_API_KEY)?.trim();
   });
 }
 
 export function xProviderEnv(env: AiEnv, provider: XAiProvider): AiEnv {
+  if(provider==="siliconflow") return {...env,AI_API_KEY:siliconFlowFreeKey(env)??"",AI_API_BASE:SILICONFLOW_FREE_BASE,AI_MODEL:SILICONFLOW_FREE_MODEL};
   if (provider === "cloudflare") {
     const id = env.CLOUDFLARE_ACCOUNT_ID?.trim() ?? "";
     const valid = /^[a-f0-9]{32}$/i.test(id);
@@ -125,7 +138,7 @@ export function xProviderEnv(env: AiEnv, provider: XAiProvider): AiEnv {
 
 
 /** News fallback is confined to public snapshot metadata (selection and grouping). */
-export type NewsAiRoute = "primary" | XAiProvider;
+export type NewsAiRoute = "primary" | Exclude<XAiProvider,"siliconflow">;
 export function newsAiRoutes(env:AiEnv):NewsAiRoute[] {
   const routes:NewsAiRoute[]=aiConfig(env).enabled?["primary"]:[];
   if (env.AI_ENABLED?.trim().toLowerCase()==="false" || env.AI_NEWS_FALLBACK_ENABLED?.trim().toLowerCase()==="false") return routes;

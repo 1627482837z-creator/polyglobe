@@ -182,6 +182,7 @@ export async function aiChatJson<S extends z.ZodType>(
 async function callAiJson<S extends z.ZodType>(
   opts: ChatJsonOpts<S>, deps: AiDeps, provider?: XAiProvider,
 ): Promise<AiCallResult<z.infer<S>>> {
+  if(provider==="siliconflow"&&opts.purpose!=="x_summary")throw new Error("SiliconFlow free route is X summary only");
   const env = deps.env ?? process.env;
   const primaryCfg = aiConfig(env);
   const cfg: AiConfig = provider ? aiConfig(xProviderEnv(env, provider)) : primaryCfg;
@@ -394,6 +395,15 @@ async function callAiJson<S extends z.ZodType>(
         logicalKey,
         message: `HTTP 429${code ? ` code=${code}` : ""}`,
       };
+    }
+
+    if (provider==="siliconflow" && status===402) {
+      // Payment/balance refusal for the free model: stop this route for a day, never switch to a paid SiliconFlow model.
+      const pause=86400000;
+      state={...state,busyUntil:Math.max(state.busyUntil,at+pause)};
+      saveCircuit(deps.sqlite,state,at,circuitKey);
+      settleAttempt(deps.sqlite,receipt.id,{state:"failed",httpStatus:402,errorKind:"payment_required",latencyMs,now:at});
+      return {ok:false,kind:"busy",status:402,retryAfterSec:pause/1000,logicalKey,message:"SiliconFlow 免费模型要求付费/余额，已暂停该路由"};
     }
 
     if (status === 401 || status === 403) {

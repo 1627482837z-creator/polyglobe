@@ -61,16 +61,20 @@ basis 从本条 text 原样连续复制8–160字符（不足8则全文），不
 仅返回 JSON 对象 {"items":[{"postId":"原ID字符串","summaryZh":"中文摘要","nature":"事实陈述","basis":"连续原文证据"}]}；所有输入都须有独立结果，不重复ID。`;
 type BatchRun={processed:number;accepted:number;reason?:string;retryAfterSec?:number;route?:XSummaryRoute;diagnostics?:XRouteDiagnostic[];rejections?:Rejections;budgetWindow?:"hour"|"day"|"minute";pinnedRetry?:boolean;usage?:{promptTokens?:number;completionTokens?:number;totalTokens?:number}};
 const DISPATCH_CURSOR="ai_summary_next_route", BATCH_COUNTER="ai_summary_batch_counter";
-const CF_MAX_BATCH="ai_summary_cf_batch_size", CF_SUCCESS_STREAK="ai_summary_cf_success_streak";
+type SmallRoute="cloudflare"|"siliconflow";
+const smallRoute=(route:XSummaryRoute):route is SmallRoute=>route==="cloudflare"||route==="siliconflow";
+const batchKey=(route:SmallRoute)=>route==="cloudflare"?"ai_summary_cf_batch_size":"ai_summary_sf_batch_size";
+const streakKey=(route:SmallRoute)=>route==="cloudflare"?"ai_summary_cf_success_streak":"ai_summary_sf_success_streak";
+const batchLimit=(store:XStore,route:SmallRoute)=>store.getMeta(batchKey(route))==="1"?1:2;
 const RETRY_QUEUE="ai_summary_split_retry_v2";
-type RetryPin={postId:string;hash:string;attempts:number};
+type RetryPin={postId:string;hash:string;attempts:number;route?:SmallRoute};
 function readPins(store:XStore):RetryPin[]{
   try{
     const rows:unknown=JSON.parse(store.getMeta(RETRY_QUEUE)??"[]");
-    return Array.isArray(rows)?rows.filter((v):v is RetryPin=>v&&typeof v.postId==="string"&&/^[a-f0-9]{64}$/.test(v.hash)&&Number.isInteger(v.attempts)).slice(0,BATCH_SIZE):[];
+    return Array.isArray(rows)?rows.filter((v):v is RetryPin=>v&&typeof v.postId==="string"&&/^[a-f0-9]{64}$/.test(v.hash)&&Number.isInteger(v.attempts)&&(v.route===undefined||smallRoute(v.route))).slice(0,BATCH_SIZE):[];
   }catch{return [];}
 }
-const pinFor=(c:XSummaryCandidate):RetryPin=>({postId:c.postId,hash:sha256Hex(c.text),attempts:c.attempts});
+const pinFor=(c:XSummaryCandidate,route:SmallRoute):RetryPin=>({postId:c.postId,hash:sha256Hex(c.text),attempts:c.attempts,route});
 const samePin=(p:RetryPin,c:XSummaryCandidate)=>p.postId===c.postId&&p.hash===sha256Hex(c.text)&&p.attempts===c.attempts;
 function recordYield(store:XStore,route:XSummaryRoute,accepted:number,now:number){
   const key="ai_summary_yield_"+route;
@@ -115,8 +119,8 @@ export class XSummaryWorker {
     const counter=Number.isSafeInteger(counterRaw)&&counterRaw>=0?counterRaw%4:0;
     const candidates=pinned?[pinned]:store.summaryCandidates(now(),BATCH_SIZE,counter===3?"oldest":"newest");
     const finishPin=()=>{if(pinned)store.setMeta(RETRY_QUEUE,JSON.stringify(pins.filter(p=>!samePin(p,pinned))));};
-    const queueSplit=(batch:XSummaryCandidate[])=>{
-      store.setMeta(RETRY_QUEUE,JSON.stringify(batch.map(pinFor).slice(0,BATCH_SIZE)));
+    const queueSplit=(batch:XSummaryCandidate[],route:SmallRoute)=>{
+      store.setMeta(RETRY_QUEUE,JSON.stringify(batch.map(c=>pinFor(c,route)).slice(0,BATCH_SIZE)));
     };
     // 控制单批大小，但长帖单独处理，绝不截断原文再声称全文分析。
     const candidatesBounded:XSummaryCandidate[]=[];let chars=0;
@@ -125,11 +129,12 @@ export class XSummaryWorker {
       candidatesBounded.push(c);chars+=c.text.length;
     }
     if(!candidatesBounded.length) return {processed:0,accepted:0};
-    // Gemma on Workers AI has its own conservative cap; do not send a full four-item primary batch on a fallback.
-    const cfLimit=store.getMeta(CF_MAX_BATCH)==="1"?1:2;
-    const batchFor=(route:XSummaryRoute)=>route==="cloudflare"?candidatesBounded.slice(0,cfLimit):candidatesBounded;
+    // Two-item maximum for smaller providers; adapt independently using existing acceptance criteria.
+    const limits={cloudflare:batchLimit(store,"cloudflare"),siliconflow:batchLimit(store,"siliconflow")};
+    const batchFor=(route:XSummaryRoute)=>smallRoute(route)?candidatesBounded.slice(0,limits[route]):candidatesBounded;
     const routes=xSummaryRoutes(env);
-    const nextRoute=pinned&&routes.includes("cloudflare")?"cloudflare":preferredRoute(store,routes,now());
+    const pinnedRoute=pins[0]?.route??"cloudflare";
+    const nextRoute=pinned&&routes.includes(pinnedRoute)?pinnedRoute:preferredRoute(store,routes,now());
     const result=await xSummaryChatJson(route=>{
       const batch=batchFor(route);
       return {purpose:"x_summary",promptVersion:PROMPT_VERSION,
@@ -139,8 +144,8 @@ export class XSummaryWorker {
     },{sqlite,env,now,fetchFn,gate},nextRoute);
     const batch=batchFor(result.route);
     for(const d of result.diagnostics){
-      if(d.route==="cloudflare"&&["unusable","outage"].includes(d.kind)){
-        store.setMeta(CF_MAX_BATCH,"1");store.setMeta(CF_SUCCESS_STREAK,"0");
+      if(smallRoute(d.route)&&["unusable","outage"].includes(d.kind)){
+        store.setMeta(batchKey(d.route),"1");store.setMeta(streakKey(d.route),"0");
       }
     }
     // Persist next slot across restart; skip the provider that actually handled this batch, including failover.
@@ -148,10 +153,10 @@ export class XSummaryWorker {
     if(routes.length&&routeIndex>=0)store.setMeta(DISPATCH_CURSOR,routes[(routeIndex+1)%routes.length]!);
     if(!result.ok){
       // 共享预算、鉴权、限流等失败不消耗逐帖重试次数；后台冷却，不影响原帖。
-      const splitRetry=result.route==="cloudflare"&&batch.length>1&&result.kind==="unusable";
+      const splitRetry=smallRoute(result.route)&&batch.length>1&&result.kind==="unusable";
       this.nextAt=now()+Math.max(60_000,(result.retryAfterSec??(splitRetry?60:300))*1000);
       // A malformed multi-item response is not proof each individual item failed. Split on the next turn.
-      if(splitRetry)queueSplit(batch);
+      if(splitRetry&&smallRoute(result.route))queueSplit(batch,result.route);
       if(result.kind==="unusable")recordYield(store,result.route,0,now());
       if(!splitRetry&&(result.kind==="unusable"||result.kind==="other")){
         for(const c of batch)store.saveSummary(c,null,now());
@@ -183,21 +188,21 @@ export class XSummaryWorker {
       if(!checked.ok){
         reject(checked.reason);
         // Keep successful siblings. Pin only the rejected IDs for a separate attempt.
-        if(result.route==="cloudflare"&&batch.length>1){split.push(c);continue;}
+        if(smallRoute(result.route)&&batch.length>1){split.push(c);continue;}
       }
       if(!store.saveSummary(c,checked.ok?checked.value:null,now()))reject("stale_write");
       else if(checked.ok)accepted++;
     }
     finishPin();
-    if(split.length)queueSplit(split);
+    if(split.length&&smallRoute(result.route))queueSplit(split,result.route);
     recordYield(store,result.route,accepted,now());
-    if(result.route==="cloudflare"){
-      if(accepted!==batch.length){store.setMeta(CF_MAX_BATCH,"1");store.setMeta(CF_SUCCESS_STREAK,"0");}
-      else if(cfLimit===1){
-        const old=Number(store.getMeta(CF_SUCCESS_STREAK)??"0");
+    if(smallRoute(result.route)){
+      if(accepted!==batch.length){store.setMeta(batchKey(result.route),"1");store.setMeta(streakKey(result.route),"0");}
+      else if(limits[result.route]===1){
+        const old=Number(store.getMeta(streakKey(result.route))??"0");
         const streak=(Number.isInteger(old)&&old>=0?old:0)+1;
-        store.setMeta(CF_SUCCESS_STREAK,String(streak>=3?0:streak));
-        if(streak>=3)store.setMeta(CF_MAX_BATCH,"2");
+        store.setMeta(streakKey(result.route),String(streak>=3?0:streak));
+        if(streak>=3)store.setMeta(batchKey(result.route),"2");
       }
     }
     store.setMeta(BATCH_COUNTER,String((counter+1)%4));
