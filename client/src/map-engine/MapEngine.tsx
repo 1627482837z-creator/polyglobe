@@ -99,7 +99,7 @@ export type MapEngineProps = {
 
 const IDLE_WAIT_MS = 1500;
 const MIN_PRELOAD_MS = 260;
-const SWITCH_FIT_MS = 760;
+const SWITCH_FIT_MS = 900;
 const TILE_ERR_UI_THRESHOLD = 3;
 const MAP_MAX_ZOOM = 19.5;
 const MAP_MIN_ZOOM = 0;
@@ -904,14 +904,23 @@ export default function MapEngine(props: MapEngineProps) {
           map.stop();
           map.jumpTo(oldCam);
         }
-        map.easeTo({
-          center: view.center,
-          zoom: view.zoom,
-          bearing: 0,
-          pitch: 0,
-          duration: SWITCH_FIT_MS,
-          essential: true,
-        });
+        const reduceMotion = typeof window !== "undefined" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        if (reduceMotion) {
+          map.jumpTo({ center: view.center, zoom: view.zoom, bearing: 0, pitch: 0 });
+        } else {
+          // Apple-Keynote 式连续镜头：先用 van Wijk 飞行弧完成「拉远 → 滑行 → 推近」，
+          // 避免跨洲长距离切换时平面式平移 + 缩放同时硬切造成的眩晕和跳变。
+          map.flyTo({
+            center: view.center,
+            zoom: view.zoom,
+            bearing: 0,
+            pitch: 0,
+            curve: 1.34,
+            speed: 1.55,
+            essential: true,
+          });
+        }
         fittedRequestRef.current = reqId;
         zoomRef.current = view.zoom;
         setZoom(view.zoom);
@@ -1342,7 +1351,7 @@ export default function MapEngine(props: MapEngineProps) {
           <span aria-hidden="true">←</span> 太空地球
         </button>
         <div className="map-title" title={target?.name ?? ""}>
-          <strong data-testid="map-country-name">{target?.name ?? "全球"}</strong>
+          <strong key={target?.code ?? "global"} className="pg-swap" data-testid="map-country-name">{target?.name ?? "全球"}</strong>
           <span>POLYGLOBE MAP</span>
         </div>
         <span className="map-chip map-chip-lod" data-testid="map-lod" title="当前缩放层级 LOD">
@@ -1425,6 +1434,7 @@ export default function MapEngine(props: MapEngineProps) {
 
       {/* 左侧/移动端底部新闻面板 */}
       <aside
+        key={target?.code ?? "global"}
         className={`map-news-panel ${panelCollapsed ? "collapsed" : ""}`}
         aria-label="地图新闻面板"
         data-testid="map-news-panel"

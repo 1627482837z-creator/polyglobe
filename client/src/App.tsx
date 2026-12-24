@@ -59,7 +59,6 @@ import { GlassCard } from "./components/liquid-glass/index";
 import { CHANNEL_TO_ISO, ISO_TO_CHANNEL, getCountry, shortCountryName } from "./geo";
 import {
   INITIAL_MAP_ENGINE,
-  globeShouldPause,
   reduceMapEngine,
   type MapEngineEvent,
   type MapEngineSnapshot,
@@ -546,22 +545,38 @@ export default function App() {
     if (!c) return {};
     return { lat: c.label[1], lon: c.label[0], span: c.span, area: c.area };
   }, []);
-  const selectChannel = useCallback(
+  // 选台入口在双引擎地图回调之后定义：地图已接管时要把选中的国家同步飞过去，
+  // 而不是只改 Three.js 的 focus（后者在地图模式下被暂停，会导致左栏与地图错位）。
+  const focusGlobeOnChannel = useCallback(
     (id: string) => {
-      // 移动端选完频道就收起抽屉，避免抽屉继续盖住地球。
-      if (typeof window !== "undefined" && window.innerWidth <= 960) {
-        setMobileLeftOpen(false);
-        setMobileRightOpen(false);
-        popLayerFromUi("drawer");
-      }
-      updatePrefs({ selectedId: id });
-      setGeoFocus(null);
       // 回到全球：经纬度归零 + fit 距离，平滑退回整球视角
       if (id === "global") setFocus({ id, nonce: Date.now(), lat: 0, lon: 0, fit: true, hold: false });
       else setFocus({ id, nonce: Date.now(), ...geoPayloadForChannel(id) });
     },
-    [updatePrefs, popLayerFromUi, geoPayloadForChannel],
+    [geoPayloadForChannel],
   );
+  const mapEnterRef = useRef<(hit: { code: string; name?: string; nameEn?: string; lat?: number; lon?: number }) => void>(
+    () => {},
+  );
+  // 刷新/带 country 参数回到页面时，本地仍保存着上次选中的国家频道：
+  // 等开场动画结束（或用户跳过开场）后把地球平滑转到该国，避免左栏/HUD 已选中 A 而地球停在默认朝向。
+  const restoredInitialFocusRef = useRef(false);
+  useEffect(() => {
+    const apply = () => {
+      if (restoredInitialFocusRef.current) return;
+      restoredInitialFocusRef.current = true;
+      const id = prefs.selectedId;
+      if (!id || id === "global" || !CHANNEL_TO_ISO[id]) return;
+      setGeoFocus(null);
+      setFocus({ id, nonce: Date.now(), ...geoPayloadForChannel(id) });
+    };
+    if (typeof document === "undefined" || !document.documentElement.dataset.arrival) {
+      apply();
+      return;
+    }
+    window.addEventListener("arrivalend", apply, { once: true });
+    return () => window.removeEventListener("arrivalend", apply);
+  }, [geoPayloadForChannel, prefs.selectedId]);
 
   // 点击未覆盖频道国家：高亮边界 + 聚焦并按面积缩放 + 显示国家地理面板
   const selectGeoCountry = useCallback(
@@ -626,6 +641,12 @@ export default function App() {
       updatePrefs({ selectedId: id });
       setGeoFocus(null);
       setFocus({ id, nonce: Date.now(), ...geoPayloadForChannel(id) });
+      // 地图模式里点“查看头条”：让背后的地图同步飞到该国家，关闭详情后不留下旧国家。
+      if (mapSnapshotRef.current.state !== "GLOBAL" && id !== "global") {
+        const iso = CHANNEL_TO_ISO[id];
+        const c = iso ? getCountry(iso) : null;
+        if (c) mapEnterRef.current({ code: c.id, name: shortCountryName(c), nameEn: c.nameEn, lat: c.label[1], lon: c.label[0] });
+      }
       try {
         await markChannelRead(id);
         // 立即拉新数据：服务端已清 NEW，界面马上同步
@@ -820,8 +841,12 @@ export default function App() {
         channelId,
       };
       syncSelectionForMap(target);
-      const wasActive = mapSnapshotRef.current.state === "MAP_ACTIVE";
-      clearMapTimers();
+      const snap = mapSnapshotRef.current;
+      const leaving = snap.state === "TRANSITION_TO_GLOBE";
+      const wasActive = snap.state === "MAP_ACTIVE";
+      // 退场过渡中改点另一个国家：不要清掉 GLOBE_READY 计时器（否则状态机会卡在
+      // TRANSITION_TO_GLOBE）。把 ENTER 记为 pending，由退场计时器兑现后再进入。
+      if (!leaving) clearMapTimers();
       const req = ++mapReqRef.current;
       setMapEngineMounted(true);
       setMapTarget(target);
@@ -830,6 +855,7 @@ export default function App() {
     },
     [applyMapSnapshot, clearMapTimers, syncSelectionForMap],
   );
+  mapEnterRef.current = enterCountryMap;
 
   const handleMapReveal = useCallback(() => {
     const snap = mapSnapshotRef.current;
@@ -845,6 +871,14 @@ export default function App() {
     }, 840);
   }, [applyMapSnapshot]);
 
+  const resetGlobeAfterLeave = useCallback(() => {
+    // 返回全球视角：重置 Three.js 到整球视角并清掉国家详情/面板
+    setDetailId(null);
+    setGeoFocus(null);
+    updatePrefs({ selectedId: "global" });
+    focusGlobeOnChannel("global");
+  }, [updatePrefs, focusGlobeOnChannel]);
+
   const leaveMap = useCallback(
     (_opts?: { toGlobal?: boolean }) => {
       const snap = mapSnapshotRef.current;
@@ -859,17 +893,51 @@ export default function App() {
         if (cur.state !== "TRANSITION_TO_GLOBE") return;
         const after = applyMapSnapshot({ type: "GLOBE_READY", requestId: cur.requestId });
         if (after.state === "TRANSITION_TO_MAP") {
-          // 退场动画期间用户又请求进入：兑现挂起的 ENTER
+          // 退场动画期间用户又请求进入：兑现挂起的 ENTER（target 已是最后请求的国家）
           const req = ++mapReqRef.current;
           applyMapSnapshot({ type: "ENTER", requestId: req });
           return;
         }
-        // 返回全球视角：重置 Three.js 到整球视角并清掉国家详情/面板
-        setDetailId(null);
-        selectChannel("global");
+        resetGlobeAfterLeave();
       }, 760);
     },
-    [applyMapSnapshot, clearMapTimers, selectChannel],
+    [applyMapSnapshot, clearMapTimers, resetGlobeAfterLeave],
+  );
+
+  // 国家频道列表 / 同题报道 / 地球空白处的统一选台入口：
+  // - 地图已接管（MAP_ACTIVE / 进入中）：把 MapLibre 目标同步飞到所选国家，避免左栏与地图错位；
+  // - 退场中：交给状态机 pending 逻辑，退场结束后直接进入新国家；
+  // - GLOBAL：保持原有行为，只驱动 Three.js 地球平滑旋转 + 自适应缩放；
+  // - 在地图里选“全球综合”：退出地图回到整球视角。
+  const selectChannel = useCallback(
+    (id: string) => {
+      // 移动端选完频道就收起抽屉，避免抽屉继续盖住地球/地图。
+      if (typeof window !== "undefined" && window.innerWidth <= 960) {
+        setMobileLeftOpen(false);
+        setMobileRightOpen(false);
+        popLayerFromUi("drawer");
+      }
+      const snap = mapSnapshotRef.current;
+      if (id === "global") {
+        updatePrefs({ selectedId: "global" });
+        setGeoFocus(null);
+        if (snap.state !== "GLOBAL") leaveMap();
+        else focusGlobeOnChannel("global");
+        return;
+      }
+      if (snap.state !== "GLOBAL") {
+        const iso = CHANNEL_TO_ISO[id];
+        const c = iso ? getCountry(iso) : null;
+        if (c) {
+          enterCountryMap({ code: c.id, name: shortCountryName(c), nameEn: c.nameEn, lat: c.label[1], lon: c.label[0] });
+          return;
+        }
+      }
+      updatePrefs({ selectedId: id });
+      setGeoFocus(null);
+      focusGlobeOnChannel(id);
+    },
+    [updatePrefs, popLayerFromUi, leaveMap, enterCountryMap, focusGlobeOnChannel],
   );
 
   const handleCountryActivateMap = useCallback(
@@ -2194,7 +2262,9 @@ export default function App() {
                   onCountryClick={spaceView ? undefined : selectGeoCountry}
                   onCountryActivate={spaceView ? undefined : handleCountryActivateMap}
                   onZoomNear={spaceView ? undefined : handleZoomNearMap}
-                  paused={globeShouldPause(mapSnapshot.state)}
+                  // 地图加载/预载期间仍让地球把聚焦动画播完，交叉淡入时镜头运动连续；
+                  // 地图完全显露后再暂停 Three.js 停帧省 GPU。
+                  paused={mapSnapshot.state === "MAP_ACTIVE" || (mapSnapshot.state === "TRANSITION_TO_MAP" && mapRevealed)}
                   layers={renderedLayers}
                   spaceView={spaceView}
                   solarSource={solarSource}
