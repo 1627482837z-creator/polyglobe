@@ -74,6 +74,8 @@ export type AiCallFail = {
   status?: number;
   logicalKey: string;
   message: string;
+  /** Non-sensitive output/transport classification, never payload or secrets. */
+  diagnostic?: "timeout" | "network" | "http_5xx" | "body_json" | "empty_content" | "length" | "schema" | "content_refused";
 };
 
 export type AiCallResult<T> = AiCallOk<T> | AiCallFail;
@@ -305,7 +307,7 @@ export async function aiChatJson<S extends z.ZodType>(
           temperature,
           ...(provider === "groq" ? {max_completion_tokens:maxTokens, reasoning_effort:"none"} : {max_tokens:maxTokens}),
           response_format: { type: "json_object" },
-          ...(provider === "openrouter" ? {provider:{max_price:{prompt:0,completion:0,request:0},require_parameters:true}} : provider ? {} : {thinking:{type:"disabled"}}),
+          ...(provider === "openrouter" ? {provider:{max_price:{prompt:0,completion:0,request:0},require_parameters:true}} : provider === "cloudflare" ? {chat_template_kwargs:{enable_thinking:false}} : provider ? {} : {thinking:{type:"disabled"}}),
           stream: false,
         }),
         signal: AbortSignal.timeout(opts.timeoutMs ?? cfg.timeoutMs),
@@ -328,7 +330,7 @@ export async function aiChatJson<S extends z.ZodType>(
           openMs: cfg.circuitOpenMs,
         });
         saveCircuit(deps.sqlite, state, at, circuitKey);
-        return { ok: false, kind: "outage", logicalKey, message: "请求超时（结果未知），计入故障熔断" };
+        return { ok: false, kind: "outage", logicalKey, diagnostic:"timeout", message: "请求超时（结果未知），计入故障熔断" };
       }
       settleAttempt(deps.sqlite, receipt.id, {
         state: "failed",
@@ -344,7 +346,7 @@ export async function aiChatJson<S extends z.ZodType>(
         openMs: cfg.circuitOpenMs,
       });
       saveCircuit(deps.sqlite, state, at, circuitKey);
-      return { ok: false, kind: "outage", logicalKey, message: `网络错误：${String(err).slice(0, 160)}` };
+      return { ok: false, kind: "outage", logicalKey, diagnostic:"network", message: `网络错误：${String(err).slice(0, 160)}` };
     }
 
     const status = res.status;
@@ -432,7 +434,7 @@ export async function aiChatJson<S extends z.ZodType>(
         latencyMs,
         now: at,
       });
-      return { ok: false, kind: "outage", status, logicalKey, message: `HTTP ${status}` };
+      return { ok: false, kind: "outage", status, logicalKey, diagnostic:"http_5xx", message: `HTTP ${status}` };
     }
 
     if (status < 200 || status >= 300) {
@@ -459,7 +461,7 @@ export async function aiChatJson<S extends z.ZodType>(
         latencyMs,
         now: at,
       });
-      return { ok: false, kind: "unusable", status, logicalKey, message: "响应体不是 JSON 对象" };
+      return { ok: false, kind: "unusable", status, logicalKey, diagnostic:"body_json", message: "响应体不是 JSON 对象" };
     }
 
     const choices = envelope.choices as Array<{ message?: { content?: unknown }; finish_reason?: string }> | undefined;
@@ -477,12 +479,13 @@ export async function aiChatJson<S extends z.ZodType>(
         tokensOut: usage?.completionTokens ?? null,
         now: at,
       });
-      return { ok: false, kind: "refused", status, logicalKey, message: `finish_reason=${finish}` };
+      return { ok: false, kind: "refused", status, logicalKey, diagnostic:"content_refused", message: `finish_reason=${finish}` };
     }
 
     const content = typeof choice?.message?.content === "string" ? choice.message.content : "";
     let data: z.infer<S>;
     try {
+      if(opts.purpose==="x_summary" && finish==="length")throw new Error("truncated X batch");
       data = opts.schema.parse(extractJson(content));
     } catch (err) {
       // 输出不可用：记回执，不计熔断；返回 unusable 让上层决定是否重试（重试会算新 attempt）
@@ -500,6 +503,7 @@ export async function aiChatJson<S extends z.ZodType>(
         kind: "unusable",
         status,
         logicalKey,
+        diagnostic:finish==="length"?"length":!content.trim()?"empty_content":"schema",
         message: `模型输出不可用：${String(err).slice(0, 160)}`,
       };
     }
@@ -537,19 +541,28 @@ export type XSummaryRoute = "primary" | XAiProvider;
 export function xSummaryRoutes(env:AiEnv):XSummaryRoute[] {
   return [...(aiConfig(env).enabled ? ["primary" as const] : []),...xAiProviders(env)];
 }
+export type XRouteDiagnostic = {route:XSummaryRoute;kind:string;status?:number;detail?:AiCallFail["diagnostic"];ms:number};
+type XRouteResult<T> = AiCallResult<T> & {route:XSummaryRoute;diagnostics:XRouteDiagnostic[]};
 export async function xSummaryChatJson<S extends z.ZodType>(
-  opts: ChatJsonOpts<S>, deps: AiDeps, nextRoute?: XSummaryRoute,
-): Promise<AiCallResult<z.infer<S>> & {route:XSummaryRoute}> {
-  if (opts.purpose !== "x_summary") throw new Error("X summary provider only");
+  optsForRoute: (route:XSummaryRoute)=>ChatJsonOpts<S>, deps: AiDeps, nextRoute?: XSummaryRoute,
+): Promise<XRouteResult<z.infer<S>>> {
   const routes=xSummaryRoutes(deps.env??process.env);
-  if(!routes.length) return {...await aiChatJson(opts,deps),route:"primary"};
   const start=Math.max(0,routes.indexOf(nextRoute??"primary"));
-  const ordered=[...routes.slice(start),...routes.slice(0,start)];
-  let result: (AiCallResult<z.infer<S>> & {route:XSummaryRoute})|undefined;
+  const ordered=routes.length?[...routes.slice(start),...routes.slice(0,start)]:["primary" as const];
+  let result: XRouteResult<z.infer<S>>|undefined;
   let retryAfter:number|undefined;
+  const diagnostics:XRouteDiagnostic[]=[];
   for(const route of ordered){
-    result={...await aiChatJson(opts,deps,route==="primary"?undefined:route),route};
+    const opts=optsForRoute(route);
+    if(opts.purpose!=="x_summary")throw new Error("X summary provider only");
+    const now=deps.now??Date.now, at=now();
+    const r=await aiChatJson(opts,deps,route==="primary"?undefined:route);
+    diagnostics.push({route,kind:r.ok?(r.cached?"cached":"ok"):r.kind,
+      ...(!r.ok?{status:r.status,detail:r.diagnostic}:{}),ms:Math.max(0,now()-at)});
+    result={...r,route,diagnostics};
     if(result.ok || !["off","busy","outage","auth"].includes(result.kind))return result;
+    // A timed-out request has an unknown upstream outcome. Do not immediately submit the same data again.
+    if(result.diagnostic==="timeout")return result;
     if(result.kind!=="off")retryAfter=Math.min(retryAfter??Infinity,result.retryAfterSec??300);
   }
   if(!result)throw new Error("no configured X summary provider");
