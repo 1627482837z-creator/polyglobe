@@ -33,7 +33,7 @@ import { getIssPosition, refreshTleCache } from "./tle";
 
 import { dbFileExists, runMigrations } from "./db";
 import { admin1Text, geoDetailTile, geoMeta, validTileCoords } from "./geo";
-import { getXFeedPayload, getXStatusPayload, initXModule, startXCollector } from "./x";
+import { getXFeedPayload, getXStatusPayload, initXModule, startXCollector, startXSummaryWorker } from "./x";
 import { buildSelectionResponse, kickSelectionJob, liveKeysOf } from "./ai/selection";
 import { buildHotResponse, kickGroupingJob, type HotSnapshotChannel } from "./ai/grouping";
 import { buildBriefingResponse, type BriefingSnapshotChannel } from "./ai/briefing";
@@ -663,6 +663,7 @@ const server = Bun.serve({
 
 // X 实时动态后台采集：至少 30 分钟一次；只在服务启动后运行，不阻塞主站快照/地球
 startXCollector();
+startXSummaryWorker(sqliteDb,()=>isFrozen()||isRefreshing()||process.env.ENTRY_REFRESH==="off");
 
 console.log(`[server] POLYGLOBE standalone listening on http://localhost:${PORT}`);
 console.log(

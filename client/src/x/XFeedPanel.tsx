@@ -20,6 +20,8 @@ type XFeedItem = {
   countryConfidence: "single" | "multiple" | "none";
   metrics: { likes: number | null; retweets: number | null; replies: number | null; views: number | null };
   flags: { isRetweet: boolean; isReply: boolean; isQuote: boolean };
+  analysis?: {summaryZh:string;nature:string;basis:string;model:string;analyzedAt:string}|null;
+  analysisState?: "ready"|"pending"|"failed"|"off";
 };
 
 type XFeedResponse = {
@@ -272,7 +274,22 @@ export default function XFeedPanel() {
               </time>
             </div>
 
-            <p className="x-text">{it.text}</p>
+            {it.analysis && it.analysisState==="ready" ? (
+              <div className="x-ai-summary">
+                <div className="x-ai-heading"><span>AI 中文摘要</span><span className="x-tag">{it.analysis.nature} · 未独立核验</span></div>
+                <p className="x-text x-ai-text">{it.analysis.summaryZh}</p>
+                <details className="x-original">
+                  <summary>展开原始推文与摘要依据</summary>
+                  <p className="x-text">{it.text}</p>
+                  <p className="x-basis">原文依据：{it.analysis.basis}</p>
+                </details>
+              </div>
+            ) : (
+              <div className="x-ai-fallback">
+                <span className="x-summary-state">{it.analysisState==="pending"?"AI 摘要待后台处理":it.analysisState==="failed"?"AI 摘要不可用 · 显示原文":"AI 摘要暂未提供 · 显示原文"}</span>
+                <p className="x-text">{it.text}</p>
+              </div>
+            )}
 
             <div className="x-tags">
               <span className="x-tag x-tag-unverified">未核验原帖</span>
@@ -308,7 +325,7 @@ export default function XFeedPanel() {
       </div>
 
       <div className="x-foot">
-        独立 x.db 存储 · 不进入新闻正文库与 AI 精选 · 采集失败不影响地球与原有新闻
+        独立 x.db 存储 · AI 摘要仅基于原帖，不代表新闻核验 · 采集或摘要失败不影响其他功能
       </div>
     </div>
   );

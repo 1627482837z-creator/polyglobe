@@ -253,3 +253,11 @@
 @media (prefers-reduced-motion: reduce) {
   .x-spinner { animation: none; }
 }
+/* X 摘要为主，原帖和可追溯摘录始终可展开。 */
+.x-ai-summary{padding:8px 10px;border:1px solid color-mix(in srgb,var(--accent,#4fe3ff) 20%,transparent);border-radius:9px;margin:6px 0;background:color-mix(in srgb,var(--accent,#4fe3ff) 5%,transparent)}
+.x-ai-heading{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;color:var(--accent,#4fe3ff);font-size:11px;font-weight:650}
+.x-ai-text{font-size:14px;line-height:1.65;font-weight:500;margin:8px 0}
+.x-original{border-top:1px solid var(--glass-border,rgba(120,190,255,.12));padding-top:6px;font-size:11px;color:var(--muted,#8ea7c2)}
+.x-original summary{cursor:pointer;padding:5px 0;color:var(--accent,#4fe3ff)}
+.x-original p,.x-basis{white-space:pre-wrap;overflow-wrap:anywhere}
+.x-basis,.x-summary-state{font-size:11px;color:var(--muted,#8ea7c2);line-height:1.5}

@@ -8,6 +8,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { countryNames } from "./countries";
+import { X_SUMMARY_VERSION, type XSummary, type XSummaryCandidate, type XSummaryState } from "./summaryTypes";
 
 export const X_LEGACY_ACCOUNTS = [
   { handle: "Reuters", name: "Reuters", tier: 1, note: "通讯社" },
@@ -188,6 +189,15 @@ export class XStore {
         is_quote INTEGER NOT NULL DEFAULT 0,
         first_seen_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS x_post_summaries (
+        post_id TEXT PRIMARY KEY REFERENCES x_posts(post_id) ON DELETE CASCADE,
+        source_text TEXT NOT NULL,
+        version TEXT NOT NULL,
+        summary_json TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        retry_at INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_x_posts_collected ON x_posts(collected_ms, post_id);
       CREATE INDEX IF NOT EXISTS idx_x_posts_created ON x_posts(created_ms DESC);
       CREATE INDEX IF NOT EXISTS idx_x_posts_handle ON x_posts(author_handle, created_ms DESC);
       CREATE TABLE IF NOT EXISTS x_ledger (
@@ -305,6 +315,11 @@ export class XStore {
       post.likes, post.retweets, post.replies, post.quotes, post.views,
       post.isRetweet ? 1 : 0, post.isReply ? 1 : 0, post.isQuote ? 1 : 0, post.firstSeenAt,
     );
+    // 同一 ID 不计作新帖；若同源较新的返回明确修改了正文，更新正文以使旧摘要失效。
+    if(!res.changes) this.db.query(`UPDATE x_posts SET text=?,lang=?,country_codes=?,country_confidence=?,collected_at=?,collected_ms=?
+      WHERE post_id=? AND lower(author_handle)=lower(?) AND url=? AND created_ms=? AND collected_ms<=? AND text<>?`)
+      .run(post.text,post.lang,JSON.stringify(post.countryCodes),post.countryConfidence,post.collectedAt,collectedMs,
+        post.postId,post.authorHandle,post.url,createdMs,collectedMs,post.text);
     return res.changes > 0;
   }
 
@@ -348,6 +363,49 @@ export class XStore {
       isQuote: r.is_quote === 1,
       firstSeenAt: String(r.first_seen_at),
     }));
+  }
+
+  // 摘要缓存只认精确 ID + 当前原文 + 提示词版本；无过期重复调用。
+  summaryCandidates(now: number, limit = 4): XSummaryCandidate[] {
+    const rows = this.db.query(`
+      SELECT p.post_id AS postId, p.text, COALESCE(s.attempts,0) AS attempts
+      FROM x_posts p LEFT JOIN x_post_summaries s
+        ON s.post_id=p.post_id AND s.source_text=p.text AND s.version=?
+      WHERE s.post_id IS NULL OR (s.summary_json IS NULL AND s.attempts<2 AND s.retry_at<=?)
+      ORDER BY p.collected_ms, p.post_id LIMIT ?
+    `).all(X_SUMMARY_VERSION, now, Math.max(1, Math.min(limit, 20))) as XSummaryCandidate[];
+    return rows;
+  }
+
+  saveSummary(c: XSummaryCandidate, value: XSummary | null, now: number): boolean {
+    // 处理期间如正文改变，不把旧结果绑定到新内容。
+    const result = this.db.query(`
+      INSERT INTO x_post_summaries(post_id,source_text,version,summary_json,attempts,retry_at)
+      SELECT post_id,text,?,?,?,? FROM x_posts WHERE post_id=? AND text=?
+      ON CONFLICT(post_id) DO UPDATE SET source_text=excluded.source_text,version=excluded.version,
+        summary_json=excluded.summary_json,attempts=excluded.attempts,retry_at=excluded.retry_at
+    `)
+      .run(X_SUMMARY_VERSION, value ? JSON.stringify(value) : null, c.attempts+1,
+        value ? 0 : now+5*60_000, c.postId, c.text);
+    return result.changes > 0;
+  }
+
+  summariesForPosts(posts: StoredXPost[], enabled: boolean): Map<string, { analysis: XSummary | null; analysisState: XSummaryState }> {
+    const out = new Map<string, { analysis: XSummary | null; analysisState: XSummaryState }>();
+    if (!posts.length) return out;
+    const q = posts.map(() => "?").join(",");
+    const rows = this.db.query(`SELECT post_id,source_text,summary_json,attempts FROM x_post_summaries WHERE version=? AND post_id IN (${q})`)
+      .all(X_SUMMARY_VERSION, ...posts.map(p=>p.postId)) as {post_id:string;source_text:string;summary_json:string|null;attempts:number}[];
+    const byId = new Map(rows.map(row=>[row.post_id,row]));
+    for(const p of posts){
+      const row=byId.get(p.postId);
+      let analysis: XSummary|null=null;
+      if(row?.source_text===p.text && row.summary_json){
+        try{analysis=JSON.parse(row.summary_json) as XSummary;}catch{/* corrupt row stays unreadable */}
+      }
+      out.set(p.postId, {analysis,analysisState:analysis?"ready":!enabled?"off":row?.source_text===p.text&&row.attempts>=2?"failed":"pending"});
+    }
+    return out;
   }
 
   // ---------------- ledger / budget ----------------
@@ -551,12 +609,19 @@ export interface XFeedItem {
   geoMethod: "text_mention";
   metrics: { likes: number | null; retweets: number | null; replies: number | null; views: number | null };
   flags: { isRetweet: boolean; isReply: boolean; isQuote: boolean };
+  analysis: XSummary | null;
+  analysisState: XSummaryState;
 }
 
-export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?: number; configured: boolean; intervalMs: number; nextPollAt: string | null; moduleError?: string | null; ledgerStore?: XStore; provider?: "xdataapi" | "twexapi" }) {
+export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?: number; configured: boolean; intervalMs: number; nextPollAt: string | null; moduleError?: string | null; ledgerStore?: XStore; provider?: "xdataapi" | "twexapi"; summariesEnabled?: boolean }) {
   const nowMs = opts.nowMs ?? Date.now();
   const limit = Math.max(1, Math.min(150, opts.limit ?? 100));
-  const items: XFeedItem[] = store.queryRecentPosts(limit, nowMs).map((p) => ({
+  const posts=store.queryRecentPosts(limit, nowMs);
+  let analyses: ReturnType<XStore["summariesForPosts"]>;
+  try { analyses=store.summariesForPosts(posts,opts.summariesEnabled??false); }
+  catch { analyses=new Map(posts.map(p=>[p.postId,{analysis:null,analysisState:"failed" as const}])); }
+  const items: XFeedItem[] = posts.map((p) => ({
+    ...(analyses.get(p.postId) ?? {analysis:null,analysisState:"off" as const}),
     postId: p.postId,
     handle: p.authorHandle,
     authorName: p.authorName,
@@ -642,7 +707,7 @@ export function buildXFeedPayload(store: XStore, opts: { limit?: number; nowMs?:
     budget,
     accounts,
     counts: { totalStored: store.countPosts(), recentStored: store.countRecentPosts(nowMs), shown: items.length },
-    disclaimer: "X 实时动态为独立数据源原帖，未经 POLYGLOBE 新闻核验，不进入新闻正文库与 AI 精选；点击跳转 X 查看原文。" + (provider === "twexapi" ? " TwexAPI 将国际新闻与 AI 科技账号分为四组轮询；每30分钟（或配置的更长间隔）搜索一组，单轮最多20条，不保证完整时间线。" : ""),
+    disclaimer: "X 实时动态为独立数据源原帖，未经 POLYGLOBE 新闻核验，不进入新闻正文库与 AI 精选；AI 中文摘要仅基于原帖，不代表事实核验；点击跳转 X 查看原文。" + (provider === "twexapi" ? " TwexAPI 将国际新闻与 AI 科技账号分为四组轮询；每30分钟（或配置的更长间隔）搜索一组，单轮最多20条，不保证完整时间线。" : ""),
     items,
   };
 }
