@@ -68,7 +68,7 @@ export function startXSummaryWorker(sqlite: Database, paused: () => boolean = ()
         // Preserve the last actionable result during subsequent cooldown polling.
         if(r.reason!=="cooldown" || !summaryWorkerStatus)
           summaryWorkerStatus={checkedAt:new Date().toISOString(),reason:r.reason??(r.processed?"ok":"idle"),processed:r.processed,accepted:r.accepted,route:r.route??null,retryAfterSec:r.retryAfterSec??null};
-        if(r.processed>0) console.log(`[x-ai] processed=${r.processed} accepted=${r.accepted} route=${r.route??"none"} reason=${r.reason??"ok"}`);
+        if(r.processed>0) console.log(`[x-ai] processed=${r.processed} accepted=${r.accepted} route=${r.route??"none"} reason=${r.reason??"ok"} attempts=${JSON.stringify(r.diagnostics??[])}`);
       } else {
         summaryWorkerStatus={checkedAt:new Date().toISOString(),reason:"paused",processed:0,accepted:0,route:null,retryAfterSec:null};
       }

@@ -205,6 +205,7 @@ test("Cloudflare receives only its own key, fixed host and Gemma model; primary 
   expect(requests[1].url).toBe("https://api.cloudflare.com/client/v4/accounts/"+id+"/ai/v1/chat/completions");
   expect(requests[1].body).toMatchObject({model:"@cf/google/gemma-4-26b-a4b-it",response_format:{type:"json_object"},max_tokens:1200});
   expect(requests[1].body.thinking).toBeUndefined();
+  expect(requests[1].body.chat_template_kwargs).toEqual({enable_thinking:false});
   expect(feed(x.store).items[0]?.analysis?.model).toBe("@cf/google/gemma-4-26b-a4b-it");
   x.time.now+=60000;x.store.insertPost(post(1));expect((await w.run()).accepted).toBe(1);
   expect(requests.length).toBe(3);expect(requests[2].auth).toBe("Bearer fixture-cf");
@@ -231,20 +232,20 @@ test("active round robin processes disjoint batches with all configured provider
    return x.fetchFn(url,init);
   }) as unknown as typeof fetch;
   for(let i=0;i<24;i++)x.store.insertPost(post(i));
-  for(let i=0;i<6;i++){
+  for(let i=0;i<7;i++){
    // Rebuild worker each cycle: dispatch cursor and backlog quota must persist.
    const w=new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:f});
-   expect((await w.run()).accepted).toBe(4);
+   expect((await w.run()).accepted).toBe(i%4===2?2:4);
    x.time.now+=60000;
   }
-  expect(requests.map(r=>r.auth)).toEqual(["Bearer fixture-key","Bearer fixture-groq","Bearer fixture-cf","Bearer fixture-router","Bearer fixture-key","Bearer fixture-groq"]);
+  expect(requests.map(r=>r.auth)).toEqual(["Bearer fixture-key","Bearer fixture-groq","Bearer fixture-cf","Bearer fixture-router","Bearer fixture-key","Bearer fixture-groq","Bearer fixture-cf"]);
   expect(requests[0]?.ids).toEqual([0,1,2,3].map(i=>post(i).postId));
   expect(requests[3]?.ids).toEqual([23,22,21,20].map(i=>post(i).postId));
   expect(new Set(requests.flatMap(r=>r.ids)).size).toBe(24);
   expect(requests.flatMap(r=>r.ids).length).toBe(24);
   expect(x.store.summaryCandidates(x.time.now)).toEqual([]);
   expect(feed(x.store).items.every(i=>i.analysisState==="ready")).toBe(true);
-  expect(x.sqlite.query("SELECT COUNT(*) n FROM ai_calls WHERE purpose='x_summary'").get()).toEqual({n:6});
+  expect(x.sqlite.query("SELECT COUNT(*) n FROM ai_calls WHERE purpose='x_summary'").get()).toEqual({n:7});
  }finally{x.close();}
 });
 
@@ -271,5 +272,79 @@ test("content-refused batch is not retransmitted to another model, and original 
   expect((await w.run()).reason).toBe("refused");
   x.time.now+=3600000;expect((await w.run()).processed).toBe(0);
   expect(count).toBe(1);expect(feed(x.store).items[0]?.analysisState).toBe("failed");expect(feed(x.store).items[0]?.text).toBe(fixtures[0].text);
+ }finally{x.close();}
+});
+
+test("Cloudflare fallback shrinks primary batch to two; truncation splits without counting per-post failures",async()=>{
+ const x=setup();try{
+  const e={...env,CLOUDFLARE_ACCOUNT_ID:"0123456789abcdef0123456789abcdef",CLOUDFLARE_API_TOKEN:"fixture-cf"};
+  const sizes:number[]=[];let failed=false;
+  const f=(async(url:any,init:any)=>{
+   const body=JSON.parse(init.body),items=JSON.parse(body.messages[1].content).items;
+   if(String(url).includes("bigmodel"))return new Response("{}",{status:429,headers:{"Retry-After":"1200"}});
+   sizes.push(items.length);
+   expect(body.chat_template_kwargs).toEqual({enable_thinking:false});
+   if(!failed){failed=true;return new Response(JSON.stringify({choices:[{message:{content:'{"items":['},finish_reason:"length"}]}),{status:200});}
+   return x.fetchFn(url,init);
+  }) as unknown as typeof fetch;
+  for(let i=0;i<6;i++)x.store.insertPost(post(i));
+  const w=new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:f});
+  const first=await w.run();expect(first.processed).toBe(2);expect(first.accepted).toBe(0);
+  expect(first.diagnostics?.map(d=>[d.route,d.kind,d.detail])).toEqual([["primary","busy",undefined],["cloudflare","unusable","length"]]);
+  expect(x.store.summaryCandidates(x.time.now,6).every(c=>c.attempts===0)).toBe(true);
+  expect(feed(x.store).items.every(i=>i.analysisState==="pending")).toBe(true);
+  for(let i=0;i<3;i++){
+   x.time.now+=75000;expect((await w.run()).accepted).toBe(1);
+  }
+  // Three consecutive successes restore safe two-item batches, not four.
+  expect(x.store.getMeta("ai_summary_cf_batch_size")).toBe("2");
+  x.time.now+=75000;expect((await w.run()).accepted).toBe(2);
+  expect(sizes).toEqual([2,1,1,1,2]);
+  expect(x.store.summaryCandidates(x.time.now,6).length).toBe(1);
+ }finally{x.close();}
+});
+
+test("Cloudflare network/5xx failure lowers next batch without consuming post retries",async()=>{
+ const x=setup();try{
+  const e={...env,AI_API_KEY:"",CLOUDFLARE_ACCOUNT_ID:"0123456789abcdef0123456789abcdef",CLOUDFLARE_API_TOKEN:"fixture-cf"};
+  for(let i=0;i<3;i++)x.store.insertPost(post(i));
+  let n=0;
+  const w=new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:(async(url:any,init:any)=>{
+   n++;if(n===1)return new Response("{}",{status:503});return x.fetchFn(url,init);
+  }) as unknown as typeof fetch});
+  const r=await w.run();expect(r.processed).toBe(2);expect(r.diagnostics?.[0]).toMatchObject({route:"cloudflare",kind:"outage",status:503,detail:"http_5xx"});
+  expect(x.store.summaryCandidates(x.time.now).every(c=>c.attempts===0)).toBe(true);
+  x.time.now+=300001;expect((await w.run()).accepted).toBe(1);
+ }finally{x.close();}
+});
+
+test("unknown timeout is not re-submitted immediately to another provider",async()=>{
+ const x=setup();try{
+  x.store.insertPost(post(0));
+  let n=0;
+  const w=new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:{...env,GROQ_API_KEY:"fixture-groq"},now:()=>x.time.now,gate:x.gate,fetchFn:(async()=>{
+   n++;throw new DOMException("timeout","TimeoutError");
+  }) as unknown as typeof fetch});
+  const r=await w.run();expect(r.reason).toBe("outage");expect(r.diagnostics?.[0]).toMatchObject({route:"primary",detail:"timeout"});expect(n).toBe(1);
+  expect(feed(x.store).items[0]?.analysisState).toBe("pending");
+ }finally{x.close();}
+});
+
+test("valid Cloudflare siblings persist while missing output waits for single-item processing",async()=>{
+ const x=setup();try{
+  const e={...env,AI_API_KEY:"",CLOUDFLARE_ACCOUNT_ID:"0123456789abcdef0123456789abcdef",CLOUDFLARE_API_TOKEN:"fixture-cf"};
+  for(let i=0;i<2;i++) x.store.insertPost(post(i));
+  let first=true;
+  const w=new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:(async(url:any,init:any)=>{
+   const body=JSON.parse(init.body),items=JSON.parse(body.messages[1].content).items;
+   if(first){first=false;const p=items[0],r=fixtures.find(f=>f.text===p.text)!;return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({items:[{postId:p.postId,summaryZh:r.summary,nature:r.nature,basis:p.text}]})}}]}),{status:200});}
+   expect(items.length).toBe(1);
+   return x.fetchFn(url,init);
+  }) as unknown as typeof fetch});
+  expect((await w.run()).accepted).toBe(1);
+  expect(x.store.summaryCandidates(x.time.now)).toHaveLength(1);
+  expect(x.store.summaryCandidates(x.time.now)[0]?.attempts).toBe(0);
+  x.time.now+=75000;expect((await w.run()).accepted).toBe(1);
+  expect(feed(x.store).items.every(i=>i.analysisState==="ready")).toBe(true);
  }finally{x.close();}
 });
