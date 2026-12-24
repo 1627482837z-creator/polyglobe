@@ -26,9 +26,9 @@ import {
   type EventEdge,
 } from "../events";
 import type { AiEnv } from "./config";
-import { aiConfig } from "./config";
+import { aiConfig, newsAiEnabled } from "./config";
 import type { AiGate } from "./gate";
-import { aiChatJson, type AiFailureKind } from "./llm";
+import { newsChatJson, type AiFailureKind } from "./llm";
 import { channelIso3 } from "./iso";
 import { sha256Hex, stableStringify } from "./receipts";
 import {
@@ -125,7 +125,7 @@ export type AiHotResponse =
       model: string;
       promptVersion: string;
       generatedAt: string | null;
-      status: { state: SelectionModelState; retryAfterSec?: number };
+      status: { state: SelectionModelState; retryAfterSec?: number; route?: string };
     };
 
 // ---------- 并查集 ----------
@@ -684,7 +684,7 @@ async function runGroupingJobInner(deps: GroupingJobDeps): Promise<GroupingJobRe
   const nowFn = deps.now ?? Date.now;
   const cfg = aiConfig(env);
   const zero = { pairs: 0, merged: 0, events: 0, modelUsed: false };
-  if (!cfg.enabled) return { status: "skipped", reason: "off", ...zero };
+  if (!newsAiEnabled(env)) return { status: "skipped", reason: "off", ...zero };
 
   let snapshot = deps.snapshot;
   if (!snapshot) {
@@ -711,7 +711,7 @@ async function runGroupingJobInner(deps: GroupingJobDeps): Promise<GroupingJobRe
   let merged = 0;
   if (pairs.length > 0) {
     const promptPairs: PromptPair[] = pairs.map((p) => ({ id: p.id, a: p.a, b: p.b }));
-    const res = await aiChatJson(
+    const res = await newsChatJson(
       {
         purpose: "group_pair",
         identity: {
@@ -765,7 +765,7 @@ function scheduleResume(job: Promise<GroupingJobResult>): void {
       resumeTimer = setTimeout(() => {
         resumeTimer = undefined;
         if (process.env.NODE_ENV === "test" || process.env.ENTRY_REFRESH === "off") return;
-        if (!aiConfig().enabled) return;
+        if (!newsAiEnabled()) return;
         scheduleResume(runGroupingJob());
       }, delay);
       resumeTimer.unref?.();
@@ -776,7 +776,7 @@ function scheduleResume(job: Promise<GroupingJobResult>): void {
 /** 刷新完成后的后台入口：不阻塞主链路、不在请求路径调用模型。 */
 export function kickGroupingJob(): void {
   if (process.env.NODE_ENV === "test" || process.env.ENTRY_REFRESH === "off") return;
-  if (!aiConfig().enabled) return;
+  if (!newsAiEnabled()) return;
   if (resumeTimer) {
     clearTimeout(resumeTimer);
     resumeTimer = undefined;
@@ -979,8 +979,9 @@ export function buildHotResponse(
   const cfg = aiConfig(env);
   const limit = opts.limit ?? HOT_EVENT_LIMIT_DEFAULT;
   const status = selectionModelStatus(sqlite, env, now);
-  const base = { windowHours: 48 as const, model: cfg.model, promptVersion: GROUP_PROMPT_VERSION };
-  const statusOut = { state: status.state, ...(status.retryAfterSec ? { retryAfterSec: status.retryAfterSec } : {}) };
+  const lastSuccessfulGroup = sqlite.query("SELECT model FROM ai_calls WHERE purpose='group_pair' AND state='ok' ORDER BY settled_at DESC LIMIT 1").get() as {model:string}|null;
+  const base = { windowHours: 48 as const, model: lastSuccessfulGroup?.model || cfg.model, promptVersion: GROUP_PROMPT_VERSION };
+  const statusOut = status;
   const channels = opts.channels;
   const stored = channels?.length ? readHotEvents(sqlite, channels, now, limit) : { items: [], generatedAt: null, modes: [] };
   const mode: "ai" | "rule" = stored.modes.some((m) => m === "ai") ? "ai" : "rule";

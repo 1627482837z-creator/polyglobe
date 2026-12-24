@@ -515,7 +515,7 @@ export type AiSelectionResponse =
       promptVersion: string;
       generatedAt: string | null;
       degraded: boolean;
-      status: { state: "ok" | "busy" | "outage" | "budget" | "off" | "auth" | "refused"; retryAfterSec?: number };
+      status: { state: "ok" | "busy" | "outage" | "budget" | "off" | "auth" | "refused"; retryAfterSec?: number; route?: string };
     };
 
 export async function fetchAiSelection(opts?: { limit?: number; signal?: AbortSignal }): Promise<AiSelectionResponse> {
@@ -576,7 +576,7 @@ export type AiHotResponse =
       model: string;
       promptVersion: string;
       generatedAt: string | null;
-      status: { state: "ok" | "busy" | "outage" | "budget" | "off" | "auth" | "refused"; retryAfterSec?: number };
+      status: { state: "ok" | "busy" | "outage" | "budget" | "off" | "auth" | "refused"; retryAfterSec?: number; route?: string };
     };
 
 export async function fetchAiHot(opts?: { limit?: number; signal?: AbortSignal }): Promise<AiHotResponse> {

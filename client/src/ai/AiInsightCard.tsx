@@ -4,6 +4,7 @@
  *  - 所有 AI 生成内容都显式标注「AI 生成」并附原文链接（不冒充全文、不替代原列表）；
  *  - 模型不可用 / 尚未生成时诚实展示不可用原因，回退到原有「全球头条」「热点发现」列表。
  */
+import {modelStateNote} from "./modelStatus";
 import type { AiSelectionItem, AiSelectionResponse, AiSelectionUnavailableReason } from "../api";
 
 const UNAVAILABLE_TEXT: Record<AiSelectionUnavailableReason, string> = {
@@ -117,9 +118,10 @@ export function AiSelectionPanel({
       </div>
       {data.degraded && (
         <div className="ai-panel-degraded" role="status">
-          模型当前不可用，以下为最近一次成功生成的结果；恢复后自动更新。
+          {modelStateNote(data.status)}，以下为最近一次成功生成的结果；恢复后自动更新。
         </div>
       )}
+      {data.status.route && <p className="ai-panel-disclaimer">主模型暂不可用，后台可尝试备用模型（{data.status.route}）。生成时间为实际最近结果时间。</p>}
       <p className="ai-panel-disclaimer">
         标题、摘要与推荐理由由 AI 依据原文生成并标注来源链接，不替代原文；点击标题在原列表中打开阅读。
       </p>

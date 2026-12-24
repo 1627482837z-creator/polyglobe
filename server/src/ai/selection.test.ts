@@ -823,3 +823,16 @@ describe("B2 验收修正：负面缓存边界与鉴权失败", () => {
     if (!resp.available) expect(resp.reason).toBe("refused");
   });
 });
+test("news selection 429 fallback validates and persists actual model, never marks invalid output as selected", async()=>{
+ const db=memDb();
+ try {
+  const snapshot={channels:[{id:"global",items:[item({...M_FED,url:"https://example.com/fed-fallback",source:"Reuters"})]}]};
+  const env={...ENV,GROQ_API_KEY:"fixture-groq"};
+  const {fn,calls}=mockFetch([()=>new Response("{}",{status:429}),()=>okResponse({items:[V_FED]})]);
+  const result=await runSelectionJob({sqlite:db,env,fetchFn:fn,now:()=>T0,snapshot});
+  expect(calls).toHaveLength(2);expect(result.accepted).toBe(1);expect(result.selected).toBe(1);
+  const out=buildSelectionResponse(db,{env,now:T0});
+  expect(out.available).toBe(true);
+  if(out.available){expect(out.items[0]?.model).toBe("qwen/qwen3.8-27b");expect(out.model).toBe("qwen/qwen3.8-27b");expect(out.status.route).toBe("groq");}
+ }finally{db.close();}
+});
