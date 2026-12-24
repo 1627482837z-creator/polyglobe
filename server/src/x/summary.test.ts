@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { XStore,buildXFeedPayload,type StoredXPost } from "./store";
 import { XSummaryWorker,validateSummary,cleanXText,inspectSummary } from "./summary";
 import { AiGate } from "../ai/gate";
+import { newsAiRoutes, xAiProviders, xProviderEnv } from "../ai/config";
 import { aiChatJson } from "../ai/llm";
 import { z } from "zod";
 
@@ -438,4 +439,91 @@ test("X budget identifies hourly versus daily window and returns time remaining 
      expect(r.retryAfterSec).toBeGreaterThan(0);expect(x.calls).toHaveLength(0);
    }finally{x.close();}
  }
+});
+
+test("SiliconFlow reuses only matching AI3 key, fixed free model, and never changes news routes",async()=>{
+ const x=setup();try{
+  const e={...env,AI3_API_KEY:"fixture-silicon",AI3_API_BASE:"https://api.siliconflow.cn/v1/",AI3_MODEL:"zai-org/GLM-5.3-Flash"};
+  expect(newsAiRoutes(e)).toEqual(["primary"]);
+  expect(xAiProviders(e)).toEqual(["siliconflow"]);
+  const requests:any[]=[];
+  const f=(async(url:any,init:any)=>{
+   requests.push({url:String(url),auth:init.headers.authorization,body:JSON.parse(init.body)});
+   if(String(url).includes("bigmodel"))return new Response("{}",{status:429,headers:{"Retry-After":"600"}});
+   return x.fetchFn(url,init);
+  }) as typeof fetch;
+  for(let i=0;i<4;i++)x.store.insertPost(post(i));
+  const w=new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:f});
+  expect(await w.run()).toMatchObject({route:"siliconflow",accepted:2,processed:2});
+  expect(requests[1]).toMatchObject({url:"https://api.siliconflow.cn/v1/chat/completions",auth:"Bearer fixture-silicon",body:{model:"Qwen/Qwen2.5-7B-Instruct",response_format:{type:"json_object"}}});
+  expect(requests[1].body.thinking).toBeUndefined();
+  expect(requests[1].body.chat_template_kwargs).toBeUndefined();
+  expect(feed(x.store).items.filter(i=>i.analysis?.model==="Qwen/Qwen2.5-7B-Instruct")).toHaveLength(2);
+  expect(x.sqlite.query("SELECT COUNT(*) n FROM ai_calls WHERE purpose='x_summary'").get()).toEqual({n:2});
+ }finally{x.close();}
+});
+
+test("SiliconFlow rejects ambiguous AI3 credential ownership and honors explicit disable",()=>{
+ const ai3={...env,AI3_API_KEY:"fixture-silicon",AI3_API_BASE:"https://api.siliconflow.cn/v1"};
+ for(const base of [undefined,"https://example.com/v1","https://api.siliconflow.cn.evil.test/v1","https://api.siliconflow.com/v1","https://api.siliconflow.cn/v1?x=y"]){
+  const e={...ai3,AI3_API_BASE:base};
+  expect(xAiProviders(e)).toEqual([]);
+  expect(xProviderEnv(e,"siliconflow").AI_API_KEY).toBe("");
+ }
+ expect(xAiProviders({...ai3,X_AI_SILICONFLOW_ENABLED:"false"})).toEqual([]);
+ expect(xAiProviders({...ai3,AI_ENABLED:"false"})).toEqual([]);
+ expect(xProviderEnv({...ai3,SILICONFLOW_API_KEY:"dedicated"},"siliconflow").AI_API_KEY).toBe("dedicated");
+});
+
+test("SiliconFlow failed item is pinned to same route; Cloudflare batch size remains independent",async()=>{
+ const x=setup();try{
+  const e={...env,AI_API_KEY:"",AI3_API_KEY:"fixture-silicon",AI3_API_BASE:"https://api.siliconflow.cn/v1",CLOUDFLARE_ACCOUNT_ID:"0123456789abcdef0123456789abcdef",CLOUDFLARE_API_TOKEN:"fixture-cf"};
+  const seen:{url:string;ids:string[]}[]=[];
+  let first=true;
+  const f=(async(url:any,init:any)=>{
+   const items=JSON.parse(JSON.parse(init.body).messages[1].content).items;
+   seen.push({url:String(url),ids:items.map((i:any)=>i.postId)});
+   if(first){
+    first=false;const p=items[0],fixture=fixtures.find(f=>f.text===p.text)!;
+    return new Response(JSON.stringify({choices:[{message:{content:JSON.stringify({items:[{postId:p.postId,summaryZh:fixture.summary,nature:fixture.nature,basis:p.text}]})}}]}),{status:200});
+   }
+   return x.fetchFn(url,init);
+  }) as typeof fetch;
+  x.store.setMeta("ai_summary_next_route","siliconflow");
+  for(let i=0;i<2;i++)x.store.insertPost(post(i));
+  const mk=()=>new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:f});
+  expect((await mk().run())).toMatchObject({route:"siliconflow",accepted:1,rejections:{missing_id:1}});
+  expect(x.store.getMeta("ai_summary_sf_batch_size")).toBe("1");
+  expect(x.store.getMeta("ai_summary_cf_batch_size")).toBeNull();
+  x.time.now+=75000;x.store.insertPost({...post(2),createdAt:new Date(x.time.now).toISOString(),collectedAt:new Date(x.time.now).toISOString()});
+  expect(await mk().run()).toMatchObject({route:"siliconflow",accepted:1,pinnedRetry:true});
+  expect(seen[0]?.ids).toEqual([post(0).postId,post(1).postId]);
+  expect(seen[1]?.ids).toEqual([post(1).postId]);
+  expect(seen.every(s=>s.url.includes("siliconflow.cn"))).toBe(true);
+ }finally{x.close();}
+});
+
+test("SiliconFlow 402 pauses free route without paid fallback, preserves original and budgets",async()=>{
+ const x=setup();try{
+  const e={...env,AI_API_KEY:"",AI3_API_KEY:"fixture-silicon",AI3_API_BASE:"https://api.siliconflow.cn/v1"};
+  x.store.insertPost(post(0));let n=0;
+  const f=(async(_url:any,init:any)=>{
+   n++;expect(JSON.parse(init.body).model).toBe("Qwen/Qwen2.5-7B-Instruct");return new Response("{}",{status:402});
+  }) as typeof fetch;
+  const mk=()=>new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>x.time.now,gate:x.gate,fetchFn:f});
+  expect(await mk().run()).toMatchObject({reason:"busy",route:"siliconflow",accepted:0,diagnostics:[{route:"siliconflow",kind:"busy",status:402,ms:0}]});
+  x.time.now+=3600000;expect((await mk().run()).reason).toBe("busy");
+  expect(n).toBe(1);expect(feed(x.store).items[0]?.analysisState).toBe("pending");
+  expect(x.sqlite.query("SELECT COUNT(*) n FROM ai_calls WHERE purpose='x_summary'").get()).toEqual({n:1});
+ }finally{x.close();}
+});
+
+test("SiliconFlow cannot bypass shared hour cap or API disable",async()=>{
+ const x=setup();try{
+   const e={...env,AI_API_KEY:"",AI3_API_KEY:"fixture-silicon",AI3_API_BASE:"https://api.siliconflow.cn/v1",AI_BUDGET_PER_HOUR:"1"};
+   x.store.insertPost(post(0));
+   x.sqlite.query("INSERT INTO ai_calls(logical_key,purpose,model,prompt_version,attempt,state,created_at) VALUES('news','selection','fixture','v',1,'ok',?)").run(BASE);
+   expect(await new XSummaryWorker({store:x.store,sqlite:x.sqlite,env:e,now:()=>BASE,gate:x.gate,fetchFn:x.fetchFn}).run()).toMatchObject({reason:"budget",accepted:0});
+   expect(x.calls).toHaveLength(0);
+ }finally{x.close();}
 });
